@@ -148,7 +148,7 @@ interface ViewportCanvasPoint {
 }
 
 interface MeasurementPointerContext extends BasicPointerContext {
-  imageElement: HTMLImageElement
+  imageElement: HTMLImageElement | HTMLCanvasElement
   imageRect: DOMRect
   point: MeasurementDraftPoint
 }
@@ -726,14 +726,14 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     }
   }
 
-  function resolveViewportImageElement(event: PointerEvent): HTMLImageElement | null {
+  function resolveViewportImageElement(event: PointerEvent): HTMLImageElement | HTMLCanvasElement | null {
     const container = resolvePointerContainer(event)
     if (!container) {
       return null
     }
 
-    const image = container.querySelector<HTMLImageElement>('.viewer-image')
-    return image instanceof HTMLImageElement ? image : null
+    const image = container.querySelector('.viewer-numeric-slice, .viewer-image')
+    return image instanceof HTMLImageElement || image instanceof HTMLCanvasElement ? image : null
   }
 
   function getNormalizedContainerPoint(event: PointerEvent): { x: number; y: number } | null {
@@ -776,8 +776,9 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     }
   }
 
-  function getRenderedImageRect(imageElement: HTMLImageElement): DOMRect {
+  function getRenderedImageRect(imageElement: HTMLImageElement | HTMLCanvasElement): DOMRect {
     const rect = imageElement.getBoundingClientRect()
+    if (imageElement instanceof HTMLCanvasElement) return rect
     const naturalWidth = imageElement.naturalWidth
     const naturalHeight = imageElement.naturalHeight
     if (!naturalWidth || !naturalHeight || !rect.width || !rect.height) {

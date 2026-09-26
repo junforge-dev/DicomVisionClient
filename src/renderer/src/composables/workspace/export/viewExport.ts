@@ -1,4 +1,5 @@
 import { api } from '../../../services/api'
+import { captureNumericExport } from '../../../rendering/slice/export'
 import { saveExportedFile, type ExportedFileResult } from '../../../platform/exporting'
 import type { ExportPreference } from '../../ui/useUiPreferences'
 import type { AnnotationOverlay, CornerInfo, FusionPaneKey, MeasurementOverlay, MprViewportKey, ViewerTabItem } from '../../../types/viewer'
@@ -138,6 +139,8 @@ export async function exportCurrentView(params: {
   if (!viewId) {
     return null
   }
+  const clientSnapshot = data ? undefined : captureNumericExport(viewId, exportFormat, overlays?.annotations)
+  const structuredNumeric = clientSnapshot && (exportFormat === 'dicom-sr' || exportFormat === 'dicom-gsps')
 
   const bytes =
     data ??
@@ -148,6 +151,7 @@ export async function exportCurrentView(params: {
           {
             viewId,
             exportFormat,
+            clientSnapshot,
             overlayMode:
               exportFormat === 'dicom-sr'
                 ? 'structured-report'
@@ -155,9 +159,9 @@ export async function exportCurrentView(params: {
                   ? 'presentation-state'
                   : 'burned-in',
             overlays: {
-              annotations: cloneAnnotations(overlays?.annotations ?? []),
+              annotations: structuredNumeric ? [] : cloneAnnotations(overlays?.annotations ?? []),
               cornerInfo: cloneCornerInfo(overlays?.cornerInfo ?? null),
-              measurements: cloneMeasurements(overlays?.measurements ?? [])
+              measurements: structuredNumeric ? [] : cloneMeasurements(overlays?.measurements ?? [])
             },
             preserveSourceDicom: true
           },

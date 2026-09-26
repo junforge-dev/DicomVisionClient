@@ -9,7 +9,7 @@ on:
       tag:
         description: 'Release tag to publish'
         required: true
-        default: 'v2.0.0'
+        default: 'v3.3.0'
 
 permissions:
   contents: write
@@ -47,6 +47,18 @@ jobs:
           repository: l5769389/DicomVisionServer
           ref: ${{ steps.release.outputs.tag }}
           path: DicomVisionServer
+
+      - name: Read release channel
+        id: channel
+        shell: pwsh
+        run: |
+          $package = Get-Content DicomVisionClient/package.json -Raw | ConvertFrom-Json
+          if ($package.version -ne "${{ steps.release.outputs.version }}") {
+            throw "Tag and package version do not match"
+          }
+          $prerelease = $package.release.prerelease -eq $true
+          "prerelease=$($prerelease.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          "latest=$((!$prerelease).ToString().ToLower())" >> $env:GITHUB_OUTPUT
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -92,6 +104,14 @@ jobs:
           }
           Compress-Archive -Path "dist-web\*" -DestinationPath $archive -Force
 
+      - name: Verify frozen backend codecs
+        shell: pwsh
+        run: |
+          & .\DicomVisionServer\dist\DicomVisionServer\DicomVisionServer.exe --self-test
+          if ($LASTEXITCODE -ne 0) {
+            throw "Frozen backend decoder self-test failed"
+          }
+
       - name: Package standalone server bundle
         shell: pwsh
         run: |
@@ -127,7 +147,8 @@ jobs:
           tag_name: ${{ steps.release.outputs.tag }}
           name: DicomVision ${{ steps.release.outputs.tag }}
           body_path: DicomVisionClient/release-notes/${{ steps.release.outputs.tag }}.md
-          make_latest: true
+          prerelease: ${{ steps.channel.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.channel.outputs.latest }}
           fail_on_unmatched_files: true
           files: |
             DicomVisionClient/dist-electron/DicomVision-${{ steps.release.outputs.version }}-Setup.exe

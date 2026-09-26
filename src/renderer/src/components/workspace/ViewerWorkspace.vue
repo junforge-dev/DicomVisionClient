@@ -796,7 +796,7 @@ async function handleExportCurrentView(format: ViewerExportFormat, viewportKeyOv
     showExportNotice(result, format)
   } catch (error) {
     console.error('Failed to export current view.', error)
-    showExportFailureNotice()
+    showExportFailureNotice(error)
   }
 }
 

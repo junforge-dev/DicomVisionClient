@@ -275,8 +275,8 @@ function endDrag(): void {
   flushPendingDragMoves()
   if (activeDragOperation) {
     emit('viewportDrag', {
-      deltaX: 0,
-      deltaY: 0,
+      deltaX: totalDragDeltaX,
+      deltaY: totalDragDeltaY,
       opType: activeDragOperation,
       phase: 'end',
       viewportKey: 'single'

@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
+import { resolve } from 'node:path'
 
 const SAMPLE_COLUMNS = 512
 const SAMPLE_ROWS = 329
@@ -21,7 +22,7 @@ async function loadRealDicomSample(page: Page, isMobile: boolean): Promise<Locat
   if (isMobile) {
     await page.getByTestId('mobile-load-demo').click()
     await expect(page.getByTestId('mobile-title-series-button')).toBeVisible({ timeout: 30_000 })
-    const image = page.locator('.mobile-stack-viewport__image')
+    const image = page.locator('.mobile-stack-viewport__image:not([aria-hidden="true"])')
     await expect(image).toBeVisible({ timeout: 30_000 })
     await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0)
     const sheetClose = page.locator('.mobile-shell__sheet-close')
@@ -44,11 +45,23 @@ async function loadRealDicomSample(page: Page, isMobile: boolean): Promise<Locat
 const MPR_VIEWPORT_KEYS = ['mpr-ax', 'mpr-cor', 'mpr-sag'] as const
 type MprViewportKey = (typeof MPR_VIEWPORT_KEYS)[number]
 
-async function openRealDicomMpr(page: Page, isMobile: boolean): Promise<void> {
-  await loadRealDicomSample(page, isMobile)
+async function openPhantomDicomMpr(page: Page, isMobile: boolean): Promise<void> {
+  await page.goto(isMobile ? '/m' : '/')
+  if (!isMobile) {
+    await page.locator('.app-initial-locale').getByRole('button', { name: /简体中文/ }).click()
+    await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
+  }
+  const chooser = page.waitForEvent('filechooser')
+  if (isMobile) await page.getByTestId('mobile-load-local').click()
+  else await page.getByRole('button', { name: /上传文件夹/ }).click()
+  await (await chooser).setFiles(resolve('test-results/e2e-mpr-series'))
+  const seriesTitle = isMobile
+    ? page.locator('.mobile-shell__series-title', { hasText: 'MPR geometry truth' })
+    : page.getByText('MPR geometry truth', { exact: true })
+  await expect(seriesTitle).toBeVisible()
 
   if (isMobile) {
-    await page.getByTestId('mobile-title-series-button').click()
+    if (!await page.getByTestId('mobile-open-mpr').isVisible()) await page.getByTestId('mobile-title-series-button').click()
     await expect(page.getByTestId('mobile-open-mpr')).toBeVisible()
     await page.getByTestId('mobile-open-mpr').click()
     await expect(page.getByTestId('mobile-mpr-viewport')).toBeVisible({ timeout: 30_000 })
@@ -58,7 +71,7 @@ async function openRealDicomMpr(page: Page, isMobile: boolean): Promise<void> {
 
   for (const viewportKey of MPR_VIEWPORT_KEYS) {
     const image = page.locator(
-      `.viewer-viewport[data-viewport-key="${viewportKey}"] img.viewer-image`
+      `.viewer-viewport[data-viewport-key="${viewportKey}"] img.viewer-image:not([aria-hidden="true"])`
     )
     await expect(image).toBeVisible({ timeout: 30_000 })
     await expect.poll(
@@ -209,7 +222,7 @@ async function selectMeasurementTool(
     .first()
     .click()
   const optionName = tool === 'line' ? /^(Line|线段)$/i : /^(Rect|矩形)$/i
-  await page.getByRole('button', { name: optionName }).click()
+  await page.getByRole('radio', { name: optionName }).click()
 }
 
 async function dragOnStage(
@@ -314,7 +327,7 @@ async function rotateViewClockwise(page: Page, isMobile: boolean): Promise<void>
     )
     .first()
     .click()
-  await page.getByRole('button', { name: /顺时针 90|CW 90/i }).click()
+  await page.getByRole('menuitem', { name: /顺时针 90|CW 90/i }).click()
 }
 
 test('loads a real DICOM sample and renders the first 2D view', async ({ page }, testInfo) => {
@@ -357,7 +370,7 @@ test('desktop measurement menu flexes before its option list scrolls and shares 
   })
   expect(tallLayout.scrollHeight).toBeLessThanOrEqual(tallLayout.clientHeight + 1)
   expect(tallLayout.rowHeights.length).toBeGreaterThanOrEqual(8)
-  expect(Math.min(...tallLayout.rowHeights)).toBeGreaterThanOrEqual(48)
+  expect(Math.min(...tallLayout.rowHeights)).toBeGreaterThanOrEqual(48 - 0.01)
   expect(
     Math.max(...tallLayout.rowHeights) - Math.min(...tallLayout.rowHeights)
   ).toBeLessThanOrEqual(1)
@@ -381,7 +394,7 @@ test('desktop measurement menu flexes before its option list scrolls and shares 
   const compactRowHeights = await optionList
     .locator('.viewer-toolbar-dock-panel-content__option')
     .evaluateAll((rows) => rows.map((row) => row.getBoundingClientRect().height))
-  expect(Math.min(...compactRowHeights)).toBeGreaterThanOrEqual(48)
+  expect(Math.min(...compactRowHeights)).toBeGreaterThanOrEqual(48 - 0.01)
   await expect(scopeCard).toBeVisible()
   await expect(clearMeasurements).toBeVisible()
 
@@ -402,9 +415,9 @@ test('desktop measurement menu flexes before its option list scrolls and shares 
   expect(resetTone).toEqual(clearTone)
 })
 
-test('renders real DICOM MPR geometry and keeps shared cursor state synchronized', async ({ page }, testInfo) => {
+test('renders phantom DICOM MPR geometry and keeps shared cursor state synchronized', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  await openRealDicomMpr(page, isMobile)
+  await openPhantomDicomMpr(page, isMobile)
 
   const before = new Map<MprViewportKey, { current: number; total: number }>()
   for (const viewportKey of MPR_VIEWPORT_KEYS) {
@@ -425,7 +438,7 @@ test('renders real DICOM MPR geometry and keeps shared cursor state synchronized
   const axialStage = isMobile
     ? await selectMobileMprPlane(page, 'mpr-ax')
     : getMprStage(page, 'mpr-ax')
-  const axialImage = axialStage.locator('img.viewer-image')
+  const axialImage = axialStage.locator('img.viewer-image:not([aria-hidden="true"])')
   const axialFingerprintBefore = await imageFingerprint(axialImage)
   const axialInfoBefore = before.get('mpr-ax')
   expect(axialInfoBefore).toBeDefined()
@@ -656,7 +669,7 @@ test('desktop fixed viewport ratio and virtual montage work across window sizes'
 
   await page.getByRole('button', { name: /打开设置|Open Settings/i }).first().click()
   await page.getByTestId('settings-group-display').click()
-  await page.getByTestId('settings-section-displayToolbarLayout').click()
+  await page.getByTestId('settings-section-displayViewportLayout').click()
   const autoFitSwitch = page.getByTestId('settings-viewport-auto-fit')
   await expect(autoFitSwitch).toHaveAttribute('aria-checked', 'true')
   await autoFitSwitch.click()

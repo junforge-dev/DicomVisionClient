@@ -1320,6 +1320,17 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.wrapper.unmount()
   })
 
+  it.each(['Stack', 'MPR', '3D'] as const)('keeps MR %s tools separate from CT presets and quantitative tools', async viewType => {
+    const harness = mountToolbarHarness({ ...create3dTab(), viewType, render3dMode: 'volume', seriesModality: 'MR' } as ViewerTabItem)
+    await nextTick()
+    const tools = harness.toolbar.activeTools.value
+    if (viewType !== '3D') expect(tools.find(tool => tool.key === 'window')?.options?.map(option => option.value)).toEqual(['window:reset'])
+    expect(tools.some(tool => ['qa', 'mtf', 'segmentation', 'volumeRemoveBed', 'render3dMode'].includes(tool.key))).toBe(false)
+    const presets = tools.find(tool => tool.key === 'volumePreset')?.options ?? []
+    expect(presets.every(option => option.value.startsWith('volumePreset:mr'))).toBe(true)
+    harness.wrapper.unmount()
+  })
+
   it('uses PET intensity, LUT, and quantification for PET MPR without CT window presets', async () => {
     const harness = mountToolbarHarness({
       ...create3dTab(),
@@ -1746,6 +1757,34 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
 
     expect(harness.emitTriggerViewAction).toHaveBeenCalledWith({ action: 'windowPreset', value: '1500|-600' })
     expect(harness.toolbar.stackToolSelections.value.window).toBe('1500|-600')
+    harness.wrapper.unmount()
+  })
+
+  it('shows the actual window instead of the saved preset and follows incoming display values', async () => {
+    const harness = mountToolbarHarness(create3dTab({
+      viewType: 'Stack', initialWindowInfo: { ww: 300, wl: 40 }, currentWindowInfo: { ww: 300, wl: 40 }
+    }))
+    await nextTick()
+    expect(harness.toolbar.stackToolSelections.value.window).toBe('300|40')
+    expect(harness.emitTriggerViewAction).not.toHaveBeenCalled()
+    harness.activeTab.value = { ...harness.activeTab.value!, currentWindowInfo: { ww: 0.4, wl: 0.2 } }
+    await nextTick()
+    expect(harness.toolbar.stackToolSelections.value.window).toBe('0.4|0.2')
+    expect(harness.emitTriggerViewAction).not.toHaveBeenCalled()
+    harness.wrapper.unmount()
+  })
+
+  it('follows the active MPR plane window without applying a preset', async () => {
+    const harness = mountToolbarHarness(create3dTab({
+      viewType: 'MPR', viewportViewIds: { 'mpr-ax': 'ax', 'mpr-cor': 'cor' },
+      viewportCurrentWindowInfos: { 'mpr-ax': { ww: 300, wl: 40 }, 'mpr-cor': { ww: 1500, wl: -600 } }
+    }))
+    await nextTick()
+    expect(harness.toolbar.stackToolSelections.value.window).toBe('300|40')
+    harness.activeViewportKey.value = 'mpr-cor'
+    await nextTick()
+    expect(harness.toolbar.stackToolSelections.value.window).toBe('1500|-600')
+    expect(harness.emitTriggerViewAction).not.toHaveBeenCalled()
     harness.wrapper.unmount()
   })
 

@@ -109,6 +109,12 @@ export interface DicomTagsResponse {
   items?: DicomTagItem[]
 }
 
+export interface ExportMeasurementQuantity {
+  name: string
+  value: number
+  unit: string
+}
+
 export interface FourDPhaseItem {
   phaseIndex: number
   label: string
@@ -515,6 +521,68 @@ export interface MtfQualityWarningPayload {
   message: string
 }
 
+export interface NumericExportAnnotation {
+  annotationId: string
+  toolType: string
+  text?: string
+  color?: string
+  size?: string
+  pixelPoints: [number, number][]
+}
+
+export interface NumericExportDisplay {
+  layers: Record<string, NumericExportLayerDisplay>
+  transform: NumericExportTransform
+}
+
+export interface NumericExportLayerDisplay {
+  width: number
+  center: number
+  scale: number
+  offset: number
+  preset: string
+  invert: boolean
+}
+
+export interface NumericExportMeasurement {
+  measurementId: string
+  toolType: string
+  layer: 'image' | 'ct' | 'pet'
+  pixelPoints: [number, number][]
+  labelLines: string[]
+  quantities?: ExportMeasurementQuantity[]
+}
+
+export interface NumericExportTransform {
+  zoom: number
+  pan: [number, number]
+  rotation: number
+  flipX: boolean
+  flipY: boolean
+}
+
+export interface NumericSliceContext {
+  frameId: string
+  dataVersion: string
+  sliceIndex: number
+  navigationGeneration: number
+}
+
+export interface NumericViewExportSnapshot {
+  protocol?: 'slice-v1'
+  frameId: string
+  dataVersion: string
+  sliceIndex?: number | null
+  expectedMprRevision?: number | null
+  width: number
+  height: number
+  imagePng?: string | null
+  measurements?: NumericExportMeasurement[]
+  annotations?: NumericExportAnnotation[]
+  display?: NumericExportDisplay | null
+  screenToPixel?: [number, number, number, number, number, number] | null
+}
+
 export interface OperationAcceptedResponse {
   success?: boolean
   message: string
@@ -854,9 +922,50 @@ export interface SeriesViewCapability {
   blockedReason?: string | null
 }
 
+export interface SliceFrameHeader {
+  protocol?: 'slice-v1'
+  viewId: string
+  requestId?: string
+  generation?: number
+  frameId: string
+  dataVersion: string
+  byteOrder?: 'little'
+  geometry: SliceGeometry
+  layers: SliceLayer[]
+  metadata: Record<string, unknown>
+}
+
+export interface SliceGeometry {
+  width: number
+  height: number
+  pixelToPatient?: [[number, number, number, number], [number, number, number, number], [number, number, number, number], [number, number, number, number]] | null
+  patientToPixel?: [[number, number, number, number], [number, number, number, number], [number, number, number, number], [number, number, number, number]] | null
+  spacing?: [number, number] | null
+  frameOfReferenceUid?: string | null
+}
+
 export interface SliceInfo {
   current: number
   total: number
+}
+
+export interface SliceLayer {
+  key: 'image' | 'ct' | 'pet'
+  dtype: 'float32' | 'uint8'
+  channels: 1 | 3
+  byteOffset: number
+  byteLength: number
+  unit?: string | null
+  monochrome1?: boolean
+}
+
+export interface SliceRequest {
+  protocol?: 'slice-v1'
+  viewId: string
+  requestId?: string
+  generation?: number
+  sliceIndex?: number | null
+  expectedMprRevision?: number | null
 }
 
 export interface SurfaceRenderConfig {
@@ -907,6 +1016,7 @@ export interface ViewExportAnnotationOverlayPayload {
   text?: string
   color?: string
   size?: string
+  graphicPoints?: [number, number][] | null
 }
 
 export interface ViewExportMeasurementOverlayPayload {
@@ -914,6 +1024,10 @@ export interface ViewExportMeasurementOverlayPayload {
   toolType: string
   points: ViewExportPointPayload[]
   labelLines?: string[]
+  graphicPoints?: [number, number][] | null
+  patientPoints?: [number, number, number][] | null
+  frameOfReferenceUid?: string | null
+  quantities?: ExportMeasurementQuantity[] | null
 }
 
 export interface ViewExportOverlaysPayload {
@@ -930,6 +1044,7 @@ export interface ViewExportPointPayload {
 export interface ViewExportRequest {
   viewId: string
   exportFormat: 'png' | 'dicom' | 'dicom-sr' | 'dicom-gsps'
+  clientSnapshot?: NumericViewExportSnapshot | null
   overlays?: ViewExportOverlaysPayload
   overlayMode?: string | null
   preserveSourceDicom?: boolean
@@ -1004,6 +1119,14 @@ export interface ViewOperationRequest {
   viewId: string
   opType: 'scroll' | 'crosshair' | 'pan' | 'zoom' | 'window' | 'pseudocolor' | 'transform2d' | 'rotate3d' | 'reset' | 'volumePreset' | 'volumeConfig' | 'render3dMode' | 'surfaceConfig' | 'volumeRenderOptions' | 'volumeClip' | 'mprMipConfig' | 'mprSegmentation' | 'mprOblique' | 'mprCrosshairMode' | 'mprStateSync' | 'measurement' | 'annotation' | 'fusionRegistration' | 'fusionConfig' | 'petConfig'
   imageFormat?: 'png' | 'jpeg' | 'webp'
+  coordinateSpace?: 'canvas' | 'patient-lps'
+  expectedMprRevision?: number | null
+  expectedMprSamplingRevision?: number | null
+  patientPoint?: [number, number, number] | null
+  patientAnchor?: [number, number, number] | null
+  patientPivot?: [number, number, number] | null
+  expectedFusionRevision?: number | null
+  numericSliceContext?: NumericSliceContext | null
   measurementId?: string | null
   annotationId?: string | null
   viewportKey?: string | null
@@ -1189,6 +1312,7 @@ export interface ApiOperations {
   AnalyzeMtfApiV1ViewMtfAnalyzePost: { method: 'POST'; path: '/api/v1/view/mtf/analyze'; request: ViewMtfAnalyzeRequest; response: ViewMtfAnalyzeResponse }
   AnalyzeQaWaterApiV1ViewQaWaterAnalyzePost: { method: 'POST'; path: '/api/v1/view/qa/water/analyze'; request: ViewQaWaterAnalyzeRequest; response: ViewQaWaterAnalyzeResponse }
   SetViewSizeApiV1ViewSetSizePost: { method: 'POST'; path: '/api/v1/view/setSize'; request: ViewSetSizeRequest; response: OperationAcceptedResponse }
+  GetNumericSliceApiV1ViewSlicePost: { method: 'POST'; path: '/api/v1/view/slice'; request: SliceRequest; response: unknown }
   ReleaseWorkspaceApiV1WorkspaceReleasePost: { method: 'POST'; path: '/api/v1/workspace/release'; request: never; response: Record<string, unknown> }
   GetWorkspaceStatsApiV1WorkspaceStatsGet: { method: 'GET'; path: '/api/v1/workspace/stats'; request: never; response: Record<string, unknown> }
   HealthcheckHealthGet: { method: 'GET'; path: '/health'; request: never; response: Record<string, string> }

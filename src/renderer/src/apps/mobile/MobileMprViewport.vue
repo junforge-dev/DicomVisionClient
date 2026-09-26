@@ -532,8 +532,8 @@ function emitViewportDragStart(opType: ViewOperationType, viewportKey: MprViewpo
 
 function emitViewportDragEnd(opType: ViewOperationType, viewportKey: MprViewportKey): void {
   emit('viewportDrag', {
-    deltaX: 0,
-    deltaY: 0,
+    deltaX: isPinching ? 0 : totalDragDeltaX,
+    deltaY: isPinching ? totalPinchZoomDeltaY : totalDragDeltaY,
     opType,
     phase: 'end',
     viewportKey

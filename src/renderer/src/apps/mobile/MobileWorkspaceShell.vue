@@ -434,6 +434,10 @@ const activeSeriesId = computed(() =>
   viewer.selectedSeriesId.value
 )
 
+const isActiveMr = computed(() =>
+  viewer.seriesList.value.find(series => series.seriesId === activeSeriesId.value)?.modality?.toUpperCase() === 'MR'
+)
+
 const activeTitle = computed(() => {
   const tab = viewer.activeTab.value
   if (tab?.title) {
@@ -600,7 +604,8 @@ function createMobileResetTool(): MobileToolbarItem {
 }
 
 function withResetAfterMore(tools: MobileToolbarItem[]): MobileToolbarItem[] {
-  const normalizedTools = tools.filter((tool) => tool.key !== 'reset')
+  const normalizedTools = tools.filter((tool) => tool.key !== 'reset' &&
+    !(isActiveMr.value && ['qa', 'segmentation', 'volumeRemoveBed'].includes(tool.key)))
   const moreIndex = normalizedTools.findIndex((tool) => tool.key === 'more')
   const resetTool = createMobileResetTool()
   if (moreIndex < 0) {
@@ -1131,7 +1136,7 @@ const mobileSheetTabs = computed<Array<{ key: MobileSheetTabKey; icon: string; l
     )
   }
 
-  return tabs
+  return isActiveMr.value ? tabs.filter(tab => !['qa', 'segmentation'].includes(tab.key)) : tabs
 })
 
 const sheetTitle = computed(() => {
@@ -1957,9 +1962,7 @@ async function openFirstMobileLoadedSeries(loadedSeries: FolderSeriesItem[]): Pr
     null
   )
   if (firstStackSeries) {
-    const viewType = isSeriesActionSupported(firstStackSeries, 'Stack')
-      ? 'Stack'
-      : resolveInitialSeriesViewType(firstStackSeries)
+    const viewType = resolveInitialSeriesViewType(firstStackSeries)
     await openSeriesView(firstStackSeries.seriesId, viewType)
   }
 }
@@ -4393,7 +4396,7 @@ onBeforeUnmount(() => {
 
           <div v-else-if="activeSheetKind === 'window'" class="mobile-shell__sheet-panel mobile-shell__window-panel">
             <div class="mobile-shell__sheet-scroll">
-              <section class="mobile-shell__window-section">
+              <section v-if="!isActiveMr" class="mobile-shell__window-section">
               <div class="mobile-shell__window-subhead">{{ isZh ? '系统预设' : 'System Presets' }}</div>
               <div class="mobile-shell__action-list mobile-shell__window-system-list">
                 <button

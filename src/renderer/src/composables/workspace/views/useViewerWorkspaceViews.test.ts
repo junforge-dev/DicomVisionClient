@@ -25,6 +25,7 @@ import {
   createEmptyMprTransformStates,
   createEmptyOrientationInfo,
   FUSION_OVERLAY_AXIAL_PANE_KEY,
+  FUSION_CT_AXIAL_PANE_KEY,
   FUSION_PET_AXIAL_PANE_KEY
 } from './viewerWorkspaceTabs'
 
@@ -2365,6 +2366,21 @@ describe('useViewerWorkspaceViews PET standalone pseudocolor updates', () => {
 describe('useViewerWorkspaceViews PET-only corner info', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  it('keeps CT window labels in the CT fusion pane even when PET metadata is present', () => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:ct'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createHarness()
+    viewerTabs.value[0].fusionViewIds![FUSION_CT_AXIAL_PANE_KEY] = 'fusion-ct-view'
+    views.updateTabImage('fusion-tab', {
+      viewId: 'fusion-ct-view', window_info: { ww: 350, wl: 40 },
+      fusionInfo: { ...createFusionInfo(2), paneRole: FUSION_CT_AXIAL_PANE_KEY, petUnit: 'SUVbw', petWindowMin: 0, petWindowMax: 4.49 },
+      cornerInfo: { topLeft: [], topRight: [], bottomLeft: ['W: 350 L: 40'], bottomRight: [], tags: { windowLevel: ['W: 350 L: 40'] } }
+    }, new Uint8Array([1]))
+    const corner = viewerTabs.value[0].fusionCornerInfos?.[FUSION_CT_AXIAL_PANE_KEY]
+    expect(corner?.bottomLeft).toContain('W: 350 L: 40')
+    expect(corner?.tags?.windowLevel).toEqual(['W: 350 L: 40'])
+    expect(corner?.bottomLeft.some(line => /SUV:|PET:/.test(line))).toBe(false)
   })
 
   it('keeps PET range lines for fusion PET-only panes while removing CT window lines', () => {

@@ -110,7 +110,7 @@ describe('MobileStackViewport', () => {
       { deltaX: 10, deltaY: 4, opType: VIEW_OPERATION_TYPES.pan, phase: 'move', viewportKey: 'single' }
     ])
     expect(wrapper.emitted('viewportDrag')).toContainEqual([
-      { deltaX: 0, deltaY: 0, opType: VIEW_OPERATION_TYPES.pan, phase: 'end', viewportKey: 'single' }
+      { deltaX: 10, deltaY: 4, opType: VIEW_OPERATION_TYPES.pan, phase: 'end', viewportKey: 'single' }
     ])
   })
 

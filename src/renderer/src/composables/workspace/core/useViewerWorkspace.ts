@@ -1,4 +1,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComputedRef, type Ref } from 'vue'
+import type { SliceHeader } from '../../../rendering/slice/protocol'
+import { acceptNumericMetrics, acceptSlice, applyLocalSliceOperation, getSliceViewport, releaseSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from '../../../rendering/slice/runtime'
 import {
   DRAG_ACTION_TYPES,
   STACK_DEFAULT_OPERATION,
@@ -45,6 +47,8 @@ import {
   usesContinuousDragPreview
 } from '../views/viewerViewportTargets'
 import { withViewSyncValue } from '../sync/viewSyncConfig'
+import { shouldRenderOnViewportReady } from './viewportReadyRender'
+import { petDisplayReset } from '../operations/petDisplayReset'
 import {
   applyPseudocolorToTabTargets,
   applyTransformPatchToTabTargets,
@@ -1407,11 +1411,11 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
-    if ((payload.action === 'reset' || payload.action === 'resetAll') && !isStackLikeViewType(tab.viewType) && tab.viewType !== '3D' && !isMprLikeViewType(tab.viewType)) {
+    if ((payload.action === 'reset' || payload.action === 'resetAll') && tab.viewType !== 'Montage' && !isStackLikeViewType(tab.viewType) && tab.viewType !== '3D' && !isMprLikeViewType(tab.viewType)) {
       return
     }
 
-    if ((payload.action === 'transformReset' || payload.action === 'transformZoomPreset') && !isStackLikeViewType(tab.viewType) && tab.viewType !== '3D' && !isMprLikeViewType(tab.viewType)) {
+    if ((payload.action === 'transformReset' || payload.action === 'transformZoomPreset') && tab.viewType !== 'Montage' && !isStackLikeViewType(tab.viewType) && tab.viewType !== '3D' && !isMprLikeViewType(tab.viewType)) {
       return
     }
 
@@ -1423,11 +1427,11 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
-    if (payload.action === 'pseudocolor' && !isStackLikeViewType(tab.viewType) && !isMprLikeViewType(tab.viewType)) {
+    if (payload.action === 'pseudocolor' && tab.viewType !== 'Montage' && !isStackLikeViewType(tab.viewType) && !isMprLikeViewType(tab.viewType)) {
       return
     }
 
-    if (payload.action === 'windowPreset' && !isStackLikeViewType(tab.viewType) && !isMprLikeViewType(tab.viewType)) {
+    if (payload.action === 'windowPreset' && tab.viewType !== 'Montage' && !isStackLikeViewType(tab.viewType) && !isMprLikeViewType(tab.viewType)) {
       return
     }
 
@@ -1652,19 +1656,15 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if (tab.viewType !== 'PETCTFusion') {
         return
       }
-      const preferredUnit = ['SUVbw', 'SUL', 'SUVbsa', 'kBqml', 'source']
-        .find((unit) => tab.petInfo?.unitOptions?.some((option) => option.unit === unit && option.available))
-        ?? tab.petInfo?.petUnit
-        ?? tab.fusionInfo?.petUnit
-        ?? 'source'
+      const reset = petDisplayReset(tab.petInfo, tab.fusionInfo?.petUnit)
       handleFusionConfigChange({ pseudocolorPreset: DEFAULT_FUSION_PET_PSEUDOCOLOR_PRESET })
       handleFusionConfigChange({
         petPanePseudocolorPreset: normalizePseudocolorPresetKey(defaultPetPseudocolorKey.value)
       })
-      handleFusionConfigChange({ petUnit: preferredUnit })
+      handleFusionConfigChange({ petUnit: reset.petUnit })
       handleFusionConfigChange({
-        petWindowMin: tab.petInfo?.autoWindowMin ?? DEFAULT_FUSION_PET_WINDOW_MIN,
-        petWindowMax: tab.petInfo?.autoWindowMax ?? DEFAULT_FUSION_PET_WINDOW_MAX
+        petWindowMin: reset.petWindowMin,
+        petWindowMax: reset.petWindowMax
       })
       return
     }
@@ -1711,20 +1711,14 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if ((tab.viewType !== 'PET' && tab.viewType !== 'MPR' && tab.viewType !== 'Montage' && tab.viewType !== '3D') || !tab.petInfo) {
         return
       }
-      const preferredUnit = ['SUVbw', 'SUL', 'SUVbsa', 'kBqml', 'source']
-        .find((unit) => tab.petInfo?.unitOptions?.some((option) => option.unit === unit && option.available))
-        ?? tab.petInfo.petUnit
-        ?? 'source'
       handlePetConfigChange({
         pseudocolorPreset: normalizePseudocolorPresetKey(defaultPetPseudocolorKey.value),
-        petUnit: preferredUnit,
-        petWindowMin: tab.petInfo.autoWindowMin ?? DEFAULT_FUSION_PET_WINDOW_MIN,
-        petWindowMax: tab.petInfo.autoWindowMax ?? DEFAULT_FUSION_PET_WINDOW_MAX
+        ...petDisplayReset(tab.petInfo)
       })
       return
     }
 
-    if (!hasOperableView(tab) && !isMprLikeViewType(tab.viewType)) {
+    if (tab.viewType !== 'Montage' && !hasOperableView(tab) && !isMprLikeViewType(tab.viewType)) {
       return
     }
 
@@ -2848,6 +2842,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   }
 
   function emitScheduledViewOperation(payload: ViewOperationPayload): void {
+    // Local display frames have no backend feedback to release the socket queue.
+    if (payload.opType !== VIEW_OPERATION_TYPES.reset && applyLocalSliceOperation(payload)) return
     if (
       payload.opType === VIEW_OPERATION_TYPES.window &&
       (
@@ -3389,45 +3385,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     return true
   }
 
-  function hasReadyViewport(payload: WorkspaceReadyPayload, viewportKey: string): boolean {
-    const element = payload.viewportElements?.[viewportKey] ?? payload.element ?? null
-    return Boolean(
-      element?.isConnected &&
-        element.dataset.activeRenderSurface &&
-        element.dataset.viewportKey === viewportKey
-    )
-  }
-
-  function shouldRenderOnViewportReady(tab: ViewerTabItem | null, payload: WorkspaceReadyPayload): boolean {
-    if (!tab || isViewLoading.value) {
-      return false
-    }
-    if (tab.viewType === '3D') {
-      return Boolean(tab.viewId && !tab.imageSrc && hasReadyViewport(payload, 'volume'))
-    }
-    if (isStackLikeViewType(tab.viewType)) {
-      return Boolean(tab.viewId && !tab.imageSrc && hasReadyViewport(payload, 'single'))
-    }
-    if (tab.viewType === 'MPR') {
-      return Boolean(
-        Object.values(tab.viewportViewIds ?? {}).some(Boolean) &&
-          Object.values(tab.viewportImages ?? {}).some((imageSrc) => !imageSrc) &&
-          (hasReadyViewport(payload, 'mpr-ax') || hasReadyViewport(payload, 'mpr-cor') || hasReadyViewport(payload, 'mpr-sag'))
-      )
-    }
-    if (tab.viewType === 'PETCTFusion') {
-      return Boolean(
-        Object.values(tab.fusionViewIds ?? {}).some(Boolean) &&
-          Object.values(tab.fusionImages ?? {}).some((imageSrc) => !imageSrc) &&
-          FUSION_PANE_KEYS.some((viewportKey) => hasReadyViewport(payload, viewportKey))
-      )
-    }
-    return false
-  }
-
   function renderActiveTabWhenViewportReady(payload: WorkspaceReadyPayload): void {
     const tab = activeTab.value
-    if (!tab || !shouldRenderOnViewportReady(tab, payload) || stageReadyRenderKeys.has(tab.key)) {
+    if (!tab || !shouldRenderOnViewportReady(tab, payload, isViewLoading.value) || stageReadyRenderKeys.has(tab.key)) {
       return
     }
 
@@ -3524,6 +3484,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       closingViewIds.forEach((viewId) => {
         if (viewId) {
           clearHoverSample(viewId)
+          releaseSliceViewport(viewId)
         }
       })
     },
@@ -3775,6 +3736,18 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     scheduleMissingMprImageRecovery(tab.key)
   }
 
+  function handleSliceResult(header: SliceHeader, binary: ArrayBuffer | Uint8Array): void {
+    if (!views.findTabByViewId(header.viewId)) return
+    try { acceptSlice(header, binary) } catch (error) { handleImageError({ message: String(error) }) }
+  }
+  const unsubscribeSlices = subscribeSlices(view => {
+    const tab = views.findTabByViewId(view.frame.header.viewId)
+    if (tab) views.updateTabImage(tab.key, slicePresentation(view), new Uint8Array(), {}, view.source)
+  })
+  onBeforeUnmount(unsubscribeSlices)
+  const unsubscribeSliceErrors = subscribeSliceErrors(handleImageError)
+  onBeforeUnmount(unsubscribeSliceErrors)
+
   function handleImageMetadataUpdate(payload: Partial<ViewImageResponse> | undefined): void {
     const viewId = payload?.viewId
     if (!viewId || !payload) {
@@ -3796,6 +3769,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (!viewId) {
       return
     }
+    // Numeric pixels and their canonical overlays are committed together.
+    if (acceptNumericMetrics(payload)) return
 
     const tab = views.findTabByViewId(viewId)
     if (!tab) {
@@ -4097,6 +4072,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     onHoverInfo: handleHoverInfo,
     onImageError: handleImageError,
     onImageUpdate: handleImageUpdate,
+    onSliceResult: handleSliceResult,
     onImageMetadataUpdate: handleImageMetadataUpdate,
     onMprStateUpdate: handleMprStateUpdate,
     onViewProgress: handleViewProgress

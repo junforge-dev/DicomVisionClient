@@ -114,10 +114,17 @@ const releaseView = spawnSync('gh', ['release', 'view', args.tag, '--repo', args
 if (releaseView.status !== 0) {
   const notesPath = resolve(clientRoot, 'release-notes', `${args.tag}.md`)
   const createArgs = ['release', 'create', args.tag, '--repo', args.repo, '--verify-tag', '--title', `DicomVision ${args.tag}`]
+  if (packageJson.release?.prerelease) {
+    createArgs.push('--prerelease', '--latest=false')
+  }
   if (existsSync(notesPath)) {
     createArgs.push('--notes-file', notesPath)
   }
   run('gh', createArgs)
+}
+
+if (packageJson.release?.prerelease) {
+  run('gh', ['release', 'edit', args.tag, '--repo', args.repo, '--prerelease', '--latest=false'])
 }
 
 const uploadPaths = [...assetNames, 'SHA256SUMS-macos.txt'].map((name) => resolve(distRoot, name))

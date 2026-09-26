@@ -113,7 +113,7 @@ export function useWorkspaceViewExport(options: WorkspaceViewExportOptions) {
       exportUi.showExportNotice(result, format)
     } catch (error) {
       console.error('Failed to export current view.', error)
-      exportUi.showExportFailureNotice()
+      exportUi.showExportFailureNotice(error)
     }
   }
 

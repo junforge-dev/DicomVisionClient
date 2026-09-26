@@ -7,6 +7,7 @@ import {
   clientRoot,
   getExpectedMacArtifactPath,
   getHostMacArch,
+  getPackageVersion,
   normalizeMacArch,
   outputRoot,
   readCommand,
@@ -145,8 +146,12 @@ function runSmokeTest(appPath) {
 const args = parseArgs()
 assertMacOS()
 
-const dmgPath = getExpectedMacArtifactPath(args.arch, 'dmg')
-const zipPath = getExpectedMacArtifactPath(args.arch, 'zip')
+const artifactPath = (ext) => {
+  const archPath = getExpectedMacArtifactPath(args.arch, ext)
+  return existsSync(archPath) ? archPath : resolve(outputRoot, `DicomVision-${getPackageVersion()}-Setup.${ext}`)
+}
+const dmgPath = artifactPath('dmg')
+const zipPath = artifactPath('zip')
 assertFileExists(dmgPath, 'macOS DMG artifact')
 assertFileExists(zipPath, 'macOS ZIP artifact')
 

@@ -5,7 +5,10 @@ import vue from '@vitejs/plugin-vue'
 import type { PluginOption } from 'vite'
 import vuetify from 'vite-plugin-vuetify'
 
-const packageJson = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8')) as { version: string }
+const packageJson = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8')) as {
+  version: string
+  release?: { numericSlices?: boolean }
+}
 
 export const rendererInput = {
   index: resolve('src/renderer/index.html')
@@ -17,7 +20,10 @@ export const rendererResolveAlias = {
 }
 
 export const rendererDefine = {
-  __APP_VERSION__: JSON.stringify(packageJson.version)
+  __APP_VERSION__: JSON.stringify(packageJson.version),
+  'import.meta.env.VITE_CLIENT_SLICE_RENDERING': JSON.stringify(
+    process.env.VITE_CLIENT_SLICE_RENDERING ?? (packageJson.release?.numericSlices ? '1' : '0')
+  )
 }
 
 export function createRendererPlugins(): PluginOption[] {

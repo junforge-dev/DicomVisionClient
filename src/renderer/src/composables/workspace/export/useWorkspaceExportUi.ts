@@ -1,4 +1,5 @@
 import { computed, nextTick, ref, type ComputedRef, type Ref } from 'vue'
+import { isAxiosError } from 'axios'
 import { openExportLocation, type ExportedFileResult } from '../../../platform/exporting'
 import { viewerRuntime } from '../../../platform/runtime'
 import type { WorkspaceExportCopy } from '../../ui/uiMessages'
@@ -133,11 +134,18 @@ export function useWorkspaceExportUi(copy: ComputedRef<WorkspaceExportCopy>, inp
     closeExportNameDialog(normalizedName)
   }
 
-  function showExportFailureNotice(): void {
+  function showExportFailureNotice(error?: unknown): void {
+    let detail = error instanceof Error ? error.message : undefined
+    if (isAxiosError(error) && error.response?.data instanceof ArrayBuffer) {
+      try {
+        const body = JSON.parse(new TextDecoder().decode(error.response.data))
+        if (typeof body.detail === 'string') detail = body.detail
+      } catch { /* Non-JSON responses use the original error message. */ }
+    }
     clearExportNoticeTimer()
     exportNotice.value = {
       canOpenLocation: false,
-      message: copy.value.exportFailedMessage,
+      message: detail || copy.value.exportFailedMessage,
       title: copy.value.exportFailed
     }
   }

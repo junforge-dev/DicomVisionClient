@@ -1,5 +1,6 @@
 import { nextTick, watch, type ComputedRef, type Ref } from 'vue'
 import { VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
+import { copySliceDisplays, getSliceViewport, resizeSliceViewport } from '../../../rendering/slice/runtime'
 import { resolveBackendAssetUrl } from '../../../services/apiBase'
 import { getWorkspaceId, WORKSPACE_HEADER } from '../../../services/workspaceIdentity'
 import { stripVolumeCornerInfo } from '../../ui/viewportCornerInfo'
@@ -1210,6 +1211,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     if (isVolumeSlot) {
       return {
         ...slot,
+        seriesModality: series?.modality,
         viewType: '3D',
         sourceViewType: '3D',
         viewportKey: slot.viewportKey ?? 'volume',
@@ -1223,6 +1225,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     )
     return {
       ...slot,
+      seriesModality: series?.modality,
       viewType: isPetSlot ? 'PET' : 'Stack',
       sourceViewType: isPetSlot ? 'PET' : slot.sourceViewType ?? 'Stack',
       viewportKey: slot.viewportKey ?? 'single',
@@ -2056,7 +2059,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   }
 
   async function applyFourDPhase(tabKey: string, phaseIndex: number, phaseOptions: SetFourDPhaseOptions = {}): Promise<void> {
-    const tab = options.viewerTabs.value.find((item) => item.key === tabKey)
+    let tab = options.viewerTabs.value.find((item) => item.key === tabKey)
     if (!tab || tab.viewType !== '4D') {
       return
     }
@@ -2068,6 +2071,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       return createEmptyCornerInfo()
     })
     const sourceViewId = getFourDMprStateSourceViewId(tab)
+    const sourceViewIds = { ...tab.viewportViewIds }
     const phaseKey = getFourDPhaseKey(normalizedPhaseIndex)
     const existingViewIds = tab.fourDPhaseViewIds?.[phaseKey]
     const hasExistingViewIds = hasCompleteMprViewportViewIds(existingViewIds)
@@ -2080,6 +2084,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     const displayViewIds = hasExistingViewIds
       ? existingViewIds
       : createEmptyMprViewIds()
+    copySliceDisplays(sourceViewIds, displayViewIds)
+    tab = options.viewerTabs.value.find((item) => item.key === tabKey) ?? tab
     const displayState = getFourDPhaseDisplayState(tab, normalizedPhaseIndex, options.seriesCornerInfoMap.value)
 
     options.viewerTabs.value = options.viewerTabs.value.map((item) =>
@@ -2153,6 +2159,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       }
     }
 
+    copySliceDisplays(sourceViewIds, viewIds)
     const finalRenderedTab = options.viewerTabs.value.find((item) => item.key === tabKey)
     const renderedDisplayState =
       finalRenderedTab?.viewType === '4D'
@@ -3922,6 +3929,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   }
 
   function normalizeFusionPetCornerInfo(cornerInfo: CornerInfo, fusionInfo: FusionInfo, paneKey: FusionPaneKey): CornerInfo {
+    if (paneKey === FUSION_CT_AXIAL_PANE_KEY) return cornerInfo
     const label = formatFusionPetWindowLabel(fusionInfo)
     const isPetOnlyPane = paneKey === FUSION_PET_AXIAL_PANE_KEY || paneKey === FUSION_PET_CORONAL_MIP_PANE_KEY
     const isMipPane = paneKey === FUSION_PET_CORONAL_MIP_PANE_KEY
@@ -4409,6 +4417,11 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
   async function postViewSizeUpdate(update: ViewSizeUpdate | null, renderOnBind = true): Promise<void> {
     if (!update) {
+      return
+    }
+    if (getSliceViewport(update.viewId)) {
+      resizeSliceViewport(update.viewId, update.size.width, update.size.height)
+      viewSizeCache.set(update.viewId, `${update.size.width}x${update.size.height}`)
       return
     }
 

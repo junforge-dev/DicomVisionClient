@@ -36,6 +36,7 @@ import ViewportQaWaterOverlay from '../overlays/ViewportQaWaterOverlay.vue'
 import ViewportScaleBarOverlay from '../overlays/ViewportScaleBarOverlay.vue'
 import ViewportVoiOverlay from '../overlays/ViewportVoiOverlay.vue'
 import ViewerPresentedImage from './ViewerPresentedImage.vue'
+import ViewerNumericSlice from './ViewerNumericSlice.vue'
 import type { OverlayImageFrame } from '../overlays/overlayGeometry'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
 import {
@@ -729,6 +730,17 @@ function handlePresentedImage(image: HTMLImageElement, source: string): void {
   })
 }
 
+function handlePresentedSlice(source: string): void {
+  presentedSource.value = source
+  const frame = pendingRenderedFrames.get(source)
+  if (frame) presentedFrame.value = frame
+  pendingRenderedFrames.clear()
+  imageRef.value = null
+  scheduleStageMetricsUpdate()
+  emit('imageLoaded', props.viewportKey)
+  emit('framePresented', { viewportKey: props.viewportKey, sourceSliceIndex: frame?.sourceSliceIndex ?? null })
+}
+
 function handlePresentedImageError(source: string): void {
   pendingRenderedFrames.delete(source)
 }
@@ -895,7 +907,7 @@ watch(
       :data-viewport-key="viewportKey"
     >
       <ViewerPresentedImage
-        v-if="!webRtcStream"
+        v-if="!webRtcStream && !imageSrc.startsWith('slice:')"
         :alt="alt"
         :display-class="[
           'viewer-image block h-full w-full select-none object-contain object-center pointer-events-none',
@@ -906,6 +918,7 @@ watch(
         @error="handlePresentedImageError"
         @presented="handlePresentedImage"
       />
+      <ViewerNumericSlice v-if="imageSrc.startsWith('slice:')" :source="imageSrc" :alt="alt" @presented="handlePresentedSlice" />
       <video
         v-if="webRtcStream"
         ref="videoRef"

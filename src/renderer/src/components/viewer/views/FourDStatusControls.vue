@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { VMenu } from 'vuetify/components'
 import AppIcon from '../../AppIcon.vue'
 import type { FourDPhaseItem } from '../../../types/viewer'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'

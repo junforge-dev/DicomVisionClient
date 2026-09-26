@@ -1,0 +1,330 @@
+import { describe, expect, it, vi } from 'vitest'
+import { decodeHttpSlice, decodeSlice, type SliceHeader } from './protocol'
+import { displayMatrix, invertDisplay, patientToScreen, project2, screenToPatient } from './geometry'
+import { colorAt, initialDisplay, windowIndex } from './display'
+import { LatestSliceQueue, SliceCache } from './cache'
+import { canvasNormalizedPointToWorld, worldPointToCanvasNormalized } from '../../composables/measurements/mprVoiGeometry'
+import { acceptSlice, applyLocalSliceOperation, clearSliceViewports, copySliceDisplays, getSliceViewport, hoverSlice, prepareSliceOperation, resizeSliceViewport, slicePresentation, subscribeSlices } from './runtime'
+
+function header(): SliceHeader {
+  return { protocol: 'slice-v1', viewId: 'test', requestId: 'r1', generation: 1, frameId: 'frame1', dataVersion: 'v1', byteOrder: 'little',
+    geometry: { width: 2, height: 2, spacing: [.5, 2], frameOfReferenceUid: 'patient',
+      pixelToPatient: [[.5,0,0,10], [0,2,0,20], [0,0,1,30], [0,0,0,1]],
+      patientToPixel: [[2,0,0,-20], [0,.5,0,-10], [0,0,1,-30], [0,0,0,1]] },
+    layers: [{ key: 'image', dtype: 'float32', channels: 1, byteOffset: 0, byteLength: 16, unit: 'HU', monochrome1: false }],
+    metadata: { window_info: { ww: 1, wl: .5 }, renderRevision: 1 } }
+}
+const samples = () => new Float32Array([0, .25, .5, NaN]).buffer
+
+describe('slice-v1 protocol', () => {
+  it('preserves unwindowed fractional samples and invalid values', () => {
+    const frame = decodeSlice(header(), samples())
+    expect([...frame.layers[0].values]).toEqual([0, .25, .5, NaN])
+  })
+  it('accepts HTTP JSON plus unaligned little-endian binary', () => {
+    const metadata = new TextEncoder().encode(JSON.stringify(header()))
+    const wire = new Uint8Array(4 + metadata.length + 16)
+    new DataView(wire.buffer).setUint32(0, metadata.length, true)
+    wire.set(metadata, 4); wire.set(new Uint8Array(samples()), 4 + metadata.length)
+    expect(decodeHttpSlice(wire.buffer).layers[0].values[2]).toBe(.5)
+  })
+  it('rejects truncated, overlapping and oversized layers', () => {
+    expect(() => decodeSlice(header(), new ArrayBuffer(12))).toThrow()
+    const invalid = header(); invalid.layers[0].byteOffset = 4
+    expect(() => decodeSlice(invalid, samples())).toThrow()
+    invalid.geometry.width = 1e12
+    expect(() => decodeSlice(invalid, samples())).toThrow()
+  })
+})
+
+describe('patient geometry and display', () => {
+  it.each([0, 37, 90])('aligns MPR segmentation with numeric pixel centers at rotation %s', (rotation) => {
+    clearSliceViewports()
+    const h = header()
+    h.metadata.mprPlane = {
+      viewport: 'mpr-ax', centerWorld: [10.25, 21, 30], cursorCenterWorld: [10.25, 21, 30],
+      rowWorld: [0, 1, 0], colWorld: [1, 0, 0], normalWorld: [0, 0, 1],
+      row: [0, 1, 0], col: [1, 0, 0], normal: [0, 0, 1],
+      pixelSpacingRowMm: 2, pixelSpacingColMm: .5, pixelSpacingNormalMm: 1,
+      outputShape: [2, 2], isOblique: false
+    }
+    acceptSlice(h, samples()); resizeSliceViewport('test', 970, 570)
+    const view = getSliceViewport('test')!
+    view.display.transform = { zoom: 2.4, pan: [71, -32], rotation, flipX: true, flipY: false }
+    const plane = slicePresentation(view).mprPlane!
+    const matrix = displayMatrix(h.geometry, view.display.transform, view.width, view.height)
+    const frame = { width: view.width, height: view.height }
+    for (const point of [[10, 20, 30], [10.5, 20, 30], [10.5, 22, 30], [10, 22, 30]] as const) {
+      const screen = patientToScreen(point, h.geometry, matrix)!
+      const overlay = worldPointToCanvasNormalized(plane, [...point], frame)
+      expect(overlay.x * view.width).toBeCloseTo(screen[0], 2)
+      expect(overlay.y * view.height).toBeCloseTo(screen[1], 2)
+      const hit = canvasNormalizedPointToWorld(plane, { x: screen[0] / view.width, y: screen[1] / view.height }, frame)
+      hit.forEach((value, axis) => expect(value).toBeCloseTo(point[axis], 3))
+    }
+    clearSliceViewports()
+  })
+  it('uses one reversible transform for every rotated/flipped handle', () => {
+    const geometry = header().geometry
+    for (const rotation of [-150, -45, 0, 25, 90]) for (const flipX of [false, true]) {
+      const matrix = displayMatrix(geometry, { zoom: 6, pan: [71,-32], rotation, flipX, flipY: true }, 970, 570)
+      for (const point of [[0,0], [1,0], [1,1], [0,1]] as const) {
+        const screen = project2(matrix, point)
+        const patient = screenToPatient(screen, geometry, matrix)!
+        const roundTrip = patientToScreen(patient, geometry, matrix)!
+        expect(roundTrip[0]).toBeCloseTo(screen[0], 10); expect(roundTrip[1]).toBeCloseTo(screen[1], 10)
+        const pixel = project2(invertDisplay(matrix), screen)
+        expect(pixel[0]).toBeCloseTo(point[0], 10); expect(pixel[1]).toBeCloseTo(point[1], 10)
+      }
+    }
+  })
+  it('keeps PET windows smaller than one and masks invalid samples', () => {
+    const frame = decodeSlice(header(), samples()), display = initialDisplay(frame)
+    display.layers.image.width = .5; display.layers.image.center = .25
+    expect(windowIndex(.25, display.layers.image)).toBe(127)
+    expect(colorAt(frame, display, 1, 1)).toEqual([0,0,0])
+    expect(colorAt(frame, display, 0, 1)).toEqual([255,255,255])
+  })
+  it('does not invent patient coordinates when geometry is absent', () => {
+    const geometry = { ...header().geometry, pixelToPatient: null, patientToPixel: null, spacing: null }
+    expect(screenToPatient([20,40], geometry, [1,0,0,1,0,0])).toBeNull()
+  })
+})
+
+describe('bounded cache and latest-only sampling', () => {
+  it('enforces byte limits with LRU eviction', () => {
+    const cache = new SliceCache(32), frame = decodeSlice(header(), samples())
+    cache.put('a', frame); cache.put('b', frame); cache.get('a'); cache.put('c', frame)
+    expect(cache.get('b')).toBeUndefined(); expect(cache.byteLength).toBe(32)
+    cache.clear(); expect(cache.byteLength).toBe(0)
+  })
+  it('replaces the pending request and never presents stale responses', async () => {
+    let finish!: (value: ReturnType<typeof decodeSlice>) => void
+    const frame = decodeSlice(header(), samples())
+    const fetch = vi.fn(() => new Promise<ReturnType<typeof decodeSlice>>(resolve => { finish = resolve }))
+    const present = vi.fn(), queue = new LatestSliceQueue(new SliceCache(128), fetch, present, vi.fn())
+    queue.request('a', 'a'); queue.request('b', 'b'); queue.request('c', 'c')
+    expect(fetch).toHaveBeenCalledTimes(1)
+    finish(frame); await Promise.resolve()
+    expect(fetch).toHaveBeenLastCalledWith('c', 3); expect(present).not.toHaveBeenCalled()
+    finish(frame); await Promise.resolve()
+    expect(present).toHaveBeenCalledTimes(1)
+    queue.request('c', 'c'); expect(fetch).toHaveBeenCalledTimes(2)
+    queue.dispose()
+  })
+})
+
+describe('local display state isolation', () => {
+  it('preserves fractional MR windows through zero-motion and fine window drags', () => {
+    clearSliceViewports()
+    const h = header()
+    h.metadata.modality = 'MR'
+    h.metadata.window_info = { ww: .08, wl: 0 }
+    h.layers[0].unit = 'a.u.'
+    h.layers[0].monochrome1 = true
+    acceptSlice(h, samples())
+    applyLocalSliceOperation({ viewId: 'test', opType: 'window', actionType: 'start' })
+    applyLocalSliceOperation({ viewId: 'test', opType: 'window', actionType: 'move', x: 0, y: 0 })
+    expect(getSliceViewport('test')!.display.layers.image.width).toBe(.08)
+    expect(getSliceViewport('test')!.display.layers.image.center).toBe(0)
+    applyLocalSliceOperation({ viewId: 'test', opType: 'window', actionType: 'end', x: 1, y: 1 })
+    expect(getSliceViewport('test')!.display.layers.image.width).toBeCloseTo(.0802)
+    expect(getSliceViewport('test')!.display.layers.image.center).toBeCloseTo(-.0002)
+    expect(getSliceViewport('test')!.display.layers.image.invert).toBe(true)
+    expect(colorAt(getSliceViewport('test')!.frame, getSliceViewport('test')!.display, 1, 1)).toEqual([0, 0, 0])
+  })
+  it('carries display settings across fresh and cached 4D phases without copying frame identity', () => {
+    clearSliceViewports()
+    for (const id of ['first-ax', 'first-cor', 'second-ax', 'second-cor']) {
+      const h = header(); h.viewId = id; h.frameId = id
+      acceptSlice(h, samples())
+    }
+    applyLocalSliceOperation({ viewId: 'first-ax', opType: 'window', ww: 1500, wl: -600 })
+    applyLocalSliceOperation({ viewId: 'first-ax', opType: 'pan', x: 24, y: -15 })
+    const sources = { ax: 'first-ax', cor: 'first-cor' }, targets = { ax: 'second-ax', cor: 'second-cor' }
+    const originalFrame = getSliceViewport('second-ax')!.frame
+    copySliceDisplays(sources, targets)
+    expect(getSliceViewport('second-ax')!.display).toEqual(getSliceViewport('first-ax')!.display)
+    expect(getSliceViewport('second-ax')!.display).not.toBe(getSliceViewport('first-ax')!.display)
+    expect(getSliceViewport('second-cor')!.display.transform.pan).toEqual([0, 0])
+    expect(getSliceViewport('second-ax')!.frame).toBe(originalFrame)
+    applyLocalSliceOperation({ viewId: 'second-ax', opType: 'window', ww: 350, wl: 40 })
+    copySliceDisplays(targets, sources)
+    expect(getSliceViewport('first-ax')!.display.layers.image.width).toBe(350)
+    const newer = { ...header(), viewId: 'first-ax', frameId: 'newer', generation: 2 }
+    acceptSlice(newer, samples())
+    expect(getSliceViewport('first-ax')!.display.layers.image.width).toBe(350)
+  })
+  it('updates all MPR windows during drag without changing another group', () => {
+    clearSliceViewports()
+    for (const id of ['ax', 'cor', 'sag', 'other']) {
+      const h = header(); h.viewId = id; h.metadata.viewGroupId = id === 'other' ? 'other' : 'mpr'
+      acceptSlice(h, samples())
+    }
+    applyLocalSliceOperation({ viewId: 'ax', opType: 'window', actionType: 'start' })
+    applyLocalSliceOperation({ viewId: 'ax', opType: 'window', actionType: 'move', x: 15, y: 5 })
+    const expected = getSliceViewport('ax')!.display.layers.image
+    expect(getSliceViewport('cor')!.display.layers.image).toEqual(expected)
+    expect(getSliceViewport('sag')!.display.layers.image).toEqual(expected)
+    expect(getSliceViewport('other')!.display.layers.image.width).toBe(1)
+  })
+  it('keeps PET zero-based, clamps to the selected unit control and updates auto metadata', () => {
+    clearSliceViewports()
+    const h = header(); h.layers[0].unit = 'source'
+    h.metadata.petInfo = { petUnit: 'SUVbw', petWindowMin: 0, petWindowMax: .5, controlWindowMax: 30, unitOptions: [
+      { unit: 'SUVbw', label: 'g/ml', available: true, scale: .01, autoWindowMin: 0, autoWindowMax: .5, controlWindowMax: 30 },
+      { unit: 'kBq/ml', label: 'kBq/ml', available: true, scale: .001, autoWindowMin: 0, autoWindowMax: .05, controlWindowMax: 1 }
+    ] } as NonNullable<SliceHeader['metadata']['petInfo']>
+    acceptSlice(h, samples())
+    applyLocalSliceOperation({ viewId: 'test', opType: 'petConfig', petUnit: 'kBq/ml' })
+    let pet = slicePresentation(getSliceViewport('test')!).petInfo!
+    expect(pet.controlWindowMax).toBe(1); expect(pet.autoWindowMax).toBe(.05)
+    applyLocalSliceOperation({ viewId: 'test', opType: 'window', actionType: 'start' })
+    applyLocalSliceOperation({ viewId: 'test', opType: 'window', actionType: 'move', x: 55, y: 20 })
+    pet = slicePresentation(getSliceViewport('test')!).petInfo!
+    expect(pet.petWindowMin).toBe(0); expect(pet.petWindowMax).toBeCloseTo(.085)
+    applyLocalSliceOperation({ viewId: 'test', opType: 'window', actionType: 'end', x: 1e6, y: 0 })
+    pet = slicePresentation(getSliceViewport('test')!).petInfo!
+    expect(pet.petWindowMin).toBe(0); expect(pet.petWindowMax).toBe(1)
+  })
+  it('stores local line measurements in patient coordinates and restores them on cached frames', () => {
+    clearSliceViewports(); acceptSlice(header(), samples()); resizeSliceViewport('test', 400, 400)
+    const view = getSliceViewport('test')!
+    const matrix = displayMatrix(view.frame.header.geometry, view.display.transform, 400, 400)
+    const points = [[0, 0], [1, 1]].map(p => { const s = project2(matrix, p as [number, number]); return { x: s[0] / 400, y: s[1] / 400 } })
+    expect(applyLocalSliceOperation({ viewId: 'test', opType: 'measurement', subOpType: 'line', actionType: 'end', points, measurementId: 'line' })).toBe(true)
+    expect(slicePresentation(view).measurements?.[0].labelLines).toEqual(['2.1 mm'])
+    applyLocalSliceOperation({ viewId: 'test', opType: 'transform2d', rotationDegrees: 30, zoom: 2 })
+    expect(slicePresentation(view).measurements?.[0].points).not.toEqual(points)
+    expect(slicePresentation(view).measurements?.[0].labelLines).toEqual(['2.1 mm'])
+    const next = header(); next.frameId = 'different'
+    acceptSlice(next, samples()); expect(slicePresentation(getSliceViewport('test')!).measurements).toEqual([])
+    acceptSlice(header(), samples()); expect(slicePresentation(getSliceViewport('test')!).measurements).toHaveLength(1)
+    applyLocalSliceOperation({ viewId: 'test', opType: 'measurement', actionType: 'delete', measurementId: 'line' })
+    expect(slicePresentation(getSliceViewport('test')!).measurements).toEqual([])
+  })
+  it('commits all MPR planes before publishing any member of a batch', () => {
+    clearSliceViewports()
+    const first = header(), second = header()
+    first.viewId = 'ax'; second.viewId = 'cor'
+    for (const [item, viewport] of [[first, 'mpr-ax'], [second, 'mpr-cor']] as const) {
+      item.metadata = { ...item.metadata, viewGroupId: 'group', mprBatchId: 'batch', mprRevision: 2, mprBatchViewportKeys: ['mpr-ax', 'mpr-cor'],
+        mprPlane: { viewport } as NonNullable<SliceHeader['metadata']['mprPlane']> }
+    }
+    const published: string[] = []
+    const unsubscribe = subscribeSlices(view => {
+      expect(getSliceViewport('ax')).toBeDefined(); expect(getSliceViewport('cor')).toBeDefined()
+      published.push(view.frame.header.viewId)
+    })
+    expect(acceptSlice(first, samples())).toBeNull(); expect(getSliceViewport('ax')).toBeUndefined()
+    acceptSlice(second, samples()); expect(published).toEqual(['ax', 'cor'])
+    unsubscribe(); clearSliceViewports()
+  })
+  it('crosshair presentation and drag share the inverse patient transform after local rotation', () => {
+    clearSliceViewports()
+    const h = header()
+    h.metadata.mprRevision = 4
+    h.metadata.crosshairPatient = { center: [10.5,20,30], horizontal: [1,0,0], vertical: [0,1,0], horizontalSlab: null, verticalSlab: null }
+    acceptSlice(h, samples()); resizeSliceViewport('test', 400, 500)
+    applyLocalSliceOperation({ viewId: 'test', opType: 'transform2d', rotationDegrees: 37, hor_flip: true })
+    const view = getSliceViewport('test')!, crosshair = slicePresentation(view).mpr_crosshair!
+    const payload = prepareSliceOperation({ viewId: 'test', opType: 'crosshair', x: crosshair.centerX, y: crosshair.centerY })!
+    expect(payload.coordinateSpace).toBe('patient-lps'); expect(payload.expectedMprRevision).toBe(4)
+    payload.patientPoint!.forEach((value, i) => expect(value).toBeCloseTo(h.metadata.crosshairPatient!.center[i], 10))
+  })
+  it('uses the confirmed sampling revision for segmentation independently of render ordering', () => {
+    clearSliceViewports()
+    const h = header()
+    h.metadata.viewType = 'AX'
+    h.metadata.mprRevision = 12
+    h.metadata.mprSamplingRevision = 3
+    acceptSlice(h, samples())
+    const operation = () => prepareSliceOperation({ viewId: 'test', opType: 'mprSegmentation', actionType: 'end' })!
+    expect(operation()).toMatchObject({ coordinateSpace: 'patient-lps', expectedMprRevision: 12, expectedMprSamplingRevision: 3 })
+    acceptSlice({ ...h, metadata: { ...h.metadata, mprRevision: 15 } }, samples())
+    expect(operation()).toMatchObject({ expectedMprRevision: 15, expectedMprSamplingRevision: 3 })
+    acceptSlice({ ...h, metadata: { ...h.metadata, mprRevision: 16, mprSamplingRevision: 4 } }, samples())
+    expect(operation().expectedMprSamplingRevision).toBe(4)
+    delete h.metadata.mprSamplingRevision
+    clearSliceViewports(); acceptSlice(h, samples())
+    expect(operation().expectedMprSamplingRevision).toBeUndefined()
+    expect(operation().expectedMprRevision).toBe(12)
+  })
+  it('fusion display changes update registered peers locally, but registration still goes to the server', () => {
+    clearSliceViewports()
+    const h = header()
+    h.layers = [{ ...h.layers[0], key: 'ct' }, { ...h.layers[0], key: 'pet', byteOffset: 16, unit: 'source' }]
+    h.metadata.viewGroupId = 'fusion-group'
+    h.metadata.fusionInfo = { paneRole: 'fusion-overlay-ax', ctSeriesId: 'ct', petSeriesId: 'pet', petPseudocolorPreset: 'hotiron',
+      ctWindow: { ww: 400, wl: 40 }, alpha: .5, revision: 1, registration: { translateRowMm: 0, translateColMm: 0, rotationDegrees: 0, saved: false } }
+    h.metadata.petInfo = { petUnit: 'SUVbw', petWindowMin: 0, petWindowMax: .5, unitOptions: [
+      { unit: 'SUVbw', label: 'g/ml', available: true, scale: .01, offset: 0 }
+    ] } as NonNullable<SliceHeader['metadata']['petInfo']>
+    acceptSlice(h, new Float32Array([0,20,40,60, 10,20,30,40]).buffer)
+    const ct = structuredClone(h)
+    ct.viewId = 'ct-pane'; ct.layers = [ct.layers[0]]
+    ct.metadata.fusionInfo!.paneRole = 'fusion-ct-ax'
+    acceptSlice(ct, samples())
+    for (const role of ['fusion-pet-ax', 'fusion-pet-cor-mip'] as const) {
+      const petPane = structuredClone(h)
+      petPane.viewId = role; petPane.layers = [{ ...h.layers[1], byteOffset: 0 }]
+      petPane.metadata.fusionInfo!.paneRole = role
+      acceptSlice(petPane, samples())
+    }
+    resizeSliceViewport('ct-pane', 400, 400)
+    const ctView = getSliceViewport('ct-pane')!
+    const ctPoint = project2(displayMatrix(ct.geometry, ctView.display.transform, 400, 400), [1, 0])
+    const ctHover = hoverSlice('ct-pane', ctPoint[0] / 400, ctPoint[1] / 400)
+    expect(ctHover?.pixelValue).toBe(.25)
+    expect(ctHover?.valueUnit).toBe('HU')
+    resizeSliceViewport('test', 400, 400)
+    const petHover = hoverSlice('test', ctPoint[0] / 400, ctPoint[1] / 400)
+    expect(petHover?.pixelValue).toBeCloseTo(.2)
+    expect(petHover?.valueUnit).toBe('g/ml')
+    expect(slicePresentation(getSliceViewport('ct-pane')!).petInfo?.petWindowMax).toBe(.5)
+    expect(getSliceViewport('test')!.display.layers.ct.width).toBe(400)
+    expect(applyLocalSliceOperation({ viewId: 'test', opType: 'fusionConfig', fusionAlpha: .8, fusionPetWindowMin: 0, fusionPetWindowMax: .3 })).toBe(true)
+    const view = getSliceViewport('test')!
+    expect(view.display.layers.pet.width).toBe(.3); expect(view.display.alpha).toBe(.8)
+    expect(slicePresentation(view).fusionInfo?.petWindowMax).toBe(.3)
+    const ctPet = slicePresentation(getSliceViewport('ct-pane')!).petInfo!
+    expect(ctPet.petWindowMin).toBe(0); expect(ctPet.petWindowMax).toBe(.3)
+    expect(ctPet.pseudocolorPreset).toBe('hotiron')
+    applyLocalSliceOperation({ viewId: 'test', opType: 'pseudocolor', pseudocolorPreset: 'rainbow', fusionPseudocolorTargets: ['fusion-overlay-ax'] })
+    expect(view.display.layers.pet.preset).toBe('rainbow')
+    expect(view.display.layers.ct.preset).toBe('bw')
+    expect(slicePresentation(view).color?.pseudocolorPreset).toBe('rainbow')
+    expect(slicePresentation(getSliceViewport('ct-pane')!).color?.pseudocolorPreset).toBe('bw')
+    expect(getSliceViewport('ct-pane')!.display.layers.ct.preset).toBe('bw')
+    expect(getSliceViewport('fusion-pet-ax')!.display.layers.pet.preset).not.toBe('rainbow')
+    applyLocalSliceOperation({ viewId: 'ct-pane', opType: 'pseudocolor', pseudocolorPreset: 'blackbody', fusionPseudocolorTargets: ['fusion-ct-ax', 'fusion-pet-cor-mip'] })
+    expect(view.display.layers.ct.preset).toBe('blackbody')
+    expect(view.display.layers.pet.preset).toBe('rainbow')
+    expect(getSliceViewport('ct-pane')!.display.layers.ct.preset).toBe('blackbody')
+    expect(getSliceViewport('fusion-pet-cor-mip')!.display.layers.pet.preset).toBe('blackbody')
+    expect(slicePresentation(view).color?.pseudocolorPreset).toBe('rainbow')
+    expect(slicePresentation(getSliceViewport('ct-pane')!).color?.pseudocolorPreset).toBe('blackbody')
+    expect(slicePresentation(getSliceViewport('fusion-pet-cor-mip')!).color?.pseudocolorPreset).toBe('blackbody')
+    // Unrelated PET settings must not restore an old palette from stale group metadata.
+    applyLocalSliceOperation({ viewId: 'test', opType: 'fusionConfig', fusionAlpha: .4 })
+    expect(view.display.layers.pet.preset).toBe('rainbow')
+    expect(applyLocalSliceOperation({ viewId: 'test', opType: 'fusionConfig', fusionManualRegistration: true })).toBe(false)
+  })
+  it('preserves local window and transform across newer samples', () => {
+    clearSliceViewports(); acceptSlice(header(), samples()); resizeSliceViewport('test', 400, 400)
+    expect(applyLocalSliceOperation({ viewId: 'test', opType: 'window', ww: .6, wl: .3 })).toBe(true)
+    applyLocalSliceOperation({ viewId: 'test', opType: 'transform2d', rotationDegrees: 37, hor_flip: true })
+    const next = header(); next.frameId = 'frame2'; next.metadata.renderRevision = 2
+    acceptSlice(next, samples())
+    expect(getSliceViewport('test')!.display.layers.image.width).toBe(.6)
+    expect(getSliceViewport('test')!.display.transform.rotation).toBe(37)
+    expect(acceptSlice(header(), samples())).toBeNull()
+    expect(applyLocalSliceOperation({ viewId: 'test', opType: 'rotate3d' })).toBe(false)
+  })
+  it('hover uses source values and the inverse local display matrix', () => {
+    clearSliceViewports(); acceptSlice(header(), samples()); resizeSliceViewport('test', 400, 400)
+    const view = getSliceViewport('test')!
+    const screen = project2(displayMatrix(view.frame.header.geometry, view.display.transform, 400, 400), [1, 0])
+    expect(hoverSlice('test', screen[0]/400, screen[1]/400)?.pixelValue).toBe(.25)
+  })
+})

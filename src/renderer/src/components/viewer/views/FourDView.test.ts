@@ -4,6 +4,15 @@ import FourDView from './FourDView.vue'
 import { createDefaultMprMipConfig, type FourDPhaseItem, type MprViewportKey, type ViewerTabItem } from '../../../types/viewer'
 import type { StackTool } from '../../workspace/shell/toolbarTypes'
 
+vi.mock('vuetify/components', () => ({
+  VMenu: {
+    name: 'VMenu',
+    props: ['modelValue'],
+    emits: ['update:modelValue'],
+    template: '<div class="v-menu-stub"><slot name="activator" :props="{}" /><slot /></div>'
+  }
+}))
+
 vi.mock('../../../composables/ui/useUiLocale', async () => {
   const { computed, ref } = await import('vue')
   const { uiMessages } = await import('../../../composables/ui/uiMessages')
@@ -97,16 +106,6 @@ function createFourDTab(overrides: Partial<ViewerTabItem> = {}): ViewerTabItem {
 const globalStubs = {
   AppIcon: {
     template: '<span />'
-  },
-  VMenu: {
-    props: ['modelValue'],
-    emits: ['update:modelValue'],
-    template: `
-      <div class="v-menu-stub">
-        <slot name="activator" :props="{}" />
-        <slot />
-      </div>
-    `
   },
   ViewerCanvasStage: {
     props: ['viewportKey', 'imageSrc', 'placeholder'],

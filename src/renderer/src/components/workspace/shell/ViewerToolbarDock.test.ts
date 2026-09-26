@@ -414,6 +414,19 @@ describe('ViewerToolbarDock', () => {
     expect(wrapper.emitted('selectToolOption')?.[0]).toEqual([tools[1], '1500|-600', { keepMenuOpen: true }])
   })
 
+  it('shows current window values and preserves an unfinished custom draft on unrelated updates', async () => {
+    const wrapper = mountDock({ openMenuKey: 'window', stackToolSelections: { window: '300|40' } })
+    const fields = wrapper.findAll<HTMLInputElement>('.viewer-toolbar-dock-panel-content__custom-window-field input')
+    expect(fields.map(field => field.element.value)).toEqual(['300', '40'])
+    await fields[0].setValue('450')
+    await wrapper.setProps({ activeTab: { ...activeTab, sliceLabel: '2 / 92' } })
+    expect(fields[0].element.value).toBe('450')
+    await wrapper.setProps({ stackToolSelections: { window: '0.4|0.2' } })
+    expect(fields.map(field => field.element.value)).toEqual(['0.4', '0.2'])
+    expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('renders the window reset action at the bottom of the right dock panel', async () => {
     const wrapper = mountDock({
       openMenuKey: 'window',

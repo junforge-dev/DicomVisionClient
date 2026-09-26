@@ -64,6 +64,15 @@ const { locale, toolbarCopy: copy } = useUiLocale()
 const { drawingScopePreference, setDrawingScopePreference } = useUiPreferences()
 const customWindowWidth = ref('')
 const customWindowLevel = ref('')
+watch(
+  [() => props.activeTab.key, () => props.stackToolSelections.window],
+  ([, value]) => {
+    const [width, level] = String(value ?? '').split('|').map(Number.parseFloat)
+    customWindowWidth.value = Number.isFinite(width) && width > 0 ? String(width) : ''
+    customWindowLevel.value = Number.isFinite(level) ? String(level) : ''
+  },
+  { immediate: true }
+)
 const petDraftWindowMax = ref(DEFAULT_FUSION_PET_WINDOW_MAX)
 const petRangeUpperLimit = ref(DEFAULT_PET_RANGE_UPPER_LIMIT)
 const petRangeUpperLimitInput = ref(String(DEFAULT_PET_RANGE_UPPER_LIMIT))
@@ -1312,7 +1321,6 @@ onBeforeUnmount(() => {
                 inputmode="decimal"
                 step="any"
                 min="0.000001"
-                placeholder="400"
               />
             </label>
             <label class="viewer-toolbar-dock-panel-content__custom-window-field">
@@ -1322,7 +1330,6 @@ onBeforeUnmount(() => {
                 type="number"
                 inputmode="decimal"
                 step="any"
-                placeholder="40"
               />
             </label>
           </div>

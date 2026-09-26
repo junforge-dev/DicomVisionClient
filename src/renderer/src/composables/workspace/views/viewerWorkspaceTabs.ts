@@ -823,6 +823,7 @@ export function createTab(series: FolderSeriesItem, viewType: ViewType): ViewerT
   return {
     key: createTabKey(series.seriesId, viewType),
     seriesId: series.seriesId,
+    seriesModality: series.modality,
     seriesTitle,
     title: `${seriesTitle} · ${getViewTypeDisplayLabel(viewType)}`,
     viewType,

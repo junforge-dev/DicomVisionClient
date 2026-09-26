@@ -1,6 +1,9 @@
 import { io, type Socket } from 'socket.io-client'
 import type { DragActionType, ViewOperationType } from '@shared/viewerConstants'
 import { getWorkspaceId } from './workspaceIdentity'
+import type { SliceHeader, SliceRequest } from '../rendering/slice/protocol'
+import { applyLocalSliceOperation, clientSlicesEnabled, hoverSlice, prepareSliceOperation } from '../rendering/slice/runtime'
+import { onLocalMeasurementDraft, offLocalMeasurementDraft } from '../rendering/slice/measurements'
 import type {
   FourDPlaybackFpsRequest,
   FourDPlaybackPhaseEvent,
@@ -83,12 +86,21 @@ interface BindViewPayload {
   viewId: string
   render?: boolean
   imageFormat?: ViewerImageTransportFormat
+  sliceProtocol?: 'slice-v1'
 }
 
 export interface ViewOperationPayload {
   viewId: string
   opType: ViewOperationType
   imageFormat?: ViewerImageTransportFormat
+  coordinateSpace?: 'canvas' | 'patient-lps'
+  expectedMprRevision?: number
+  expectedMprSamplingRevision?: number
+  patientPoint?: [number, number, number]
+  patientAnchor?: [number, number, number]
+  patientPivot?: [number, number, number]
+  expectedFusionRevision?: number
+  numericSliceContext?: { frameId: string; dataVersion: string; sliceIndex: number; navigationGeneration: number }
   measurementId?: string
   annotationId?: string
   subOpType?: string
@@ -153,7 +165,9 @@ export interface ViewOperationPayload {
 export type ViewOperationInput = Omit<ViewOperationPayload, 'viewId'>
 
 export interface ServerToClientEvents {
-  connected: (payload: { sid: string; workspaceId?: string }) => void
+  connected: (payload: { sid: string; workspaceId?: string; capabilities?: string[] }) => void
+  slice_result: (header: SliceHeader, binary: ArrayBuffer | Uint8Array) => void
+  slice_error: (payload?: SocketErrorPayload) => void
   image_update: (...args: ImageUpdateSocketArgs) => void
   image_update_metadata: (payload: Partial<ViewImageResponse>) => void
   mpr_state_update: (payload: Partial<ViewImageResponse>) => void
@@ -169,6 +183,7 @@ export interface ServerToClientEvents {
 }
 
 interface ClientToServerEvents {
+  slice_request: (payload: SliceRequest, callback?: SocketAckCallback) => void
   bind_view: (payload: BindViewPayload, callback?: SocketAckCallback) => void
   view_operation: (payload: ViewOperationPayload, callback?: SocketAckCallback) => void
   mpr_crosshair_state: (payload: ViewOperationPayload, callback?: SocketAckCallback) => void
@@ -266,7 +281,7 @@ export function bindView(viewId: string, imageFormat: ViewerImageTransportFormat
     return
   }
 
-  socket.emit('bind_view', { viewId, imageFormat })
+  socket.emit('bind_view', { viewId, imageFormat, sliceProtocol: clientSlicesEnabled ? 'slice-v1' : undefined })
 }
 
 export function bindViewSilently(viewId: string, imageFormat: ViewerImageTransportFormat = VIEWER_IMAGE_TRANSPORT_FORMAT): void {
@@ -274,7 +289,7 @@ export function bindViewSilently(viewId: string, imageFormat: ViewerImageTranspo
     return
   }
 
-  socket.emit('bind_view', { viewId, render: false, imageFormat })
+  socket.emit('bind_view', { viewId, render: false, imageFormat, sliceProtocol: clientSlicesEnabled ? 'slice-v1' : undefined })
 }
 
 export function bindViewSilentlyWithAck(
@@ -289,13 +304,17 @@ export function bindViewSilentlyWithAck(
   return new Promise((resolve) => {
     socket
       ?.timeout(timeoutMs)
-      .emit('bind_view', { viewId, render: false, imageFormat }, (error: Error | null, response?: { ok?: boolean }) => {
+      .emit('bind_view', { viewId, render: false, imageFormat, sliceProtocol: clientSlicesEnabled ? 'slice-v1' : undefined }, (error: Error | null, response?: { ok?: boolean }) => {
         resolve(!error && response?.ok !== false)
       })
   })
 }
 
 export function emitViewOperation(payload: ViewOperationPayload): void {
+  if (applyLocalSliceOperation(payload)) return
+  const prepared = prepareSliceOperation(payload)
+  if (!prepared) return
+  payload = prepared
   if (!socket || !payload.viewId) {
     return
   }
@@ -303,6 +322,9 @@ export function emitViewOperation(payload: ViewOperationPayload): void {
 }
 
 export function emitMprCrosshairState(payload: ViewOperationPayload): void {
+  const prepared = prepareSliceOperation(payload)
+  if (!prepared) return
+  payload = prepared
   if (!socket || !payload.viewId) {
     return
   }
@@ -310,6 +332,10 @@ export function emitMprCrosshairState(payload: ViewOperationPayload): void {
 }
 
 export function emitViewOperationWithAck(payload: ViewOperationPayload, timeoutMs = VIEW_OPERATION_ACK_TIMEOUT_MS): Promise<boolean> {
+  if (applyLocalSliceOperation(payload)) return Promise.resolve(true)
+  const prepared = prepareSliceOperation(payload)
+  if (!prepared) return Promise.resolve(false)
+  payload = prepared
   if (!socket || !payload.viewId) {
     return Promise.resolve(false)
   }
@@ -324,6 +350,11 @@ export function emitViewOperationWithAck(payload: ViewOperationPayload, timeoutM
 }
 
 export function emitViewHover(payload: ViewHoverPayload): void {
+  const local = hoverSlice(payload.viewId, payload.x, payload.y)
+  if (local) {
+    socket?.listeners('hover_info').forEach(listener => listener(local))
+    return
+  }
   if (!socket || !payload.viewId) {
     return
   }
@@ -352,11 +383,13 @@ export function emitFourDPlaybackFps(payload: FourDPlaybackFpsRequest): void {
 }
 
 export function onMeasurementDraft(handler: (payload: MeasurementDraftPayload) => void): void {
+  onLocalMeasurementDraft(handler)
   measurementDraftHandlers.add(handler)
   socket?.on('measurement_draft', handler)
 }
 
 export function offMeasurementDraft(handler: (payload: MeasurementDraftPayload) => void): void {
+  offLocalMeasurementDraft(handler)
   measurementDraftHandlers.delete(handler)
   socket?.off('measurement_draft', handler)
 }

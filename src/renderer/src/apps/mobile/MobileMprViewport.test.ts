@@ -396,7 +396,7 @@ describe('MobileMprViewport', () => {
       { deltaX: 8, deltaY: 5, opType: VIEW_OPERATION_TYPES.pan, phase: 'move', viewportKey: 'mpr-ax' }
     ])
     expect(wrapper.emitted('viewportDrag')).toContainEqual([
-      { deltaX: 0, deltaY: 0, opType: VIEW_OPERATION_TYPES.pan, phase: 'end', viewportKey: 'mpr-ax' }
+      { deltaX: 8, deltaY: 5, opType: VIEW_OPERATION_TYPES.pan, phase: 'end', viewportKey: 'mpr-ax' }
     ])
   })
 

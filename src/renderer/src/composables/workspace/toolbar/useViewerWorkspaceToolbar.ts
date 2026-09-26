@@ -1515,6 +1515,22 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
   }))
 
   function withDynamicWindowTool(tools: StackTool[]): StackTool[] {
+    const tab = options.activeTab.value
+    const key = options.activeViewportKey.value
+    const modality = tab?.viewType === 'CompareStack'
+      ? tab.compareSeriesModalities?.[key === COMPARE_STACK_TARGET_PANE_KEY ? COMPARE_STACK_TARGET_PANE_KEY : COMPARE_STACK_SOURCE_PANE_KEY]
+      : tab?.viewType === 'Layout'
+        ? tab.layoutSlots?.find(slot => slot.id === key)?.seriesModality
+        : tab?.seriesModality
+    if (modality?.toUpperCase() === 'MR') {
+      return tools.filter(tool => !['qa', 'mtf', 'segmentation', 'volumeRemoveBed', 'render3dMode'].includes(tool.key))
+        .map(tool => tool.key === 'window' ? { ...windowTool.value, options: [
+          { value: 'window:reset', label: isZh.value ? '初始窗' : 'Initial Window', icon: 'reset' }
+        ] }
+          : tool.key === 'volumePreset' ? { ...tool, options: tool.options?.filter(option => option.value.startsWith('volumePreset:mr')) }
+          : tool.key === 'reset' ? { ...tool, options: tool.options?.filter(option => option.value !== 'reset:mtf') }
+          : tool)
+    }
     const profile = resolveViewerToolCapabilityProfile(options.activeTab.value, options.activeViewportKey.value)
     if (profile === 'stack-pet' || profile === 'montage-pet' || profile === 'compare-pet' || profile === 'layout-pet' || profile === 'volume-pet' || profile === 'mpr-pet' || profile === 'fusion-pet' || profile === 'fusion-pet-mip') {
       return tools
@@ -2011,6 +2027,22 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     }
     const info = tab.initialWindowInfo
     return info ? formatWindowPresetValue(info.ww, info.wl) : null
+  }
+
+  function getCurrentWindowSelectionValue(tab: ViewerTabItem): string {
+    let info = tab.currentWindowInfo
+    if (tab.viewType === 'Layout') {
+      info = getActiveLayoutSlot(tab)?.currentWindowInfo
+    } else if (tab.viewType === 'CompareStack') {
+      info = tab.compareCurrentWindowInfos?.[resolveActiveComparePaneKey(tab)]
+    } else if (tab.viewType === 'PETCTFusion') {
+      const pane = resolveActiveFusionPaneKey(tab)
+      info = pane === FUSION_PET_AXIAL_PANE_KEY || pane === FUSION_PET_CORONAL_MIP_PANE_KEY
+        ? tab.fusionInfo?.petWindow : tab.fusionInfo?.ctWindow
+    } else if (tab.viewType === 'MPR' || tab.viewType === '4D') {
+      info = tab.viewportCurrentWindowInfos?.[resolveActiveMprViewportKey(tab)] ?? tab.currentWindowInfo
+    }
+    return info ? formatWindowPresetValue(info.ww, info.wl) : getInitialWindowSelectionValue(tab) ?? ''
   }
 
   function getWindowResetSelectionValue(tab: ViewerTabItem): string | null {
@@ -3277,16 +3309,15 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
   )
 
   watch(
-    () => selectedWindowPresetId.value,
-    (value) => {
-      const selectedPreset = windowPresets.value.find((preset) => preset.id === value) ?? windowPresets.value[0]
-      if (!selectedPreset) {
-        return
-      }
-
+    [
+      () => options.activeTab.value ? getWindowSelectionTargetKey(options.activeTab.value) : '',
+      () => options.activeTab.value ? getCurrentWindowSelectionValue(options.activeTab.value) : ''
+    ],
+    ([, value]) => {
+      // Saved presets are preferences, not evidence of the displayed window.
       stackToolSelections.value = {
         ...stackToolSelections.value,
-        window: formatWindowPresetValue(selectedPreset.ww, selectedPreset.wl)
+        window: value
       }
     },
     { immediate: true }

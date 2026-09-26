@@ -82,6 +82,13 @@ function createPetRegion(percentMax = 40, sampleCount = 0): MprThresholdRegion {
 }
 
 describe('normalizeMprSegmentationConfig', () => {
+  it('accepts ready CT metrics when the backend canonicalizes hu to absolute', () => {
+    const current = normalizeMprSegmentationConfig({ enabled: true, clientRevision: 3, thresholdRegions: [createRegion()] })
+    const incoming = normalizeMprSegmentationConfig({ ...current, thresholdRegions: [{ ...createRegion(1, 2334), thresholdMode: 'absolute', thresholdValue: 300 }] })
+    expect(mergeMprSegmentationPreviewConfig(current, incoming).thresholdRegions[0].stats?.sampleCount).toBe(2334)
+    incoming.thresholdRegions[0].thresholdValue = 301
+    expect(mergeMprSegmentationPreviewConfig(current, incoming).thresholdRegions[0].stats).toBeNull()
+  })
   it('resolves the legacy VOI sphere from selected id with first-item fallback', () => {
     const spheres = [
       {

@@ -634,7 +634,7 @@ describe('MobileWorkspaceShell', () => {
     expect(mockViewer.openSeriesView).toHaveBeenCalledWith('series-1', 'Stack', { useHangingProtocol: false })
   })
 
-  it('opens the first loaded PET series as Stack on mobile', async () => {
+  it('opens the first loaded PET series with the PET display defaults on mobile', async () => {
     vi.stubEnv('VITE_MOBILE_SAMPLE_MODE', 'server-sample')
     const series = createSeries({ modality: 'PT', seriesId: 'pet-series', seriesDescription: 'PET Demo' })
     postApiMock.mockResolvedValue({ seriesList: [series] })
@@ -647,7 +647,7 @@ describe('MobileWorkspaceShell', () => {
     await wrapper.get('[data-testid="mobile-load-demo"]').trigger('click')
     await flushPromises()
 
-    expect(mockViewer.openSeriesView).toHaveBeenCalledWith('pet-series', 'Stack', { useHangingProtocol: false })
+    expect(mockViewer.openSeriesView).toHaveBeenCalledWith('pet-series', 'PET', { useHangingProtocol: false })
   })
 
   it('loads the configured local dev sample path directly in local-path mode', async () => {
@@ -1842,6 +1842,16 @@ describe('MobileWorkspaceShell', () => {
     await slider.trigger('pointerup')
 
     expect(mockViewer.handleViewportWheel).toHaveBeenCalledWith({ viewportKey: 'mpr-cor', deltaY: 3, exact: true })
+  })
+
+  it('keeps MR MPR measurements but hides CT threshold segmentation', async () => {
+    mockViewer.seriesList.value = [createSeries({ modality: 'MR' })]
+    mockViewer.selectedSeriesId.value = 'series-1'
+    mockViewer.__setActiveTab(createMprTab('series-1'))
+    const wrapper = mountShell()
+    expect(wrapper.find('[data-testid="mobile-tool-measure"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="mobile-tool-segmentation"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('opens mobile MPR segmentation controls and forwards config updates', async () => {

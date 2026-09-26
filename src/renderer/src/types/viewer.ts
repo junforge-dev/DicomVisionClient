@@ -199,6 +199,8 @@ export interface FusionInfo {
   petWindowMin?: number | null
   petWindowMax?: number | null
   fusionWindowTarget?: 'ct' | 'pet'
+  ctWindow?: { ww: number; wl: number }
+  petWindow?: { ww: number; wl: number }
   frameOfReferenceMatched?: boolean
   alpha: number
   revision: number
@@ -883,11 +885,11 @@ function isSameMprThresholdRegionBox(left: MprThresholdRegion, right: MprThresho
     nearlyEqualSegmentationNumber(left.box.depthMm, right.box.depthMm)
 }
 
-function getMprThresholdStatsMode(region: MprThresholdRegion): 'absolute' | 'hu' | 'relative' {
+function getMprThresholdStatsMode(region: MprThresholdRegion): 'absolute' | 'relative' {
   if (region.thresholdMode === 'percentMax' || region.thresholdMode === 'percentile') {
     return 'relative'
   }
-  return region.thresholdMode
+  return 'absolute'
 }
 
 function getMprThresholdRelativePercent(region: MprThresholdRegion): number {
@@ -1452,6 +1454,7 @@ export interface DicomTagsResponse {
 export interface ViewerTabItem {
   key: string
   seriesId: string
+  seriesModality?: string | null
   seriesTitle: string
   title: string
   viewType: ViewType
@@ -1646,6 +1649,7 @@ export interface ViewerLayoutSlot {
   rowSpan: number
   columnSpan: number
   seriesId?: string | null
+  seriesModality?: string | null
   seriesTitle?: string | null
   viewType?: ViewType | null
   sourceViewType?: ViewType | null
