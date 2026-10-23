@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import AppIcon from '../../components/AppIcon.vue'
+import LocalAiSettingsPanel from '../../components/sidebar/settings/LocalAiSettingsPanel.vue'
 import { toApiPacsDicomwebProfile, toApiPacsDimseProfile } from '../../composables/pacs/pacsProfileApi'
 import {
   createPacsProfile,
@@ -118,6 +119,7 @@ type MobileSettingsPanelKey =
   | 'measurements'
   | 'dicomExport'
   | 'pacs'
+  | 'ai'
   | 'playback'
 
 interface ColorPreset {
@@ -371,6 +373,7 @@ const activePanelTitle = computed(() => {
     mpr: 'MPR',
     overlays: isZh.value ? '覆盖层样式' : 'Overlay Style',
     pacs: isZh.value ? 'PACS 数据源' : 'PACS Source',
+    ai: isZh.value ? '本地 AI 环境' : 'Local AI Environment',
     playback: isZh.value ? '播放与手势' : 'Playback & Gestures',
     reading: isZh.value ? '阅片默认' : 'Reading Defaults',
     windowColor: isZh.value ? '窗模板与伪彩' : 'Window & Color'
@@ -677,6 +680,8 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
           type="button"
           class="mobile-settings__icon-button mobile-settings__back-button"
           data-testid="mobile-settings-back"
+          :aria-label="isZh ? '返回设置' : 'Back to settings'"
+          :title="isZh ? '返回设置' : 'Back to settings'"
           @click="activePanel = null"
         >
           <AppIcon name="chevron-left" :size="20" />
@@ -685,7 +690,7 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
         <div class="mobile-settings__header-title">
           <div class="mobile-settings__title">{{ activePanelTitle }}</div>
         </div>
-        <button type="button" class="mobile-settings__icon-button" data-testid="mobile-settings-close" @click="closeOverlay">
+        <button type="button" class="mobile-settings__icon-button" data-testid="mobile-settings-close" :aria-label="isZh ? '关闭设置' : 'Close settings'" :title="isZh ? '关闭设置' : 'Close settings'" @click="closeOverlay">
           <AppIcon name="close" :size="18" />
         </button>
       </header>
@@ -771,6 +776,11 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
               </span>
               <AppIcon name="chevron-right" :size="18" />
             </button>
+            <button type="button" class="mobile-settings__nav-row" data-testid="mobile-settings-nav-ai" @click="openPanel('ai')">
+              <AppIcon name="segmentation" :size="20" />
+              <span><strong>{{ isZh ? '本地 AI 环境' : 'Local AI Environment' }}</strong></span>
+              <AppIcon name="chevron-right" :size="18" />
+            </button>
             <button type="button" class="mobile-settings__nav-row" data-testid="mobile-settings-nav-playback" @click="openPanel('playback')">
               <AppIcon name="play" :size="20" />
               <span>
@@ -794,6 +804,7 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
               type="button"
               class="mobile-settings__theme-card"
               :class="{ active: themeId === theme.id }"
+              :aria-pressed="themeId === theme.id"
               data-testid="mobile-settings-theme"
               @click="themeId = theme.id"
             >
@@ -1632,6 +1643,10 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
           </div>
         </section>
 
+        <section v-else-if="activePanel === 'ai'" class="mobile-settings__section">
+          <LocalAiSettingsPanel />
+        </section>
+
         <section v-else-if="activePanel === 'playback'" class="mobile-settings__section">
           <div class="mobile-settings__control-block">
             <div class="mobile-settings__range-head">
@@ -1970,7 +1985,6 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
   min-width: 0;
 }
 
-.mobile-settings__theme-body strong,
 .mobile-settings__theme-body small {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1978,8 +1992,12 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
 }
 
 .mobile-settings__theme-body strong {
+  min-height: 48px;
   font-size: 12px;
   font-weight: 900;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .mobile-settings__theme-body small {

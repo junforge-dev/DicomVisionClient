@@ -1,4 +1,5 @@
 import type {
+  MaskPlaneReference,
   CornerInfoResponse as BackendCornerInfoResponse,
   LoadFolderResponse as BackendLoadFolderResponse,
   AnnotationOverlayPayload as BackendAnnotationOverlayPayload,
@@ -1089,6 +1090,7 @@ export interface FourDPhaseItem {
 export type FourDPhaseLoadStatus = 'pending' | 'preview' | 'loading' | 'ready' | 'error'
 
 export interface FourDPhaseCacheItem {
+  viewportMaskBases?: Partial<Record<MprViewportKey, OrganMaskBase | null>>
   status: FourDPhaseLoadStatus
   viewportImages?: Partial<Record<MprViewportKey, string>>
   viewportSliceLabels?: Partial<Record<MprViewportKey, string>>
@@ -1242,6 +1244,11 @@ export type MprCrosshairInfo = BackendMprCrosshairInfo
 export type MprCrosshairMode = 'orthogonal' | 'double-oblique'
 export type MprCursorInfo = BackendMprCursorInfo
 export type MprFrameInfo = BackendMprFrameInfo
+export interface OrganMaskBase {
+  source: string
+  reference: MaskPlaneReference
+  matrix: number[][] | null
+}
 export interface MprPlaneInfo extends BackendMprPlaneInfo {
   pixelSpacingNormalMm: number
   volumeBoundsWorld?: [
@@ -1382,6 +1389,7 @@ export interface ViewColorInfo {
 }
 
 export interface ViewImageResponse {
+  maskPlane?: MaskPlaneReference | null
   imageFormat?: ViewerImageTransportFormat
   imageTransport?: 'webrtc' | 'webp-final' | 'webp'
   fastPreview?: boolean
@@ -1452,6 +1460,7 @@ export interface DicomTagsResponse {
 }
 
 export interface ViewerTabItem {
+  viewportMaskBases?: Partial<Record<MprViewportKey, OrganMaskBase | null>>
   key: string
   seriesId: string
   seriesModality?: string | null

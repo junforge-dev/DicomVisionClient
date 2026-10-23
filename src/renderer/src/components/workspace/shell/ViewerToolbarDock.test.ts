@@ -1,5 +1,6 @@
 import { mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import type { ViewerTabItem } from '../../../types/viewer'
 import type { StackTool } from './toolbarTypes'
@@ -61,6 +62,34 @@ function mountDock(overrides: Partial<InstanceType<typeof ViewerToolbarDock>['$p
 }
 
 describe('ViewerToolbarDock', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('collapses on narrow screens and opens details as an overlay without changing desktop preferences', async () => {
+    const media = new EventTarget() as EventTarget & { matches: boolean }
+    media.matches = false
+    vi.stubGlobal('matchMedia', () => media)
+    const wrapper = mountDock({ collapsed: false, utilityPanelOpen: true, utilityPanelToolKey: 'segmentation' })
+    const panel = wrapper.get('[data-testid="utility-panel"]').element
+    media.matches = true
+    media.dispatchEvent(new Event('change'))
+    await nextTick()
+    expect(wrapper.classes()).toContain('viewer-toolbar-dock--collapsed')
+    expect(wrapper.get<HTMLElement>('.viewer-toolbar-dock__panel').element.style.display).toBe('none')
+    await wrapper.get('.viewer-toolbar-dock__collapse-button').trigger('click')
+    expect(wrapper.classes()).toContain('viewer-toolbar-dock--overlay')
+    expect(wrapper.get<HTMLElement>('.viewer-toolbar-dock__panel').element.style.display).not.toBe('none')
+    expect(wrapper.get('[data-testid="utility-panel"]').element).toBe(panel)
+    await wrapper.get('[data-testid="dock-overlay-close"]').trigger('click')
+    expect(wrapper.classes()).toContain('viewer-toolbar-dock--collapsed')
+    expect(wrapper.emitted('collapseChange')).toBeUndefined()
+    media.matches = false
+    media.dispatchEvent(new Event('change'))
+    await nextTick()
+    expect(wrapper.classes()).not.toContain('viewer-toolbar-dock--collapsed')
+    expect(wrapper.get('[data-testid="utility-panel"]').element).toBe(panel)
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     ensureLocalStorage()
     window.localStorage.clear()
@@ -1608,8 +1637,8 @@ describe('ViewerToolbarDock', () => {
     const wrapper = mountDock({ collapsed: true })
 
     expect(wrapper.find('.viewer-toolbar-dock').classes()).toContain('viewer-toolbar-dock--collapsed')
-    expect(wrapper.find('.viewer-toolbar-dock__status').exists()).toBe(false)
-    expect(wrapper.find('.viewer-toolbar-dock__panel').exists()).toBe(false)
+    expect(wrapper.get<HTMLElement>('.viewer-toolbar-dock__status').element.style.display).toBe('none')
+    expect(wrapper.get<HTMLElement>('.viewer-toolbar-dock__panel').element.style.display).toBe('none')
     expect(wrapper.findAll('.viewer-toolbar-dock__button')).toHaveLength(2)
     expect(wrapper.find('.viewer-toolbar-dock__collapse-button').exists()).toBe(true)
     await wrapper.find('.viewer-toolbar-dock__collapse-button').trigger('click')
@@ -1631,8 +1660,8 @@ describe('ViewerToolbarDock', () => {
     })
 
     expect(wrapper.find('.viewer-toolbar-dock').classes()).toContain('viewer-toolbar-dock--collapsed')
-    expect(wrapper.find('.viewer-toolbar-dock__panel').exists()).toBe(false)
-    expect(wrapper.find('.viewer-toolbar-dock__status').exists()).toBe(false)
+    expect(wrapper.get<HTMLElement>('.viewer-toolbar-dock__panel').element.style.display).toBe('none')
+    expect(wrapper.get<HTMLElement>('.viewer-toolbar-dock__status').element.style.display).toBe('none')
     expect(wrapper.find('.viewer-toolbar-dock__footer').exists()).toBe(true)
   })
 

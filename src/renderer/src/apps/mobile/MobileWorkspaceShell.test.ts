@@ -1,8 +1,10 @@
-import { computed, ref } from 'vue'
+import { computed, provide, ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
 import MobileWorkspaceShell from './MobileWorkspaceShell.vue'
+import LocalAiDialog from '../../components/workspace/segmentation/LocalAiDialog.vue'
+import { LOCAL_AI_TARGET, type LocalAiTarget } from '../../composables/segmentation/useLocalAi'
 import type { FolderSeriesItem, ViewerTabItem } from '../../types/viewer'
 
 const postApiMock = vi.fn()
@@ -11,6 +13,7 @@ const setApiBaseURLMock = vi.fn()
 const getBackendStatusMock = vi.fn()
 const chooseFolderMock = vi.fn()
 const mockLocale = vi.hoisted(() => ({ value: 'zh-CN' }))
+const mockLocalAiTarget = ref<LocalAiTarget | null>(null)
 let mockViewer: ReturnType<typeof createMockViewer>
 
 function installLocalStorageMock(): void {
@@ -224,7 +227,10 @@ vi.mock('../../platform/runtime', () => ({
 }))
 
 vi.mock('../../composables/workspace/core/useViewerWorkspace', () => ({
-  useViewerWorkspace: () => mockViewer
+  useViewerWorkspace: () => {
+    provide(LOCAL_AI_TARGET, mockLocalAiTarget)
+    return mockViewer
+  }
 }))
 
 function createSeries(overrides: Partial<FolderSeriesItem> = {}): FolderSeriesItem {
@@ -497,6 +503,7 @@ function mountShell() {
   return mount(MobileWorkspaceShell, {
     global: {
       stubs: {
+        Teleport: true,
         AppIcon: { props: ['name', 'size'], template: '<span class="app-icon-stub" :data-size="size">{{ name }}</span>' },
         MtfCurveDialog: {
           props: ['isOpen', 'mtfItem'],
@@ -541,8 +548,8 @@ function mountShell() {
             embedded: Boolean,
             mobile: Boolean
           },
-          emits: ['close', 'configChange', 'modeChange'],
-          template: '<div data-testid="mobile-segmentation-panel" :data-embedded="embedded ? \'true\' : \'false\'" :data-mobile="mobile ? \'true\' : \'false\'"><button data-testid="mobile-segmentation-config-change" @click="$emit(\'configChange\', config, \'local\')">Config</button><button data-testid="mobile-segmentation-mode-change" @click="$emit(\'modeChange\', \'segmentation:voi\', \'mpr-cor\')">Mode</button></div>'
+          emits: ['close', 'configChange', 'modeChange', 'automatic'],
+          template: '<div data-testid="mobile-segmentation-panel" :data-embedded="embedded ? \'true\' : \'false\'" :data-mobile="mobile ? \'true\' : \'false\'"><button data-testid="mobile-segmentation-config-change" @click="$emit(\'configChange\', config, \'local\')">Config</button><button data-testid="mobile-segmentation-mode-change" @click="$emit(\'modeChange\', \'segmentation:voi\', \'mpr-cor\')">Mode</button><button data-testid="mobile-segmentation-automatic" @click="$emit(\'automatic\')">Automatic</button></div>'
         },
         MobileSettingsOverlay: {
           props: ['isOpen'],
@@ -567,6 +574,7 @@ function mountShell() {
 beforeEach(() => {
   vi.clearAllMocks()
   mockLocale.value = 'zh-CN'
+  mockLocalAiTarget.value = null
   installLocalStorageMock()
   window.localStorage.clear()
   mockViewer = createMockViewer()
@@ -1986,6 +1994,36 @@ describe('MobileWorkspaceShell', () => {
     await wrapper.get('[data-testid="mobile-segmentation-mode-change"]').trigger('click')
     expect(mockViewer.setActiveOperation).toHaveBeenCalledWith(`${STACK_OPERATION_PREFIX}segmentation:voi`)
     expect(mockViewer.setActiveViewportKey).toHaveBeenCalledWith('mpr-cor')
+  })
+
+  it('opens automatic segmentation from details and keeps the dialog mounted when closed', async () => {
+    mockViewer.__setActiveTab(createMprTab())
+    const wrapper = mountShell()
+    await wrapper.get('[data-testid="mobile-tool-segmentation"]').trigger('click')
+    await wrapper.get('[data-testid="mobile-tool-segmentation-details"]').trigger('click')
+    await wrapper.get('[data-testid="mobile-segmentation-automatic"]').trigger('click')
+    await flushPromises()
+    await vi.waitFor(() => expect(wrapper.find('.ai-dialog').exists()).toBe(true))
+    expect(wrapper.find('.mobile-shell__sheet').exists()).toBe(false)
+    const dialogComponent = wrapper.getComponent(LocalAiDialog)
+    const dialog = wrapper.get('.ai-dialog')
+    expect(dialog.attributes('aria-label')).toBe('自动分割')
+    expect(wrapper.get('[data-testid="ai-start"]').attributes('disabled')).toBeDefined()
+    mockLocalAiTarget.value = { viewId: 'view-cor', seriesId: 'series-1', phaseId: null, confirmed: true, editing: false }
+    await flushPromises()
+    expect(dialogComponent.props('target')).toEqual({ viewId: 'view-cor', seriesId: 'series-1', phaseId: null, confirmed: true, editing: false })
+    mockViewer.__setActiveTab(createMprTab('series-1', { viewportLoadingProgress: { 'mpr-cor': { viewId: 'view-cor', phase: 'processing', progressPercent: 50, message: 'Processing' } } }))
+    await flushPromises()
+    expect(dialogComponent.props('target')?.editing).toBe(true)
+    mockLocalAiTarget.value = null
+    await flushPromises()
+    expect(dialogComponent.props('target')).toBeNull()
+    await dialog.get('button[aria-label="AI 环境"]').trigger('click')
+    expect(wrapper.find('[data-testid="ai-connect"]').exists()).toBe(true)
+    await dialog.get('button[aria-label="关闭"]').trigger('click')
+    expect(wrapper.get('.ai-backdrop').isVisible()).toBe(false)
+    expect(wrapper.getComponent(LocalAiDialog).vm.$).toBe(dialogComponent.vm.$)
+    wrapper.unmount()
   })
 
   it('applies mobile color, transform, and reset actions through focused toolbar entries', async () => {

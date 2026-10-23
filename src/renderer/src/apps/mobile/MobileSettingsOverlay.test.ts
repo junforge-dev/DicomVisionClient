@@ -420,17 +420,30 @@ beforeEach(() => {
 })
 
 describe('MobileSettingsOverlay', () => {
+  it('exposes the existing session connection controls from AI settings', async () => {
+    const wrapper = mountSettings()
+    await wrapper.get('[data-testid="mobile-settings-nav-ai"]').trigger('click')
+    expect(wrapper.get('input[type="password"]').attributes('autocomplete')).toBe('off')
+    expect(wrapper.get('[data-testid="ai-connect"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('input[type="password"]').setValue('session-access')
+    expect(wrapper.get('[data-testid="ai-connect"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('updates mobile settings and selected web viewer preferences', async () => {
     const wrapper = mountSettings()
 
-    expect(wrapper.findAll('[data-testid^="mobile-settings-nav-"]')).toHaveLength(10)
+    expect(wrapper.findAll('[data-testid^="mobile-settings-nav-"]')).toHaveLength(11)
     expect(wrapper.find('.mobile-settings__eyebrow').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Mobile')
     expect(wrapper.text()).not.toContain('移动端')
+    expect(wrapper.get('[data-testid="mobile-settings-close"]').attributes('aria-label')).toBe('关闭设置')
 
     await wrapper.get('[data-testid="mobile-settings-nav-interface"]').trigger('click')
     expect(wrapper.findAll('.mobile-settings__theme-card')).toHaveLength(3)
     expect(wrapper.findAll('.mobile-settings__theme-preview-accent')).toHaveLength(3)
+    expect(wrapper.get('[data-testid="mobile-settings-back"]').attributes('aria-label')).toBe('返回设置')
+    expect(wrapper.findAll('[data-testid="mobile-settings-theme"]').map((button) => button.attributes('aria-pressed'))).toEqual(['true', 'false', 'false'])
     await wrapper.findAll('[data-testid="mobile-settings-locale"] button')[1].trigger('click')
     await wrapper.findAll('[data-testid="mobile-settings-theme"]')[2].trigger('click')
     expect(wrapper.find('[data-testid="mobile-settings-3d-transport"]').exists()).toBe(false)

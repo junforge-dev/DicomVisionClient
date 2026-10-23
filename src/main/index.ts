@@ -4,10 +4,13 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { dirname, extname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { IpcMainInvokeEvent, OpenDialogOptions } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import { APP_BACKEND_CONFIG, DESKTOP_DEV_BACKEND_ORIGIN, buildHttpOrigin } from '../shared/appConfig'
+import { LOCAL_AI_IPC } from '../shared/localAi'
+import { LocalAiHost, assertNotLocalAiSettingsExport, loadLocalAiSettings, saveLocalAiSettings, stopOwnedBackend } from './localAi'
 
 const DEFAULT_BACKEND_HOST = APP_BACKEND_CONFIG.desktop.devHost
 const DEFAULT_BACKEND_PORT = APP_BACKEND_CONFIG.desktop.devPort
@@ -40,6 +43,9 @@ let pendingOpenFilePaths: string[] = []
 let backendReady = false
 let backendStarting = false
 let backendStartupError: string | null = null
+const localAiHost = new LocalAiHost()
+let shuttingDown = false
+let shutdownComplete = false
 
 const configuredUserDataDir = process.env.DICOM_VISION_USER_DATA_DIR?.trim()
 if (configuredUserDataDir) {
@@ -436,13 +442,19 @@ async function waitForBackendReady(origin: string, timeoutMs: number): Promise<b
   return false
 }
 
-async function ensureBackendRunning(): Promise<void> {
+async function ensureBackendRunning(forceOwned = false): Promise<void> {
+  if (shuttingDown) throw new Error('local_ai_unavailable')
   backendStarting = true
   backendStartupError = null
   publishBackendStatusChanged()
 
   if (!app.isPackaged) {
     if (await isBackendReady(backendOrigin)) {
+      const provisionedOrigin = process.env.DICOM_VISION_LOCAL_AI_BACKEND_ORIGIN
+      const provisionedCapability = process.env.DICOM_VISION_LOCAL_AI_CAPABILITY
+      if (provisionedOrigin === backendOrigin && provisionedCapability) {
+        try { localAiHost.provisionExternal(provisionedOrigin, provisionedCapability) } catch { localAiHost.revoke() }
+      }
       markBackendReady()
       return
     }
@@ -454,7 +466,8 @@ async function ensureBackendRunning(): Promise<void> {
     throw new Error(backendStartupError)
   }
 
-  if (await isBackendReady(backendOrigin)) {
+  if (!forceOwned && await isBackendReady(backendOrigin)) {
+    localAiHost.revoke()
     markBackendReady()
     return
   }
@@ -473,33 +486,51 @@ async function ensureBackendRunning(): Promise<void> {
 
   for (let attempt = 1; attempt <= startupAttempts; attempt += 1) {
     const backendPort = await resolveEmbeddedBackendPort()
+    if (shuttingDown) throw new Error('local_ai_unavailable')
     const nextBackendOrigin = buildBackendOrigin(DEFAULT_BACKEND_HOST, backendPort)
     backendOrigin = nextBackendOrigin
     publishBackendOriginChanged()
     publishBackendStatusChanged()
 
+    const aiAccess = localAiHost.beginOwned(nextBackendOrigin)
+    const aiSettings = loadLocalAiSettings(app.getPath('userData'))
     backendProcess = spawn(launchConfig.command, launchConfig.args, {
       cwd: launchConfig.cwd,
       env: {
         ...process.env,
         APP_ENV: 'production',
         APP_HOST: DEFAULT_BACKEND_HOST,
-        APP_PORT: String(backendPort)
+        APP_PORT: String(backendPort),
+        LOCAL_AI_CAPABILITY: aiAccess.capability,
+        LOCAL_AI_ALLOWED_ORIGINS: '[]',
+        LOCAL_AI_ALLOW_NULL_ORIGIN: 'true',
+        ...(aiSettings.pythonPath ? { LOCAL_AI_PYTHON_PATH: aiSettings.pythonPath } : {}),
+        ...(aiSettings.weightsPath ? { LOCAL_AI_WEIGHTS_PATH: aiSettings.weightsPath } : {})
       },
       stdio: 'pipe',
       windowsHide: true
     })
+    const ownedProcess = backendProcess
+    ownedProcess.once('exit', () => {
+      localAiHost.revoke(aiAccess)
+      if (backendProcess === ownedProcess) {
+        backendReady = false
+        publishBackendStatusChanged()
+      }
+    })
+    ownedProcess.once('error', () => localAiHost.revoke(aiAccess))
     pipeBackendLogs(backendProcess)
 
     const ready = await waitForBackendReady(nextBackendOrigin, BACKEND_READY_TIMEOUT_MS)
-    if (ready) {
+    if (ready && backendProcess === ownedProcess && ownedProcess.exitCode === null && ownedProcess.signalCode === null && !shuttingDown) {
+      localAiHost.markReady(aiAccess)
       markBackendReady()
       return
     }
 
-    const exitCode = backendProcess.exitCode
-    backendProcess.kill()
-    backendProcess = null
+    const exitCode = ownedProcess.exitCode
+    await stopBackendProcess()
+    if (shuttingDown) throw new Error('local_ai_unavailable')
     lastError =
       exitCode == null
         ? new Error(`Timed out waiting for backend at ${nextBackendOrigin}`)
@@ -513,14 +544,13 @@ async function ensureBackendRunning(): Promise<void> {
   throw lastError ?? new Error('Failed to start embedded backend service.')
 }
 
-function stopBackendProcess(): void {
-  if (!backendProcess || backendProcess.killed) {
-    backendProcess = null
-    return
-  }
-
-  backendProcess.kill()
-  backendProcess = null
+async function stopBackendProcess(revoke = true): Promise<void> {
+  if (revoke) localAiHost.revoke()
+  backendReady = false
+  const processHandle = backendProcess
+  if (!processHandle) return
+  await stopOwnedBackend(processHandle)
+  if (backendProcess === processHandle) backendProcess = null
 }
 
 function createWindow(): BrowserWindow {
@@ -555,6 +585,14 @@ function createWindow(): BrowserWindow {
   })
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+
+  const rendererDocument = is.dev && process.env.ELECTRON_RENDERER_URL
+    ? process.env.ELECTRON_RENDERER_URL
+    : pathToFileURL(join(__dirname, '../renderer/index.html')).href
+  localAiHost.registerRenderer(win.webContents, rendererDocument)
+  win.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) localAiHost.rendererNavigated(win.webContents)
+  })
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     void win.loadURL(process.env['ELECTRON_RENDERER_URL'])
@@ -644,6 +682,23 @@ app.whenReady().then(() => {
   })
 
   ipcMain.handle('viewer:get-backend-origin', () => backendOrigin)
+  ipcMain.handle(LOCAL_AI_IPC.access, (event, ...args: unknown[]) =>
+    localAiHost.getSessionAccess(event, backendOrigin, args))
+  ipcMain.handle(LOCAL_AI_IPC.configure, (event, ...args: unknown[]) =>
+    localAiHost.configureEnvironment(event, backendOrigin, args, {
+      pick: async (kind) => {
+        const owner = BrowserWindow.fromWebContents(event.sender)
+        if (!owner || owner.isDestroyed()) throw new Error('local_ai_unavailable')
+        const result = await dialog.showOpenDialog(owner, {
+          title: kind === 'python' ? 'Select local AI Python interpreter' : 'Select local AI model directory',
+          properties: kind === 'python' ? ['openFile'] : ['openDirectory']
+        })
+        return result.canceled ? null : result.filePaths[0] ?? null
+      },
+      stop: () => stopBackendProcess(false),
+      save: (settings) => saveLocalAiSettings(app.getPath('userData'), settings),
+      launch: () => ensureBackendRunning(true)
+    }))
   ipcMain.handle('viewer:get-backend-status', () => getBackendStatusPayload())
   ipcMain.handle('viewer:get-default-export-directory', () => resolveDefaultExportDirectory())
   ipcMain.handle('viewer:get-startup-status-toast', () => pendingStartupStatusToast)
@@ -662,6 +717,7 @@ app.whenReady().then(() => {
         .replace(/[\\/:*?"<>|]+/g, '-')
         .trim()
       mkdirSync(targetDirectory, { recursive: true })
+      assertNotLocalAiSettingsExport(join(targetDirectory, safeFileName || 'dicomvision-export'), app.getPath('userData'))
       const targetPath = resolveUniqueExportPath(targetDirectory, safeFileName || 'dicomvision-export')
       await writeFile(targetPath, Buffer.from(payload.data))
       return {
@@ -759,12 +815,19 @@ app.whenReady().then(() => {
 }
 
 app.on('window-all-closed', () => {
-  stopBackendProcess()
   if (process.platform !== 'darwin') {
     app.quit()
   }
 })
 
-app.on('before-quit', () => {
-  stopBackendProcess()
+app.on('before-quit', (event) => {
+  if (shutdownComplete) return
+  event.preventDefault()
+  if (shuttingDown) return
+  shuttingDown = true
+  localAiHost.shutdown()
+  void stopBackendProcess().then(() => { shutdownComplete = true; app.quit() }).catch(() => {
+    // Keep ownership when shutdown cannot be confirmed; never launch a replacement.
+    shuttingDown = false
+  })
 })

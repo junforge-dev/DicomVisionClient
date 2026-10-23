@@ -113,6 +113,7 @@ const { locale } = useUiLocale()
 const {
   confirmInitialLocale,
   hasSelectedInitialLocale,
+  themeId,
   workspaceDockPreference,
   setWorkspaceDockPreference
 } = useUiPreferences()
@@ -504,7 +505,7 @@ const handleDicomFileDrop = (event: DragEvent): void => {
 </script>
 
 <template>
-  <VApp class="bg-transparent text-[var(--theme-text-primary)]">
+  <VApp :theme="themeId" class="bg-transparent text-[var(--theme-text-primary)]">
     <VMain
       class="relative h-full overflow-hidden bg-transparent text-[var(--theme-text-primary)]"
       :data-platform="viewer.viewerPlatform"
@@ -820,10 +821,16 @@ const handleDicomFileDrop = (event: DragEvent): void => {
   .app-main-layout[data-sidebar-collapsed="true"] {
     gap: 12px;
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
   }
 
   .app-sidebar-resize-handle,
   .app-sidebar-resize-preview {
+    display: none;
+  }
+
+  :deep(.viewer-workspace-right-dock-resize-handle),
+  :deep(.viewer-workspace-right-dock-resize-preview) {
     display: none;
   }
 }

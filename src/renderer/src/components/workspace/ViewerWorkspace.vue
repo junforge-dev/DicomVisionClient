@@ -1,5 +1,9 @@
 ﻿<script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { LOCAL_AI_TARGET } from '../../composables/segmentation/useLocalAi'
+import LocalAiDialog from './segmentation/LocalAiDialog.vue'
+import OrganMaskPanel from './segmentation/OrganMaskPanel.vue'
+import { ORGAN_MASKS } from '../../composables/segmentation/useOrganMasks'
 import type { ViewOperationType } from '@shared/viewerConstants'
 import type {
   AnnotationDraft,
@@ -1735,6 +1739,20 @@ const isMprSegmentationProcessing = computed(() => {
   const progress = props.activeTab?.viewportLoadingProgress
   return MPR_SEGMENTATION_PROGRESS_VIEWPORTS.some((viewportKey) => Boolean(progress?.[viewportKey]))
 })
+const localAiDisplayTarget = inject(LOCAL_AI_TARGET, ref(null))
+const organMasks = inject(ORGAN_MASKS, null)
+const isOrganMaskOpen = ref(false)
+const isLocalAiOpen = ref(false)
+const localAiPrepared = ref(false)
+const localAiTarget = computed(() => localAiDisplayTarget.value ? {
+  ...localAiDisplayTarget.value,
+  editing: isMprSegmentationProcessing.value || Object.values(draftMeasurements.value).some(Boolean) ||
+    Object.values(draftAnnotations.value).some(Boolean) || annotationActivePointerId.value != null
+} : null)
+function openLocalAi(): void { localAiPrepared.value = true; isLocalAiOpen.value = true }
+watch(() => props.viewerTabs.length, (count) => {
+  if (!count) { isLocalAiOpen.value = false; localAiPrepared.value = false }
+})
 const hasViewerTabs = computed(() => props.viewerTabs.length > 0)
 const isTabStripCollapsed = ref(false)
 type RightDockResizeTarget = 'toolbar' | 'result'
@@ -2282,6 +2300,14 @@ onBeforeUnmount(() => {
     class="viewer-workspace-shell theme-shell-panel relative min-h-0 min-w-0 overflow-hidden rounded-[24px] border p-0 shadow-[inset_0_1px_0_rgba(255,255,255,0.04),0_28px_56px_rgba(0,0,0,0.28)]"
     :style="{ '--workspace-window-controls-reserve': showWindowControls ? '118px' : '0px' }"
   >
+    <LocalAiDialog v-if="localAiPrepared && viewerTabs.length" :is-open="isLocalAiOpen" :target="localAiTarget" @close="isLocalAiOpen = false" @applied="organMasks?.refresh()" />
+    <Teleport to="body">
+      <div v-if="isOrganMaskOpen && viewerTabs.length" class="organ-dialog-backdrop" @click.self="isOrganMaskOpen = false" @keydown.esc="isOrganMaskOpen = false">
+        <div role="dialog" aria-modal="true" :aria-label="isZh ? '器官蒙版' : 'Organ Masks'" class="organ-dialog">
+          <OrganMaskPanel closable @close="isOrganMaskOpen = false" />
+        </div>
+      </div>
+    </Teleport>
     <div v-if="showWindowControls" class="workspace-window-controls" :aria-label="isZh ? '窗口控制' : 'Window controls'">
       <button
         type="button"
@@ -2331,6 +2357,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else class="flex h-full min-h-0 flex-col gap-0">
+      <div v-if="activeTab?.viewType === 'MPR' || activeTab?.viewType === '4D'" class="flex shrink-0 items-center justify-end border-b border-[var(--theme-border-soft)] px-3 py-1">
+        <button type="button" data-testid="workspace-organ-masks" :title="isZh ? '器官蒙版' : 'Organ Masks'" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)]" @click="isOrganMaskOpen = true">
+          <AppIcon name="segmentation" :size="16" />{{ isZh ? '器官蒙版' : 'Organ Masks' }}
+        </button>
+        <button type="button" data-testid="workspace-automatic" :title="isZh ? '自动分割' : 'Automatic Segmentation'" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)]" @click="openLocalAi">
+          <AppIcon name="segmentation" :size="16" />{{ isZh ? '自动分割' : 'Automatic' }}
+        </button>
+      </div>
       <ViewerTabStrip
         v-if="shouldShowTabStrip"
         v-model:tab-strip-ref="tabStripRef"
@@ -2768,6 +2802,7 @@ onBeforeUnmount(() => {
               @config-change="handleMprSegmentationConfigChange"
               @panel-state-change="handleMprSegmentationPanelStateChange"
               @mode-change="handleMprSegmentationModeChange"
+              @automatic="openLocalAi"
             />
           </template>
         </ViewerToolbarDock>
@@ -3023,4 +3058,6 @@ onBeforeUnmount(() => {
   min-height: 0;
   border-radius: 14px !important;
 }
+.organ-dialog-backdrop { position: fixed; inset: 0; z-index: 180; display: grid; place-items: center; background: rgb(0 0 0 / .4); padding: 12px; }
+.organ-dialog { width: min(420px, 100%); max-height: 80vh; overflow: auto; border: 1px solid var(--theme-border-soft); border-radius: 8px; background: var(--theme-surface-panel-solid); }
 </style>

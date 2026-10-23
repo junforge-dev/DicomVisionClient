@@ -28,6 +28,7 @@ import { canChooseCustomExportDirectory, chooseCustomExportDirectory, getDefault
 import { viewerRuntime } from '../../platform/runtime'
 import ExportSettingsPanel from './settings/ExportSettingsPanel.vue'
 import PacsSettingsPanel from './settings/PacsSettingsPanel.vue'
+import LocalAiSettingsPanel from './settings/LocalAiSettingsPanel.vue'
 import MprLayoutMenuPanel from '../workspace/shell/MprLayoutMenuPanel.vue'
 import {
   DEFAULT_MPR_LAYOUT_KEY,
@@ -65,6 +66,7 @@ type SettingsSection =
   | 'displayPseudocolor'
   | 'displayRoi'
   | 'pacs'
+  | 'localAi'
 type SettingsNavGroupKey = 'general' | 'dataSource' | 'display' | 'dicomTags' | 'export' | 'qa'
 type MprViewportKey = 'mpr-ax' | 'mpr-cor' | 'mpr-sag'
 type ViewportCornerPosition = (typeof VIEWPORT_CORNER_POSITIONS)[number]
@@ -169,6 +171,7 @@ const SETTINGS_GROUP_SEARCH_ALIASES: Record<SettingsNavGroupKey, string[]> = {
 }
 
 const SETTINGS_SECTION_SEARCH_ALIASES: Record<SettingsSection, string[]> = {
+  localAi: ['ai', 'local', 'environment', 'automatic', '本地', '环境', '自动分割'],
   language: ['语言', '主题', '界面', '中文', '英文', 'language', 'locale', 'theme', 'skin', 'ui', 'zh', 'en'],
   shortcuts: ['快捷键', '键盘', '热键', 'shortcut', 'hotkey', 'keyboard', 'keymap'],
   pacs: ['pacs', 'dicomweb', 'qido', 'orthanc', 'dcm4chee', '数据源', '远程', '归档', 'archive', 'remote'],
@@ -483,6 +486,7 @@ const sections = computed<SettingsNavItem[]>(() => [
   { key: 'language' as const, title: isZh.value ? '语言与主题' : 'Language & Theme', subtitle: isZh.value ? '界面偏好' : 'UI preferences', icon: 'language' },
   { key: 'shortcuts' as const, title: copy.value.shortcuts, subtitle: isZh.value ? '快捷键列表' : 'Keyboard shortcuts', icon: 'keyboard' },
   { key: 'pacs' as const, title: isZh.value ? 'PACS 数据源' : 'PACS Source', subtitle: isZh.value ? 'DICOMweb / DIMSE 配置' : 'DICOMweb / DIMSE profiles', icon: 'pacs' },
+  { key: 'localAi' as const, title: isZh.value ? 'AI 环境' : 'AI Environment', subtitle: isZh.value ? '本地自动分割' : 'Local automatic segmentation', icon: 'segmentation' },
   { key: 'displayPseudocolor' as const, title: copy.value.pseudocolor, subtitle: isZh.value ? '默认伪彩' : 'Default pseudocolor', icon: 'pseudocolor' },
   { key: 'displayMprLayout' as const, title: isZh.value ? 'MPR 布局' : 'MPR Layout', subtitle: isZh.value ? '默认视口排布' : 'Default viewport grid', icon: 'layout' },
   { key: 'displayViewportLayout' as const, title: viewportLayoutCopy.value.navTitle, subtitle: viewportLayoutCopy.value.navSubtitle, icon: 'layout' },
@@ -532,7 +536,7 @@ const navigationGroups = computed<SettingsNavGroup[]>(() => {
       title: isZh.value ? '数据源' : 'Data Sources',
       subtitle: isZh.value ? '本地与 PACS' : 'Local and PACS',
       icon: 'pacs',
-      items: [getSection('pacs')]
+      items: [getSection('pacs'), getSection('localAi')]
     },
     {
       key: 'display',
@@ -2032,7 +2036,7 @@ onBeforeUnmount(() => {
       class="settings-dialog-backdrop fixed inset-0 z-[1300] flex items-center justify-center bg-[radial-gradient(circle_at_top,color-mix(in_srgb,var(--theme-accent)_16%,transparent),transparent_38%),rgba(3,8,15,0.42)] px-4 py-6 backdrop-blur-[8px]"
       @click.self="emit('close')"
     >
-      <div class="settings-dialog-shell theme-shell-panel relative flex h-[min(92vh,860px)] w-full max-w-[1280px] flex-col overflow-hidden border shadow-[0_30px_76px_rgba(0,0,0,0.46)]" @click="handleSettingsShellClick">
+      <div class="settings-dialog-shell theme-shell-panel relative flex h-[min(92vh,860px)] w-full max-w-[1280px] flex-col overflow-hidden border shadow-[0_30px_76px_rgba(0,0,0,0.46)]" role="dialog" aria-modal="true" :aria-label="copy.title" @click="handleSettingsShellClick">
         <div class="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_right,color-mix(in_srgb,var(--theme-accent)_14%,transparent),transparent_26%),radial-gradient(circle_at_bottom_left,color-mix(in_srgb,var(--theme-accent-warm)_12%,transparent),transparent_22%)]"></div>
         <div class="pointer-events-none absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-[color:color-mix(in_srgb,var(--theme-text-primary)_40%,transparent)] to-transparent"></div>
 
@@ -2052,13 +2056,13 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
-          <button type="button" class="theme-button-secondary flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition hover:brightness-110" :aria-label="copy.title" @click="emit('close')">
+          <button type="button" class="theme-button-secondary flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition hover:brightness-110" :aria-label="isZh ? '关闭设置' : 'Close settings'" :title="isZh ? '关闭设置' : 'Close settings'" @click="emit('close')">
             <AppIcon name="close" :size="16" />
           </button>
         </div>
 
-        <div class="relative grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[268px_minmax(0,1fr)]">
-          <aside class="theme-shell-panel-soft flex min-h-0 flex-col overflow-hidden border-b lg:border-b-0 lg:border-r">
+        <div class="settings-dialog-layout relative grid min-h-0 flex-1 overflow-hidden">
+          <aside class="theme-shell-panel-soft flex min-h-0 flex-col overflow-hidden border-b md:border-b-0 md:border-r">
             <div class="settings-nav-search-wrap shrink-0 px-3 py-3">
               <label class="settings-nav-search flex min-h-10 items-center gap-2 border px-3">
                 <AppIcon name="search" :size="16" />
@@ -2067,6 +2071,7 @@ onBeforeUnmount(() => {
                   type="text"
                   class="settings-nav-search__input min-w-0 flex-1 text-sm font-medium text-[var(--theme-text-primary)] outline-none placeholder:text-[var(--theme-text-muted)]"
                   :placeholder="isZh ? '搜索设置 / Search' : 'Search settings'"
+                  :aria-label="isZh ? '搜索设置' : 'Search settings'"
                 />
                 <button
                   v-if="settingsNavSearch"
@@ -2263,6 +2268,9 @@ onBeforeUnmount(() => {
                   </div>
                 </template>
 
+                <template v-else-if="activeSection === 'localAi'">
+                  <LocalAiSettingsPanel />
+                </template>
                 <template v-else-if="activeSection === 'pacs'">
                   <PacsSettingsPanel />
                 </template>
@@ -3860,6 +3868,24 @@ onBeforeUnmount(() => {
   border-radius: 16px;
 }
 
+.settings-dialog-layout {
+  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+@media (min-width: 1024px) {
+  .settings-dialog-layout {
+    grid-template-columns: 268px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  .settings-dialog-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(112px, 30%) minmax(0, 1fr);
+  }
+}
+
 .settings-content-pane {
   background: color-mix(in srgb, var(--theme-surface-panel-solid) 72%, transparent);
 }
@@ -4077,10 +4103,6 @@ onBeforeUnmount(() => {
     border-radius: 12px;
   }
 
-  .settings-nav-scroll {
-    max-height: 38vh;
-  }
-
   .settings-section-header,
   .settings-content-inner {
     max-width: none;
@@ -4096,35 +4118,35 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--theme-accent) 14%, transparent);
 }
 
-.settings-choice-card {
+:deep(.settings-choice-card) {
   border-color: color-mix(in srgb, var(--theme-border-soft) 88%, transparent);
   background: color-mix(in srgb, var(--theme-surface-card) 76%, transparent);
   box-shadow: none;
   outline: none;
 }
 
-.settings-choice-card:hover {
+:deep(.settings-choice-card:hover) {
   border-color: color-mix(in srgb, var(--theme-border-strong) 82%, var(--theme-border-soft));
   background: color-mix(in srgb, var(--theme-surface-card-soft) 88%, transparent);
 }
 
-.settings-choice-card:focus {
+:deep(.settings-choice-card:focus) {
   outline: none;
 }
 
-.settings-choice-card:focus-visible {
+:deep(.settings-choice-card:focus-visible) {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--theme-accent) 34%, transparent);
 }
 
-.settings-choice-card--active,
-.settings-choice-card--active:hover,
-.settings-choice-card--active:focus-visible {
+:deep(.settings-choice-card--active),
+:deep(.settings-choice-card--active:hover),
+:deep(.settings-choice-card--active:focus-visible) {
   border-color: var(--theme-selection-border);
   background: var(--theme-selection-surface);
   box-shadow: var(--theme-selection-shadow);
 }
 
-.settings-choice-card__check {
+:deep(.settings-choice-card__check) {
   order: 2;
   margin-left: auto;
   border-color: color-mix(in srgb, var(--theme-text-muted) 68%, transparent);
@@ -4132,7 +4154,7 @@ onBeforeUnmount(() => {
   color: transparent;
 }
 
-.settings-choice-card--active .settings-choice-card__check {
+:deep(.settings-choice-card--active .settings-choice-card__check) {
   border-color: color-mix(in srgb, var(--theme-accent) 84%, white 8%);
   background: var(--theme-accent);
   color: var(--theme-accent-contrast);
@@ -4186,7 +4208,7 @@ onBeforeUnmount(() => {
 .settings-select-trigger:hover,
 .settings-select-trigger--open {
   border-color: color-mix(in srgb, var(--theme-accent) 38%, var(--theme-border-strong));
-  background: color-mix(in srgb, var(--theme-accent) 7%, var(--theme-surface-panel));
+  background: color-mix(in srgb, var(--theme-accent) 7%, var(--theme-surface-panel-solid));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--theme-accent) 16%, transparent);
 }
 
@@ -4298,7 +4320,7 @@ onBeforeUnmount(() => {
 .corner-info-settings-section {
   border: 1px solid color-mix(in srgb, var(--theme-border-soft) 82%, transparent);
   border-radius: 22px;
-  background: color-mix(in srgb, var(--theme-surface-panel) 72%, transparent);
+  background: color-mix(in srgb, var(--theme-surface-panel-solid) 72%, transparent);
   padding: 16px;
 }
 
@@ -4307,7 +4329,7 @@ onBeforeUnmount(() => {
 }
 
 .corner-info-settings-section--items {
-  background: color-mix(in srgb, var(--theme-surface-panel-strong) 42%, transparent);
+  background: color-mix(in srgb, var(--theme-surface-panel-strong-solid) 42%, transparent);
 }
 
 .corner-info-section-heading {
@@ -4485,7 +4507,7 @@ onBeforeUnmount(() => {
   gap: 10px;
   border: 1px solid color-mix(in srgb, var(--theme-border-soft) 56%, transparent);
   border-radius: 14px;
-  background: color-mix(in srgb, var(--theme-surface-panel-strong) 42%, transparent);
+  background: color-mix(in srgb, var(--theme-surface-panel-strong-solid) 42%, transparent);
   padding: 12px;
 }
 

@@ -1663,8 +1663,8 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
   background:
     linear-gradient(
       135deg,
-      color-mix(in srgb, var(--theme-accent) 16%, var(--theme-surface-panel-strong)),
-      color-mix(in srgb, var(--theme-accent-warm) 8%, var(--theme-surface-panel-strong))
+      color-mix(in srgb, var(--theme-accent) 16%, var(--theme-surface-panel-strong-solid)),
+      color-mix(in srgb, var(--theme-accent-warm) 8%, var(--theme-surface-panel-strong-solid))
     ) !important;
   color: var(--theme-text-primary) !important;
   font-size: 13px !important;

@@ -282,6 +282,7 @@ export function getFourDPhaseDisplayState(
 
   return {
     viewportImages: mergeFourDPhaseImages(phase, cache?.viewportImages),
+    viewportMaskBases: cache?.viewportMaskBases ?? {},
     viewportSliceLabels: {
       ...createEmptyMprSliceLabels(),
       ...(cache?.viewportSliceLabels ?? {})

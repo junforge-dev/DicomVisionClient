@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { ORGAN_MASKS } from '../../../composables/segmentation/useOrganMasks'
+import { legacyMaskMatrix, maskGeometryIdentity, type NumericMaskPresentation, type PresentedMaskPlane } from '../../../rendering/segmentation/maskFrames'
+import type { OrganMaskBase } from '../../../types/viewer'
+import ViewportOrganMaskOverlay from '../overlays/ViewportOrganMaskOverlay.vue'
 import type {
   AnnotationDraft,
   AnnotationOverlay,
@@ -73,6 +77,10 @@ const props = withDefaults(
     measurements?: MeasurementOverlay[]
     imageClass?: string
     imageSrc: string
+    organMaskBase?: OrganMaskBase | null
+    organMasksEnabled?: boolean
+    organViewId?: string | null
+    organSeriesId?: string | null
     mediaViewId?: string | null
     hideDraftHandles?: boolean
     compactLoading?: boolean
@@ -120,6 +128,7 @@ const props = withDefaults(
     cursorClass: '',
     draftMeasurementMode: null,
     imageClass: '',
+    organMasksEnabled: true,
     mediaViewId: null,
     hideDraftHandles: false,
     compactLoading: false,
@@ -210,6 +219,7 @@ const stageSize = ref({
 })
 
 interface RenderedFrameState {
+  organMaskBase: OrganMaskBase | null
   source: string
   receivedAtMs: number
   renderRevision: number | null
@@ -231,6 +241,7 @@ interface RenderedFrameState {
 
 function captureRenderedFrame(): RenderedFrameState {
   return {
+    organMaskBase: props.organMaskBase?.source === props.imageSrc ? props.organMaskBase : null,
     source: props.imageSrc,
     receivedAtMs: typeof performance === 'undefined' ? Date.now() : performance.now(),
     renderRevision: props.renderRevision,
@@ -259,7 +270,9 @@ watch(
   captureRenderedFrame,
   (frame) => {
     if (frame.source) {
-      pendingRenderedFrames.set(frame.source, frame)
+      const previous = pendingRenderedFrames.get(frame.source)
+      pendingRenderedFrames.set(frame.source, previous ? { ...frame, organMaskBase: previous.organMaskBase } : frame)
+      while (pendingRenderedFrames.size > 4) pendingRenderedFrames.delete(pendingRenderedFrames.keys().next().value!)
     }
     if (!frame.source || frame.source === presentedSource.value) {
       presentedFrame.value = frame
@@ -279,6 +292,19 @@ function createEmptyImageFrame(): OverlayImageFrame {
 }
 
 const imageFrame = ref<OverlayImageFrame>(createEmptyImageFrame())
+const organMasks = inject(ORGAN_MASKS, null)
+const organPresentation = shallowRef<{ source: string; plane: PresentedMaskPlane; geometryIdentity: string; legacy: OrganMaskBase | null; numeric: NumericMaskPresentation | null } | null>(null)
+const organMatrix = computed(() => {
+  const p = organPresentation.value
+  return p?.numeric?.matrix ?? (p?.legacy?.matrix ? legacyMaskMatrix(p.legacy.matrix, imageFrame.value) : null)
+})
+const organFrame = computed(() => organMasks && props.organMasksEnabled && props.organViewId ? organMasks.frameFor(props.organViewId) : null)
+function captureOrganPresentation(source: string, base: OrganMaskBase | null, geometryIdentity: string, numeric: NumericMaskPresentation | null = null): void {
+  const reference = numeric?.reference ?? base?.reference
+  organPresentation.value = reference && props.organViewId && props.organSeriesId ? {
+    source, plane: { viewId: props.organViewId, seriesId: props.organSeriesId, reference }, geometryIdentity, legacy: base, numeric
+  } : null
+}
 let lastValidImageFrame: OverlayImageFrame | null = null
 
 function imageFramesEqual(left: OverlayImageFrame, right: OverlayImageFrame): boolean {
@@ -372,6 +398,14 @@ const showWebRtcStillFrame = computed(() =>
 const showWebRtcVideoPixels = computed(() =>
   Boolean(webRtcStream.value && hasPresentedWebRtcFrame.value && !showWebRtcStillFrame.value)
 )
+watch(() => [organPresentation.value, props.imageSrc, props.organViewId, props.organSeriesId, props.organMasksEnabled, maskGeometryIdentity(props.mprPlane), webRtcStream.value] as const, () => {
+  const p = organPresentation.value
+  if (props.organMasksEnabled && p && p.source === props.imageSrc && p.plane.viewId === props.organViewId && p.plane.seriesId === props.organSeriesId &&
+    p.geometryIdentity === maskGeometryIdentity(props.mprPlane) && !webRtcStream.value) organMasks?.present(p.plane)
+  else if (props.organViewId) organMasks?.present(null, props.organViewId)
+}, { flush: 'sync' })
+watch(() => props.organViewId, (id, previous) => { if (previous && previous !== id) organMasks?.present(null, previous) }, { flush: 'sync' })
+onBeforeUnmount(() => { if (props.organViewId) organMasks?.present(null, props.organViewId) })
 
 const hasImageContent = computed(() =>
   Boolean(presentedFrame.value.source || (webRtcStream.value && hasPresentedWebRtcFrame.value))
@@ -716,6 +750,7 @@ function handlePresentedImage(image: HTMLImageElement, source: string): void {
       })
     }
   }
+  captureOrganPresentation(source, frame?.organMaskBase ?? null, maskGeometryIdentity(frame?.mprPlane))
   for (const pendingSource of pendingRenderedFrames.keys()) {
     if (pendingSource !== source && pendingSource !== props.imageSrc) {
       pendingRenderedFrames.delete(pendingSource)
@@ -730,10 +765,12 @@ function handlePresentedImage(image: HTMLImageElement, source: string): void {
   })
 }
 
-function handlePresentedSlice(source: string): void {
+function handlePresentedSlice(source: string, presentation?: NumericMaskPresentation): void {
   presentedSource.value = source
   const frame = pendingRenderedFrames.get(source)
   if (frame) presentedFrame.value = frame
+  if (presentation) captureOrganPresentation(source, null, presentation.geometryIdentity, presentation)
+  else organPresentation.value = null
   pendingRenderedFrames.clear()
   imageRef.value = null
   scheduleStageMetricsUpdate()
@@ -945,6 +982,10 @@ watch(
         @error="handlePresentedImageError"
         @presented="handlePresentedImage"
       />
+      <ViewportOrganMaskOverlay v-if="organMasks && organMasksEnabled && organViewId"
+        :frame="organFrame" :masks="organMasks.masks.value" :matrix="organMatrix"
+        :width="organPresentation?.numeric?.width ?? stageSize.width" :height="organPresentation?.numeric?.height ?? stageSize.height"
+        :mode="organMasks.mode.value" :opacity="organMasks.opacity.value" :base-renderer="organPresentation?.numeric?.renderer ?? 'legacy'" />
       <ViewportCrosshairOverlay
         v-if="shouldShowCrosshair"
         :corner-info="presentedFrame.cornerInfo"

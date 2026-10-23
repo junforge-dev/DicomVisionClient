@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { isDicomUploadCandidate, resolvePageHostBackendOrigin, resolveWebBackendOriginForPage, toUploadItems } from './runtime'
+import { isDicomUploadCandidate, resolvePageHostBackendOrigin, resolveWebBackendOriginForPage, toUploadItems, viewerRuntime } from './runtime'
+
+it('offers no native environment configuration in Web runtime while remote viewing stays available', () => {
+  expect(viewerRuntime.localAi).toBeNull()
+  expect(resolveWebBackendOriginForPage('https://remote.test', 'https://viewer.test', 'https:')).toBe('https://remote.test')
+})
 
 describe('resolveWebBackendOriginForPage', () => {
   it('falls back to same-origin when an HTTPS page is configured with an insecure HTTP backend', () => {

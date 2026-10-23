@@ -155,6 +155,20 @@ describe('local display state isolation', () => {
     acceptSlice(newer, samples())
     expect(getSliceViewport('first-ax')!.display.layers.image.width).toBe(350)
   })
+  it('applies absolute pan resets locally without changing sampling or other display transforms', () => {
+    clearSliceViewports(); acceptSlice(header(), samples())
+    const view = getSliceViewport('test')!, frame = view.frame
+    applyLocalSliceOperation({ viewId: 'test', opType: 'pan', x: 24, y: -15 })
+    applyLocalSliceOperation({ viewId: 'test', opType: 'transform2d', rotationDegrees: 37, zoom: 2, hor_flip: true })
+    expect(view.display.transform.pan).toEqual([24, -15])
+    expect(applyLocalSliceOperation({ viewId: 'test', opType: 'transform2d', x: 0, y: 0 })).toBe(true)
+    expect(view.display.transform).toMatchObject({ pan: [0, 0], rotation: 37, zoom: 2, flipX: true })
+    expect(view.frame).toBe(frame)
+    applyLocalSliceOperation({ viewId: 'test', opType: 'transform2d', x: 12, y: -8 })
+    applyLocalSliceOperation({ viewId: 'test', opType: 'transform2d', x: 0 })
+    expect(view.display.transform.pan).toEqual([0, -8])
+    expect(slicePresentation(view).transform).toMatchObject({ offsetX: 0, offsetY: -8 })
+  })
   it('updates all MPR windows during drag without changing another group', () => {
     clearSliceViewports()
     for (const id of ['ax', 'cor', 'sag', 'other']) {

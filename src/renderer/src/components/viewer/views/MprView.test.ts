@@ -49,7 +49,7 @@ function createMprTab(overrides: Partial<ViewerTabItem> = {}): ViewerTabItem {
 const globalStubs = {
   ViewerCanvasStage: {
     name: 'ViewerCanvasStage',
-    props: ['viewportKey', 'viewportClass', 'isActive', 'isLoading', 'loadingLabel', 'mprCrosshair', 'mprCrosshairPreview', 'cornerInfo', 'showVolumeOrientationCube'],
+    props: ['viewportKey', 'viewportClass', 'isActive', 'isLoading', 'loadingLabel', 'mprCrosshair', 'mprCrosshairPreview', 'cornerInfo', 'showVolumeOrientationCube', 'organMaskBase', 'organSeriesId', 'organViewId', 'organMasksEnabled'],
     emits: ['clickViewport', 'doubleClickViewport', 'volumeOrientationSelect', 'wheelViewport'],
     template: `
       <button
@@ -97,6 +97,25 @@ function createMprProps(overrides: Partial<InstanceType<typeof MprView>['$props'
     ...overrides
   }
 }
+
+it('passes image-bound organ authority and explicit source to the shared stage', () => {
+  const base = { source: 'axial.png', reference: { confirmationId: 'c', frameId: 'f', sampleId: 's', geometryRevision: 1, maskEpoch: 2 }, matrix: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] }
+  const wrapper = mount(MprView, { props: createMprProps({ activeTab: createMprTab({ viewportViewIds: { 'mpr-ax': 'ax' }, viewportMaskBases: { 'mpr-ax': base } }) }), global: { stubs: globalStubs } })
+  const stage = wrapper.findAllComponents({ name: 'ViewerCanvasStage' }).find(c => c.props('viewportKey') === 'mpr-ax')!
+  expect(stage.props('organMaskBase')).toEqual(base)
+  expect(stage.props('organSeriesId')).toBe('series-1')
+  expect(stage.props('organViewId')).toBe('ax')
+  expect(stage.props('organMasksEnabled')).toBe(true)
+  wrapper.unmount()
+})
+
+it('keeps the frame identity while suspending organ masks during playback', () => {
+  const wrapper = mount(MprView, { props: createMprProps({ organMasksEnabled: false, activeTab: createMprTab({ viewportViewIds: { 'mpr-ax': 'ax' } }) }), global: { stubs: globalStubs } })
+  const stage = wrapper.findAllComponents({ name: 'ViewerCanvasStage' }).find(c => c.props('viewportKey') === 'mpr-ax')!
+  expect(stage.props('organViewId')).toBe('ax')
+  expect(stage.props('organMasksEnabled')).toBe(false)
+  wrapper.unmount()
+})
 
 describe('MprView', () => {
   it('renders the default three viewport layout', () => {
@@ -294,7 +313,7 @@ describe('MprView', () => {
     wrapper.unmount()
   })
 
-  it('routes wheel events to the active MPR viewport', async () => {
+  it('routes wheel events to the hovered MPR viewport without changing its coordinates', async () => {
     const wrapper = mount(MprView, {
       props: createMprProps({
         activeViewportKey: 'mpr-cor'
@@ -306,7 +325,11 @@ describe('MprView', () => {
 
     await wrapper.find('[data-viewport-key="mpr-ax"]').trigger('wheel', { deltaY: 120 })
 
-    expect(wrapper.emitted('viewportWheel')).toEqual([[{ viewportKey: 'mpr-cor', deltaY: 120 }]])
+    expect(wrapper.emitted('viewportWheel')).toEqual([[{ viewportKey: 'mpr-ax', deltaY: 120 }]])
+    const stage = wrapper.findAllComponents({ name: 'ViewerCanvasStage' }).find(item => item.props('viewportKey') === 'mpr-ax')!
+    const zoom = { viewportKey: 'mpr-ax', deltaY: -10, ctrlKey: true, canvasX: 80, canvasY: 90, canvasWidth: 500, canvasHeight: 400 }
+    stage.vm.$emit('wheelViewport', zoom)
+    expect(wrapper.emitted('viewportWheel')?.[1]).toEqual([zoom])
     wrapper.unmount()
   })
 

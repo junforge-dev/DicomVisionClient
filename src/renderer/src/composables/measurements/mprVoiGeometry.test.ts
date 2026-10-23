@@ -3,6 +3,7 @@ import type { MprPlaneInfo, MprThresholdRegion, MprVoiSphere } from '../../types
 import {
   buildThresholdRegionBoxFromImageRect,
   canvasNormalizedPointToSourceImage,
+  canvasNormalizedPointToWorld,
   createVoiSphereFromImageCircle,
   estimateThresholdRegionDefaultDepthMm,
   normalizedImagePointToWorld,
@@ -52,6 +53,16 @@ describe('mprVoiGeometry', () => {
     const canvasPoint = sourceImagePointToCanvasNormalized(axialPlane, { x: 0.75, y: 0.5 }, frame, transform)
     expect(canvasPoint).toEqual({ x: 0.725, y: 0.5 })
     expect(canvasNormalizedPointToSourceImage(axialPlane, canvasPoint, frame, transform)).toEqual({ x: 0.75, y: 0.5 })
+  })
+
+  it('keeps physical editing coordinates invertible beyond the sampled image', () => {
+    const point = { x: 1.05, y: -0.1 }
+    const world = normalizedImagePointToWorld(axialPlane, point)
+    expect(world).toEqual([0, -60, 55])
+    expect(worldPointToNormalizedImage(axialPlane, world)).toEqual(point)
+    const frame = { width: 200, height: 100 }
+    const screen = sourceImagePointToCanvasNormalized(axialPlane, point, frame)
+    expect(canvasNormalizedPointToWorld(axialPlane, screen, frame)).toEqual(world)
   })
 
   it('uses the backend image-to-canvas matrix when projecting MPR points', () => {

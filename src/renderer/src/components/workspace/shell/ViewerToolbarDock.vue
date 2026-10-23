@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from '../../AppIcon.vue'
 import type { ViewerTabItem } from '../../../types/viewer'
 import type { StackTool, StackToolOption, StackToolOptionSelectBehavior } from './toolbarTypes'
@@ -45,7 +45,23 @@ const emit = defineEmits<{
 }>()
 
 const { locale, toolbarCopy: copy } = useUiLocale()
-const isDockCollapsed = ref(props.collapsed ?? false)
+const desktopCollapsed = ref(props.collapsed ?? false)
+const compactQuery = window.matchMedia?.('(max-width: 900px)')
+const isCompact = ref(compactQuery?.matches ?? false)
+const compactOpen = ref(false)
+const isDockCollapsed = computed(() => isCompact.value ? !compactOpen.value : desktopCollapsed.value)
+function updateCompact(): void {
+  isCompact.value = compactQuery?.matches ?? false
+  compactOpen.value = false
+  emit('dockResize')
+}
+compactQuery?.addEventListener('change', updateCompact)
+onBeforeUnmount(() => compactQuery?.removeEventListener('change', updateCompact))
+
+function closeCompactDock(): void {
+  compactOpen.value = false
+  emit('dockResize')
+}
 const lastActivatedToolKey = ref<string | null>(null)
 const lastDetaillessToolKey = ref<string | null>(null)
 const utilityDetailToolKeys = new Set(['mprMip', 'volumeParams', 'surfaceParams', 'segmentation'])
@@ -204,8 +220,12 @@ function expandDockForDetailTool(): void {
   if (!isDockCollapsed.value) {
     return
   }
-  isDockCollapsed.value = false
-  emit('collapseChange', false)
+  if (isCompact.value) {
+    compactOpen.value = true
+  } else {
+    desktopCollapsed.value = false
+    emit('collapseChange', false)
+  }
   emit('dockResize')
 }
 
@@ -276,7 +296,7 @@ watch(
   () => props.collapsed,
   (value) => {
     if (typeof value === 'boolean') {
-      isDockCollapsed.value = value
+      desktopCollapsed.value = value
     }
   }
 )
@@ -293,11 +313,17 @@ watch(
 <template>
   <aside
     class="viewer-toolbar-dock"
-    :class="{ 'viewer-toolbar-dock--collapsed': isDockCollapsed, 'viewer-toolbar-dock--resizing': resizing }"
+    :class="{ 'viewer-toolbar-dock--collapsed': isDockCollapsed, 'viewer-toolbar-dock--resizing': resizing && !isCompact, 'viewer-toolbar-dock--overlay': isCompact && compactOpen }"
     :style="{ '--viewer-toolbar-dock-width': `${width ?? 224}px` }"
     data-tool-menu-root
+    @keydown.esc="isCompact && closeCompactDock()"
   >
     <div class="viewer-toolbar-dock__body">
+      <div v-if="isCompact && compactOpen" class="viewer-toolbar-dock__overlay-header">
+        <button type="button" class="viewer-toolbar-dock__collapse-button" data-testid="dock-overlay-close" :title="isZh ? '收起工具' : 'Collapse tools'" :aria-label="isZh ? '收起工具' : 'Collapse tools'" @click="closeCompactDock">
+          <AppIcon name="chevron-right" :size="17" />
+        </button>
+      </div>
       <div class="viewer-toolbar-dock__tools-region">
         <div class="viewer-toolbar-dock__tools">
           <div
@@ -336,12 +362,12 @@ watch(
         </div>
       </div>
 
-      <div v-if="!isDockCollapsed && $slots.status" class="viewer-toolbar-dock__status">
+      <div v-if="$slots.status" v-show="!isDockCollapsed" class="viewer-toolbar-dock__status">
         <slot name="status" />
       </div>
 
       <div
-        v-if="!isDockCollapsed"
+        v-show="!isDockCollapsed"
         class="viewer-toolbar-dock__panel"
         :class="{ 'viewer-toolbar-dock__panel--empty': !isPanelActive }"
       >
@@ -509,6 +535,31 @@ watch(
 
 .viewer-toolbar-dock--resizing {
   transition: none;
+}
+
+.viewer-toolbar-dock--overlay {
+  position: relative;
+  width: 58px;
+  min-width: 58px;
+  max-width: 58px;
+  overflow: visible;
+  z-index: 100;
+}
+
+.viewer-toolbar-dock--overlay .viewer-toolbar-dock__body {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: min(var(--viewer-toolbar-dock-width, 280px), calc(100vw - 48px));
+  min-width: 0;
+  background: var(--theme-surface-panel-strong-solid);
+  border-left: 1px solid var(--theme-border-strong);
+}
+
+.viewer-toolbar-dock__overlay-header {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  padding: 4px;
 }
 
 .viewer-toolbar-dock__body {
@@ -844,6 +895,10 @@ watch(
 
 .viewer-toolbar-dock__tool-panel-body > .viewer-toolbar-dock-panel-content--with-actions {
   flex: 1 1 auto;
+}
+
+.viewer-toolbar-dock--overlay .viewer-toolbar-dock__tool-panel-body > :deep(.viewer-toolbar-dock-panel-content--crosshair) {
+  flex: 0 0 auto;
 }
 
 .viewer-toolbar-dock__tool-panel-body > .viewer-toolbar-dock-panel-content--measure {

@@ -18,7 +18,7 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
-    include: ['src/renderer/src/**/*.test.ts'],
+    include: ['src/renderer/src/**/*.test.ts', 'src/main/localAi.test.ts'],
     css: true
   }
 })

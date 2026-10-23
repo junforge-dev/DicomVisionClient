@@ -51,6 +51,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
+  automatic: []
   configChange: [config: MprSegmentationConfig, actionType?: MprSegmentationConfigActionType]
   panelStateChange: [state: Partial<MprSegmentationPanelState>]
   modeChange: [mode: 'segmentation:threshold' | 'segmentation:voi', viewportKey?: string | null]
@@ -1430,6 +1431,9 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
         </div>
       </div>
       <div class="mpr-segmentation-panel__top-actions flex shrink-0 items-center gap-2">
+        <button type="button" data-testid="mpr-automatic" :title="isZh ? '自动分割' : 'Automatic'" :aria-label="isZh ? '自动分割' : 'Automatic'" class="inline-flex h-8 w-8 items-center justify-center text-[var(--theme-text-primary)]" @click="emit('automatic')">
+          <AppIcon name="segmentation" :size="18" />
+        </button>
         <input
           ref="importInputRef"
           class="hidden"

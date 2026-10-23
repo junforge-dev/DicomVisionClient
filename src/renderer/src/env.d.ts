@@ -40,6 +40,7 @@ declare global {
 
   interface Window {
     viewerApi?: {
+      localAi?: import('@shared/localAi').LocalAiDesktopBridge
       platform: NodeJS.Platform
       chooseFolder: (mode?: 'files' | 'folder' | 'archive') => Promise<string | string[] | null>
       chooseExportDirectory: () => Promise<string | null>

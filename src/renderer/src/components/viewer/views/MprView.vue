@@ -34,6 +34,7 @@ type MprDisplayViewportKey = MprViewportKey | 'volume'
 const props = withDefaults(
   defineProps<{
     activeTab: ViewerTabItem
+    organMasksEnabled?: boolean
     activeOperation: string
     activeViewportKey: string
     allowViewportMaximize?: boolean
@@ -54,6 +55,7 @@ const props = withDefaults(
     getCornerInfo: (viewportKey: MprViewportKey) => CornerInfo
   }>(),
   {
+    organMasksEnabled: true,
     allowViewportMaximize: true,
     layoutKey: DEFAULT_MPR_LAYOUT_KEY,
     mprSegmentationDefaultThresholdColor: DEFAULT_MPR_SEGMENTATION_COLOR,
@@ -480,11 +482,6 @@ function resolveWheelViewportKey(viewportKey: string): MprViewportKey | null {
     return isMprViewportKey(maximizedKey) ? maximizedKey : null
   }
 
-  const activeViewportKey = effectiveActiveViewportKey.value
-  if (isMprViewportKey(activeViewportKey)) {
-    return activeViewportKey
-  }
-
   return isMprViewportKey(viewportKey) ? viewportKey : null
 }
 
@@ -543,6 +540,10 @@ watch(
       :draft-annotation="getItemDraftAnnotation(item)"
       :render-surface-active="isViewportActive(item.key)"
       :image-src="getItemImage(item)"
+      :organ-masks-enabled="organMasksEnabled"
+      :organ-view-id="asMprViewportKey(item) ? activeTab.viewportViewIds?.[asMprViewportKey(item)!] : null"
+      :organ-series-id="activeTab.viewType === '4D' ? activeTab.fourDPhaseItems?.[activeTab.fourDPhaseIndex ?? 0]?.seriesId : activeTab.seriesId"
+      :organ-mask-base="asMprViewportKey(item) ? activeTab.viewportMaskBases?.[asMprViewportKey(item)!] : null"
       :media-view-id="getItemMediaViewId(item)"
       :render-revision="getItemMediaViewId(item) ? props.activeTab.imageUpdateRevisions?.[getItemMediaViewId(item) ?? ''] ?? null : null"
       :active-operation="props.activeOperation"

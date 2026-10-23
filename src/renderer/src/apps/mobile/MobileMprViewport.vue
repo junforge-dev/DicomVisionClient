@@ -888,6 +888,9 @@ watch(
         compact-loading
         :render-surface-active="true"
         :image-src="getImage(viewport.key)"
+        :organ-view-id="isReferenceViewport(viewport.key) || mprTab?.fourDIsPlaying ? null : mprTab?.viewportViewIds?.[viewport.key]"
+        :organ-series-id="mprTab?.viewType === '4D' ? mprTab.fourDPhaseItems?.[mprTab.fourDPhaseIndex ?? 0]?.seriesId : mprTab?.seriesId"
+        :organ-mask-base="isReferenceViewport(viewport.key) ? null : mprTab?.viewportMaskBases?.[viewport.key]"
         :is-loading="Boolean(mprTab?.viewportViewIds?.[viewport.key]) && (isViewportLoading(viewport.key) || isViewLoading)"
         :loading-label="`Loading ${viewport.label}...`"
         :alt="viewport.label"

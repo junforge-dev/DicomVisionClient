@@ -295,8 +295,9 @@ export function canvasNormalizedPointToSourceImage(
 }
 
 export function normalizedImagePointToWorld(plane: MprPlaneInfo, point: NormalizedImagePoint): Vec3 {
-  const rowOffsetMm = (clampUnit(point.y) - 0.5) * planeHeightMm(plane)
-  const colOffsetMm = (clampUnit(point.x) - 0.5) * planeWidthMm(plane)
+  // Projection must remain invertible for existing regions beyond the sampled image.
+  const rowOffsetMm = (point.y - 0.5) * planeHeightMm(plane)
+  const colOffsetMm = (point.x - 0.5) * planeWidthMm(plane)
   return roundVec3(
     addVec3(
       addVec3(plane.centerWorld as Vec3, scaleVec3(plane.rowWorld as Vec3, rowOffsetMm)),
@@ -868,8 +869,8 @@ export function createVoiSphereFromImageCircle(
   edge: NormalizedImagePoint,
   color: string
 ): MprVoiSphere {
-  const centerWorld = normalizedImagePointToWorld(plane, center)
-  const edgeWorld = normalizedImagePointToWorld(plane, edge)
+  const centerWorld = normalizedImagePointToWorld(plane, { x: clampUnit(center.x), y: clampUnit(center.y) })
+  const edgeWorld = normalizedImagePointToWorld(plane, { x: clampUnit(edge.x), y: clampUnit(edge.y) })
   const delta = subVec3(edgeWorld, centerWorld)
   return {
     id: '',

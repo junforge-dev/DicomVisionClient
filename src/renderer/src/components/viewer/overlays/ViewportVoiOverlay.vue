@@ -1721,10 +1721,10 @@ function getThresholdResizeHandleSigns(handle: ThresholdResizeHandle): { col: nu
   return { col: -1, row: 1 }
 }
 
-function resizeThresholdRegionBoxByWorldPoint(
+function resizeThresholdRegionBoxByWorldDelta(
   box: MprThresholdRegionBox,
   handle: ThresholdResizeHandle,
-  draggedWorld: Vec3
+  deltaWorld: Vec3
 ): MprThresholdRegionBox {
   const handleSigns = getThresholdResizeHandleSigns(handle)
   const fixedWorld = addVec3(
@@ -1734,9 +1734,9 @@ function resizeThresholdRegionBoxByWorldPoint(
     ),
     scaleVec3(box.rowWorld, -handleSigns.row * box.heightMm / 2)
   )
-  const fixedToDragged = subVec3(draggedWorld, fixedWorld)
-  const widthMm = Math.max(MIN_THRESHOLD_REGION_MM, Math.abs(dotVec3(fixedToDragged, box.colWorld)))
-  const heightMm = Math.max(MIN_THRESHOLD_REGION_MM, Math.abs(dotVec3(fixedToDragged, box.rowWorld)))
+  // Preserve the grab offset instead of snapping the corner to the pointer.
+  const widthMm = Math.max(MIN_THRESHOLD_REGION_MM, box.widthMm + handleSigns.col * dotVec3(deltaWorld, box.colWorld))
+  const heightMm = Math.max(MIN_THRESHOLD_REGION_MM, box.heightMm + handleSigns.row * dotVec3(deltaWorld, box.rowWorld))
   return {
     ...box,
     centerWorld: addVec3(
@@ -1830,7 +1830,7 @@ function updateDrag(event: PointerEvent, actionType: 'move' | 'end'): void {
     }
     const nextRegion = clampThresholdRegionMinimumSize({
       ...state.region,
-      box: resizeThresholdRegionBoxByWorldPoint(state.baseBox, state.handle, currentWorld),
+      box: resizeThresholdRegionBoxByWorldDelta(state.baseBox, state.handle, deltaWorld),
       stats: null
     })
     const nextProjection = projectThresholdRegionBoxToCanvasPlane(

@@ -224,7 +224,7 @@ function hideSeriesHoverCard(): void {
   overflow: hidden;
   border: 1px solid var(--theme-border-soft);
   border-radius: 10px;
-  background: color-mix(in srgb, var(--theme-surface-panel) 88%, transparent);
+  background: color-mix(in srgb, var(--theme-surface-panel-solid) 88%, transparent);
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--theme-text-primary) 5%, transparent);
 }
 

@@ -73,6 +73,8 @@ const MobileStackViewport = defineAsyncComponent(() => import('./MobileStackView
 const MobileVolumeViewport = defineAsyncComponent(() => import('./MobileVolumeViewport.vue'))
 const PacsBrowserDialog = defineAsyncComponent(() => import('../../components/sidebar/PacsBrowserDialog.vue'))
 const MprSegmentationPanel = defineAsyncComponent(() => import('../../components/workspace/MprSegmentationPanel.vue'))
+const OrganMaskPanel = defineAsyncComponent(() => import('../../components/workspace/segmentation/OrganMaskPanel.vue'))
+const MobileLocalAiDialog = defineAsyncComponent(() => import('./MobileLocalAiDialog.vue'))
 
 let typedApiModulePromise: Promise<typeof import('../../services/typedApi')> | null = null
 
@@ -340,6 +342,21 @@ const isLoadingDemo = ref(false)
 const isLoadingLocal = ref(false)
 const isPacsBrowserOpen = ref(false)
 const isSettingsOpen = ref(false)
+const localAiPrepared = ref(false)
+const isLocalAiOpen = ref(false)
+
+function openLocalAi(): void {
+  closeSheet()
+  localAiPrepared.value = true
+  isLocalAiOpen.value = true
+}
+
+watch(() => viewer.activeTab.value, (tab) => {
+  if (!tab) {
+    isLocalAiOpen.value = false
+    localAiPrepared.value = false
+  }
+})
 const isPlayingStack = ref(false)
 const isPlayingMpr = ref(false)
 const fourDPlaybackStarting = ref(false)
@@ -1345,6 +1362,11 @@ const { qaWaterAnalysis } = useWorkspaceQaWaterAnalysis({
   activeTab: viewer.activeTab,
   qaWaterMetrics
 })
+
+const isLocalAiEditing = computed(() =>
+  MPR_VIEWPORT_OPTIONS.some(({ key }) => Boolean(viewer.activeTab.value?.viewportLoadingProgress?.[key]) || Boolean(getDraftAnnotation(key))) ||
+  viewer.activeOperation.value.startsWith('measure:')
+)
 
 function getCommittedMeasurements(viewportKey: string): MeasurementOverlay[] {
   const tab = viewer.activeTab.value
@@ -4864,6 +4886,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-else-if="activeSheetKind === 'segmentation'" class="mobile-shell__segmentation-panel">
+            <OrganMaskPanel v-if="activeMprTab" />
             <MprSegmentationPanel
               v-if="activeMprTab"
               embedded
@@ -4875,6 +4898,7 @@ onBeforeUnmount(() => {
               @close="closeSheet"
               @config-change="handleMprSegmentationConfigChange"
               @mode-change="handleMprSegmentationModeChange"
+              @automatic="openLocalAi"
             />
             <div v-else class="mobile-shell__empty-inline">
               {{ isZh ? '请先打开 MPR 视图。' : 'Open an MPR view first.' }}
@@ -5146,6 +5170,13 @@ onBeforeUnmount(() => {
       @open-location="handleOpenExportLocation"
     />
 
+    <MobileLocalAiDialog
+      v-if="localAiPrepared && viewer.activeTab.value"
+      :is-open="isLocalAiOpen"
+      :editing="isLocalAiEditing"
+      @close="isLocalAiOpen = false"
+    />
+
     <MobileSettingsOverlay
       :is-open="isSettingsOpen"
       @close="isSettingsOpen = false"
@@ -5218,7 +5249,7 @@ onBeforeUnmount(() => {
   background:
     linear-gradient(
       145deg,
-      color-mix(in srgb, var(--theme-accent) 15%, var(--theme-surface-panel-strong)),
+      color-mix(in srgb, var(--theme-accent) 15%, var(--theme-surface-panel-strong-solid)),
       color-mix(in srgb, var(--theme-accent-strong) 8%, var(--theme-surface-card-soft))
     );
   color: color-mix(in srgb, var(--theme-accent) 86%, var(--theme-text-primary));
@@ -6708,15 +6739,31 @@ onBeforeUnmount(() => {
 .mobile-shell__segmentation-panel {
   display: flex;
   flex: 1 1 0;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
   min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 4px 0 0;
 }
 
-.mobile-shell__segmentation-panel :deep(.mpr-segmentation-panel) {
-  height: 100%;
+.mobile-shell__segmentation-panel > * {
+  flex: 0 0 auto;
   width: 100%;
-  max-width: min(100%, 460px);
+  min-width: 0;
+  max-width: 460px;
+}
+
+.mobile-shell__segmentation-panel :deep(.mpr-segmentation-panel) {
+  height: auto;
+  overflow: visible;
+}
+
+.mobile-shell__segmentation-panel :deep(.mpr-segmentation-panel--mobile [data-testid='mpr-segmentation-record-list']) {
+  flex: 0 0 auto;
+  overflow: visible;
 }
 
 .mobile-shell__series-row {

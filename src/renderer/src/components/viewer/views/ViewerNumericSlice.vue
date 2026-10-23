@@ -2,9 +2,11 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { drawSlice } from '../../../rendering/slice/renderer'
 import { getSliceViewport, resizeSliceViewport, subscribeSlices } from '../../../rendering/slice/runtime'
+import { displayMatrix } from '../../../rendering/slice/geometry'
+import { maskGeometryIdentity, type NumericMaskPresentation } from '../../../rendering/segmentation/maskFrames'
 
 const props = defineProps<{ source: string; alt?: string }>()
-const emit = defineEmits<{ presented: [source: string] }>()
+const emit = defineEmits<{ presented: [source: string, presentation: NumericMaskPresentation] }>()
 const canvas = ref<HTMLCanvasElement | null>(null)
 let observer: ResizeObserver | null = null
 let unsubscribe: (() => void) | null = null
@@ -19,7 +21,11 @@ function render(): void {
   if (width <= 0 || height <= 0) return
   resizeSliceViewport(viewId, width, height)
   element.dataset.renderer = drawSlice(view.frame, view.display, element, width, height)
-  emit('presented', props.source)
+  emit('presented', props.source, {
+    reference: view.frame.header.metadata.maskPlane ?? null,
+    matrix: displayMatrix(view.frame.header.geometry, view.display.transform, width, height), width, height,
+    geometryIdentity: maskGeometryIdentity(view.frame.header.metadata.mprPlane), renderer: element.dataset.renderer
+  })
 }
 function schedule(): void { if (pending == null) pending = requestAnimationFrame(render) }
 onMounted(() => {

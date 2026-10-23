@@ -1,4 +1,5 @@
 import { APP_BACKEND_CONFIG, DESKTOP_DEV_BACKEND_ORIGIN } from '@shared/appConfig'
+import type { LocalAiDesktopBridge } from '@shared/localAi'
 
 type ViewerPlatform = 'desktop' | 'web'
 type WebAppMode = 'demo-web' | 'web'
@@ -29,6 +30,7 @@ export interface BackendStatus {
 }
 
 export interface ViewerRuntimeApi {
+  localAi: LocalAiDesktopBridge | null
   canChooseFolder: boolean
   folderSourceMode: FolderSourceMode
   chooseFolder: (mode?: WebUploadPickMode) => Promise<DicomLoadSelection | null>
@@ -357,6 +359,7 @@ function normalizeDesktopPickerPaths(paths: string | string[] | null | undefined
 
 function createDesktopRuntime(): ViewerRuntimeApi {
   return {
+    localAi: window.viewerApi?.localAi ?? null,
     platform: 'desktop',
     webAppMode: null,
     canChooseFolder: true,
@@ -421,6 +424,7 @@ function createWebRuntime(): ViewerRuntimeApi {
 
   return {
     platform: 'web',
+    localAi: null,
     webAppMode,
     canChooseFolder: true,
     folderSourceMode: useServerSample ? 'server-sample' : 'web-upload',

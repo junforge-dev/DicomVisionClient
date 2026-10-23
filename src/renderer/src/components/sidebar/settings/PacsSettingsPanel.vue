@@ -428,7 +428,7 @@ function isTestingProfile(profileId: string): boolean {
 
 .pacs-profile-row:hover,
 .pacs-profile-row--editing {
-  background: color-mix(in srgb, var(--theme-accent) 10%, var(--theme-surface-panel));
+  background: color-mix(in srgb, var(--theme-accent) 10%, var(--theme-surface-panel-solid));
   box-shadow: inset 3px 0 0 var(--theme-accent);
 }
 

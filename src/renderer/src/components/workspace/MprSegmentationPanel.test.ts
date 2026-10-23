@@ -77,6 +77,15 @@ function createConfig(region: MprThresholdRegion = createRegion()): MprSegmentat
   }
 }
 
+it('opens Automatic separately without mutating threshold or VOI mode', async () => {
+  const wrapper = mount(MprSegmentationPanel, { props: { config: createConfig() } })
+  await wrapper.get('[data-testid=mpr-automatic]').trigger('click')
+  expect(wrapper.emitted('automatic')).toHaveLength(1)
+  expect(wrapper.emitted('modeChange')).toBeUndefined()
+  expect(wrapper.emitted('configChange')).toBeUndefined()
+  wrapper.unmount()
+})
+
 function createVoiSphere(): MprVoiSphere {
   return {
     id: 'v1',

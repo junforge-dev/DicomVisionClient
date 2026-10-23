@@ -1,0 +1,59 @@
+<script setup lang="ts">
+import { computed, inject } from 'vue'
+import AppIcon from '../../AppIcon.vue'
+import { ORGAN_MASKS } from '../../../composables/segmentation/useOrganMasks'
+import { useUiLocale } from '../../../composables/ui/useUiLocale'
+import { organLabel, reasonLabel } from '../../../composables/segmentation/localAiPresentation'
+const emit = defineEmits<{ close: [] }>()
+defineProps<{ closable?: boolean }>()
+const state = inject(ORGAN_MASKS, null)
+const { locale } = useUiLocale()
+const zh = computed(() => locale.value === 'zh-CN')
+const value = (event: Event): string => (event.target as HTMLInputElement).value
+const displayName = (mask: { label: string; organ_code: string }): string =>
+  mask.label === mask.organ_code ? (zh.value ? organLabel(mask.organ_code) : mask.organ_code.replaceAll('_', ' ')) : mask.label
+</script>
+
+<template>
+  <section class="organ-mask-panel" data-testid="organ-mask-panel" :data-editable="state?.canEdit.value ? 'true' : 'false'">
+    <header><h3>{{ zh ? '器官蒙版' : 'Organ Masks' }}</h3>
+      <button type="button" data-testid="organ-mask-refresh" :title="zh ? '刷新' : 'Refresh'" :aria-label="zh ? '刷新' : 'Refresh'" @click="state?.refresh()"><AppIcon name="sync" :size="18" /></button>
+      <button v-if="closable" type="button" :title="zh ? '关闭' : 'Close'" :aria-label="zh ? '关闭' : 'Close'" @click="emit('close')"><AppIcon name="close" :size="18" /></button>
+    </header>
+    <div v-if="state" class="organ-display">
+      <select v-model="state.mode.value" data-testid="organ-mask-mode" :aria-label="zh ? '显示模式' : 'Display mode'">
+        <option value="fill">{{ zh ? '填充' : 'Fill' }}</option><option value="outline">{{ zh ? '轮廓' : 'Outline' }}</option>
+      </select>
+      <label>{{ zh ? '不透明度' : 'Opacity' }}<input data-testid="organ-mask-opacity" type="range" min="0" max="100" :value="state.opacity.value * 100" @input="state.opacity.value = Number(value($event)) / 100" /></label>
+    </div>
+    <ul v-if="state?.masks.value.length" class="organ-list">
+      <li v-for="mask in state.masks.value" :key="mask.id" :data-mask-id="mask.id" :data-mask-revision="mask.revision" :data-selected="state.selectedId.value === mask.id">
+        <button type="button" :data-testid="`organ-mask-select-${mask.id}`" :aria-pressed="state.selectedId.value === mask.id" :title="displayName(mask)" @click="state.selectedId.value = mask.id"><AppIcon :name="state.selectedId.value === mask.id ? 'check' : 'segmentation'" :size="16" /></button>
+        <input type="color" :data-testid="`organ-mask-color-${mask.id}`" :value="mask.color" :aria-label="`${displayName(mask)} ${zh ? '颜色' : 'color'}`" :disabled="!state.canEdit.value" @change="state.style(mask.id, { color: value($event) })" />
+        <input type="text" :data-testid="`organ-mask-name-${mask.id}`" :value="displayName(mask)" maxlength="4096" :aria-label="zh ? '器官名称' : 'Organ name'" :disabled="!state.canEdit.value" @change="state.style(mask.id, { label: value($event) })" />
+        <input type="checkbox" :data-testid="`organ-mask-visible-${mask.id}`" :checked="mask.visible" :aria-label="`${displayName(mask)} ${zh ? '可见' : 'visible'}`" :disabled="!state.canEdit.value" @change="state.style(mask.id, { visible: ($event.target as HTMLInputElement).checked })" />
+      </li>
+    </ul>
+    <p v-else>{{ zh ? '暂无器官蒙版' : 'No organ masks' }}</p>
+    <p v-if="state?.error.value" role="status">{{ reasonLabel(state.error.value, zh) }}</p>
+    <p v-else-if="state && !state.canEdit.value && state.masks.value.length" role="status">{{ zh ? '等待确认切片' : 'Waiting for confirmed slice' }}</p>
+  </section>
+</template>
+
+<style scoped>
+.organ-mask-panel { min-width: 0; color: var(--theme-text-primary); background: var(--theme-surface-panel-solid); padding: 12px; }
+header { display: flex; align-items: center; gap: 8px; }
+h3 { flex: 1; margin: 0; font-size: 14px; }
+button { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; flex-shrink: 0; }
+.organ-display { display: flex; align-items: center; gap: 12px; padding: 12px 0; }
+.organ-display label { display: flex; align-items: center; gap: 8px; font-size: 12px; min-width: 0; }
+input[type=range] { width: 100%; min-width: 40px; max-width: 120px; }
+select, input[type=text] { min-width: 0; background: var(--theme-surface-panel-solid); border: 1px solid var(--theme-border-soft); border-radius: 4px; padding: 4px; color: inherit; }
+.organ-list { max-height: 45vh; overflow-y: auto; padding: 0; margin: 0; list-style: none; }
+li { display: grid; grid-template-columns: 30px 28px minmax(0, 1fr) 24px; gap: 6px; align-items: center; min-height: 40px; border-bottom: 1px solid var(--theme-border-soft); }
+li[data-selected=true] { background: color-mix(in srgb, var(--theme-accent) 12%, transparent); }
+input[type=color] { width: 26px; height: 26px; padding: 0; border: 0; background: none; }
+input[type=checkbox] { width: 16px; height: 16px; }
+input:disabled { opacity: .55; }
+p { font-size: 12px; margin: 8px 0 0; overflow-wrap: anywhere; }
+</style>

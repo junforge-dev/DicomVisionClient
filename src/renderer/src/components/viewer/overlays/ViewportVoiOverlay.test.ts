@@ -686,6 +686,47 @@ describe('ViewportVoiOverlay', () => {
     expect(wrapper.emitted('configChange')?.at(-1)?.[1]).toBe('end')
   })
 
+  it.each(['nw', 'ne', 'se', 'sw'])('resizes rotated %s corners outside the image by pointer displacement without snapping', async (name) => {
+    const config = createSegmentationConfig()
+    const box = { ...createRotatedCoronalDisplayBox(), centerWorld: [45, 0, 45] as Vec3 }
+    config.thresholdRegions[0] = { ...config.thresholdRegions[0]!, box }
+    const wrapper = mount(ViewportVoiOverlay, {
+      props: {
+        activeOperation: 'segmentation:threshold', editable: true, isActive: true,
+        viewportKey: 'mpr-cor', config,
+        imageFrame: { left: 0, top: 0, width: 100, height: 100 },
+        mprPlane: { ...coronalPlane, imageToCanvasMatrix: [[1, 0, 25], [0, .5, 25], [0, 0, 1]] },
+        segmentationOverlay: { regions: [{ regionId: 'r1', visible: true, rect: null, displayBox: box,
+          guideWorldPoints: createCoronalGuideWorldPointsFromBox(box), guideAuthoritative: true, guideIntersectsPlane: true }] }
+      }
+    })
+    const overlay = prepareOverlayElement(wrapper)
+    const handle = wrapper.find(`circle[data-handle="${name}"]`)
+    // Grab slightly off-center, as a real pointer can land anywhere in the handle.
+    const x = Number.parseFloat(handle.attributes('cx')!) + 1
+    const y = Number.parseFloat(handle.attributes('cy')!) - 1
+    handle.element.dispatchEvent(createPointerEvent('pointerdown', x, y))
+    overlay.dispatchEvent(createPointerEvent('pointermove', x, y))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.emitted('configChange')).toBeUndefined()
+    overlay.dispatchEvent(createPointerEvent('pointermove', x + 2, y - 1))
+    await wrapper.vm.$nextTick()
+    const updated = (wrapper.emitted('configChange')!.at(-1)![0] as MprSegmentationConfig).thresholdRegions[0]!.box
+    const colSign = name === 'ne' || name === 'se' ? 1 : -1
+    const rowSign = name === 'se' || name === 'sw' ? 1 : -1
+    const corner = (value: MprThresholdRegionBox, sign: number) => addVec3(addVec3(value.centerWorld,
+      scaleVec3(value.colWorld, sign * colSign * value.widthMm / 2)),
+      scaleVec3(value.rowWorld, sign * rowSign * value.heightMm / 2))
+    const original = corner(box, 1), moved = corner(updated, 1)
+    // This image-to-canvas mapping is two patient millimeters per screen pixel.
+    moved.forEach((value, i) => expect(value).toBeCloseTo(original[i]! + [-2, 0, 4][i]!, 4))
+    corner(updated, -1).forEach((value, i) => expect(value).toBeCloseTo(corner(box, -1)[i]!, 4))
+    overlay.dispatchEvent(createPointerEvent('pointerup', x + 2, y - 1))
+    await wrapper.vm.$nextTick()
+    expect((wrapper.emitted('configChange')!.at(-1)![0] as MprSegmentationConfig).thresholdRegions[0]!.box).toEqual(updated)
+    wrapper.unmount()
+  })
+
   it('uses authoritative backend world guide points for the threshold envelope', () => {
     const config = createSegmentationConfig()
     config.thresholdRegions[0] = {

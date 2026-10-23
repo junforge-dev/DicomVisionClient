@@ -1,11 +1,12 @@
 import type { ViewOperationPayload } from '../../services/socket'
 import type { CornerInfo, ViewHoverResponse, ViewImageResponse } from '../../types/viewer'
 import { mergeMprSegmentationPreviewConfig, normalizeMprSegmentationConfig } from '../../types/viewer'
-import { decodeHttpSlice, decodeSlice, type SliceFrame, type SliceHeader, type SliceGeometry } from './protocol'
+import { decodeHttpSlice, decodeSlice, type Point3, type SliceFrame, type SliceHeader, type SliceGeometry } from './protocol'
 import { api } from '../../services/api'
 import { LatestSliceQueue, SliceCache } from './cache'
 import { localCrosshair, localOrientation, localScaleBar } from './overlays'
 import { initialDisplay, type LayerDisplay, type SliceDisplay } from './display'
+import { clearSliceRendererCache } from './renderer'
 import { applyNumericMeasurement, clearNumericMeasurements, numericMeasurementOverlays, onMeasurementStorageError } from './measurements'
 import { defaultTransform, displayMatrix, invertDisplay, project2, retainPhysicalScale, roundTiesToEven, screenToPatient, type Affine2 } from './geometry'
 
@@ -29,6 +30,8 @@ onMeasurementStorageError((viewId, message) => sliceErrors.forEach(listener => l
 const sliceCache = new SliceCache((typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 64 : 128) * 1024 * 1024)
 const sliceQueues = new Map<string, LatestSliceQueue<number>>()
 const registrationDrags = new Map<string, { geometry: SliceGeometry; matrix: Affine2; revision: number; interactionId: string }>()
+const mprRotationDrags = new Map<string, { geometry: SliceGeometry; matrix: Affine2; width: number; height: number;
+  revision?: number; samplingRevision: number; interactionId: string; anchor: Point3; point: Point3; dataVersion: string }>()
 const pendingBatches = new Map<string, { id: string; revision: number; keys: string[]; frames: Map<string, SliceFrame>; expires: number }>()
 export function subscribeSliceErrors(listener: (error: { viewId: string; message: string }) => void): () => void {
   sliceErrors.add(listener)
@@ -55,8 +58,49 @@ function isStack(view: SliceViewport): boolean { return ['Stack', 'PET'].include
 function hasPendingSlice(view: SliceViewport): boolean {
   return isStack(view) && view.requestedIndex != null && view.requestedIndex !== view.frame.header.metadata.slice_info?.current
 }
+function prepareMprRotation(view: SliceViewport, payload: ViewOperationPayload): ViewOperationPayload | null {
+  if (payload.coordinateSpace === 'patient-lps') return payload
+  const { header } = view.frame
+  let drag = mprRotationDrags.get(payload.viewId)
+  if (payload.actionType === 'start') {
+    const samplingRevision = header.metadata.mprSamplingRevision
+    if (samplingRevision == null || !header.geometry.pixelToPatient) {
+      return rejectSliceOperation(payload.viewId, 'Patient geometry is required for numeric MPR rotation.')
+    }
+    // Keep both endpoints in the source-patient frame of the start image,
+    // including its model rotation, even as rotated preview frames arrive.
+    const geometry = structuredClone(header.geometry)
+    const matrix = displayMatrix(geometry, view.display.transform, view.width, view.height)
+    const anchor = screenToPatient([payload.canvasX ?? (payload.x ?? NaN) * view.width,
+      payload.canvasY ?? (payload.y ?? NaN) * view.height], geometry, matrix)
+    if (!anchor?.every(Number.isFinite)) return rejectSliceOperation(payload.viewId, 'A finite rotation pointer is required.')
+    drag = { geometry, matrix, width: view.width, height: view.height, anchor, point: anchor,
+      revision: header.metadata.mprRevision ?? undefined, samplingRevision,
+      interactionId: payload.interactionId ?? crypto.randomUUID(), dataVersion: header.dataVersion }
+    mprRotationDrags.set(payload.viewId, drag)
+  }
+  if (!drag || (payload.interactionId != null && payload.interactionId !== drag.interactionId)) {
+    return rejectSliceOperation(payload.viewId, 'Start rotation again on the current frame.')
+  }
+  try {
+    if (header.dataVersion !== drag.dataVersion) return rejectSliceOperation(payload.viewId, 'Rotation uses an outdated series.')
+    const hasPoint = (payload.canvasX != null && payload.canvasY != null) || (payload.x != null && payload.y != null)
+    const point = hasPoint ? screenToPatient([payload.canvasX ?? payload.x! * drag.width,
+      payload.canvasY ?? payload.y! * drag.height], drag.geometry, drag.matrix) : payload.actionType === 'end' ? drag.point : null
+    if (!point?.every(Number.isFinite)) return rejectSliceOperation(payload.viewId, 'A finite rotation pointer is required.')
+    drag.point = point
+    return { ...payload, coordinateSpace: 'patient-lps', patientAnchor: [...drag.anchor], patientPoint: [...point],
+      expectedMprRevision: drag.revision, expectedMprSamplingRevision: drag.samplingRevision, interactionId: drag.interactionId }
+  } finally {
+    if (payload.actionType === 'end') mprRotationDrags.delete(payload.viewId)
+  }
+}
 export function prepareSliceOperation(payload: ViewOperationPayload): ViewOperationPayload | null {
   const view = viewports.get(payload.viewId)
+  if (view && payload.opType === 'rotate3d' && ['MPR', 'AX', 'COR', 'SAG'].includes(String(view.frame.header.metadata.viewType)) &&
+      ['start', 'move', 'end'].includes(payload.actionType ?? '') && !payload.subOpType) {
+    return prepareMprRotation(view, payload)
+  }
   if (view && isStack(view)) {
     if (hasPendingSlice(view)) return rejectSliceOperation(payload.viewId, 'Wait for the requested slice before editing.')
     const header = view.frame.header, index = header.metadata.slice_info?.current
@@ -113,8 +157,20 @@ export function releaseSliceViewport(viewId: string): void {
   if (group) pendingBatches.delete(group)
   viewports.delete(viewId); sliceQueues.get(viewId)?.dispose(); sliceQueues.delete(viewId)
   registrationDrags.delete(viewId)
+  mprRotationDrags.delete(viewId)
+  if (viewports.size === 0) clearSliceRendererCache()
 }
-export function clearSliceViewports(): void { clearNumericMeasurements(); viewports.clear(); sliceQueues.forEach(queue => queue.dispose()); sliceQueues.clear(); sliceCache.clear(); pendingBatches.clear(); registrationDrags.clear() }
+export function clearSliceViewports(): void {
+  clearNumericMeasurements()
+  viewports.clear()
+  sliceQueues.forEach(queue => queue.dispose())
+  sliceQueues.clear()
+  sliceCache.clear()
+  pendingBatches.clear()
+  registrationDrags.clear()
+  mprRotationDrags.clear()
+  clearSliceRendererCache()
+}
 
 function stackKey(frame: SliceFrame, index: number): string {
   return JSON.stringify([frame.header.dataVersion, frame.header.metadata.seriesId, index])
@@ -371,6 +427,10 @@ export function applyLocalSliceOperation(payload: ViewOperationPayload): boolean
     return true
   }
   if (view && payload.opType === 'reset') {
+    const group = view.frame.header.metadata.viewGroupId
+    for (const [id, peer] of viewports) {
+      if (id === payload.viewId || (group && peer.frame.header.metadata.viewGroupId === group)) mprRotationDrags.delete(id)
+    }
     const target = (payload.subOpType ?? 'view').toLowerCase()
     if (['zoom', 'transformzoom', 'transform-zoom', 'transform:zoom'].includes(target)) {
       view.display.transform.zoom = 1; view.display.transform.pan = [0, 0]; view.drag = undefined
@@ -429,6 +489,7 @@ export function applyLocalSliceOperation(payload: ViewOperationPayload): boolean
         ratio * base.transform.pan[1] + (1 - ratio) * (payload.anchorY - view.height / 2)]
     }
   } else if (payload.opType === 'transform2d') {
+    display.transform.pan = [payload.x ?? display.transform.pan[0], payload.y ?? display.transform.pan[1]]
     display.transform.rotation = payload.rotationDegrees ?? display.transform.rotation
     display.transform.flipX = payload.hor_flip ?? display.transform.flipX
     display.transform.flipY = payload.ver_flip ?? display.transform.flipY
@@ -467,6 +528,7 @@ export function applyLocalSliceOperation(payload: ViewOperationPayload): boolean
 export function resetLocalSliceDisplay(viewId: string): boolean {
   const view = viewports.get(viewId)
   if (!view) return false
+  mprRotationDrags.delete(viewId)
   view.display = initialDisplay(view.frame); view.display.transform = defaultTransform(); view.drag = undefined
   publish(view); return true
 }

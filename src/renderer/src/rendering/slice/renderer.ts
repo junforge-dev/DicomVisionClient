@@ -1,6 +1,8 @@
 import type { SliceFrame } from './protocol'
-import { displayMatrix, invertDisplay, project2 } from './geometry'
-import { colorAt, palette, type SliceDisplay } from './display'
+import { displayMatrix, invertDisplay } from './geometry'
+import { palette, type SliceDisplay } from './display'
+import { clearCanvasSliceBuffers, drawCanvasSlice } from './canvasRenderer'
+import { createSliceTexture, SliceTextureCache } from './textureCache'
 
 const vertex = `#version 300 es
 in vec2 position;
@@ -65,23 +67,39 @@ class SharedSliceGpu {
   private canvas = document.createElement('canvas')
   private gl = this.canvas.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true })
   private program: WebGLProgram | null = null
-  private textures: WebGLTexture[] = []
-  private arrays: Array<ArrayBufferView | undefined> = []
-  private lutNames: string[] = []
+  private pixels: SliceTextureCache | null = null
+  private luts = new Map<ReturnType<typeof palette>, WebGLTexture>()
+  private uniforms: Record<string, WebGLUniformLocation | null> = {}
+  private maxTextureSize = 0
   private buffer: WebGLBuffer | null = null
   private failed = false
   constructor() {
     this.initialize()
     this.canvas.addEventListener('webglcontextlost', event => {
-      event.preventDefault(); this.program = null
+      event.preventDefault(); this.release()
       window.dispatchEvent(new Event('slice-gpu-restored'))
     })
     this.canvas.addEventListener('webglcontextrestored', () => { this.initialize(); window.dispatchEvent(new Event('slice-gpu-restored')) })
   }
+  clearTextures(): void {
+    this.pixels?.clear()
+    for (const texture of this.luts.values()) this.gl?.deleteTexture(texture)
+    this.luts.clear()
+  }
+  private release(): void {
+    this.clearTextures()
+    this.pixels = null
+    if (this.buffer) this.gl?.deleteBuffer(this.buffer)
+    if (this.program) this.gl?.deleteProgram(this.program)
+    this.buffer = null
+    this.program = null
+    this.uniforms = {}
+  }
   private initialize(): void {
     const gl = this.gl
     if (!gl) return
-    this.arrays = []; this.lutNames = []; this.failed = false
+    this.release()
+    this.failed = false
     try {
       const compile = (type: number, source: string): WebGLShader => {
         const shader = gl.createShader(type)!
@@ -95,67 +113,83 @@ class SharedSliceGpu {
       gl.deleteShader(v); gl.deleteShader(f)
       if (!gl.getProgramParameter(program, gl.LINK_STATUS)) { gl.deleteProgram(program); throw new Error('Slice shader link failed') }
       this.program = program
+      this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE)
+      const mobile = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)
+      this.pixels = new SliceTextureCache(gl, (mobile ? 16 : 32) * 1024 * 1024)
+      for (const name of ['pixels0', 'pixels1', 'lut0', 'lut1', 'window0', 'window1',
+        'inverted0', 'inverted1', 'rgb0', 'rgb1', 'screenToPixel', 'viewport',
+        'shape', 'dpr', 'alpha', 'interpolate', 'fusion']) {
+        this.uniforms[name] = gl.getUniformLocation(program, name)
+      }
       gl.useProgram(program)
       this.buffer = gl.createBuffer()
       gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer)
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW)
       const location = gl.getAttribLocation(program, 'position')
       gl.enableVertexAttribArray(location); gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0)
-      this.textures = Array.from({ length: 4 }, () => gl.createTexture()!)
-      this.textures.forEach((texture, index) => {
-        gl.activeTexture(gl.TEXTURE0 + index); gl.bindTexture(gl.TEXTURE_2D, texture)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-      })
-      gl.uniform1i(gl.getUniformLocation(program, 'pixels0'), 0); gl.uniform1i(gl.getUniformLocation(program, 'pixels1'), 1)
-      gl.uniform1i(gl.getUniformLocation(program, 'lut0'), 2); gl.uniform1i(gl.getUniformLocation(program, 'lut1'), 3)
-    } catch { this.failed = true; this.program = null }
+      gl.uniform1i(this.uniforms.pixels0, 0); gl.uniform1i(this.uniforms.pixels1, 1)
+      gl.uniform1i(this.uniforms.lut0, 2); gl.uniform1i(this.uniforms.lut1, 3)
+    } catch { this.failed = true; this.release() }
   }
   draw(frame: SliceFrame, display: SliceDisplay, output: HTMLCanvasElement, width: number, height: number, dpr: number): boolean {
     const gl = this.gl, program = this.program
-    if (!gl || !program || this.failed || gl.isContextLost()) return false
-    if (Math.max(frame.header.geometry.width, frame.header.geometry.height, output.width, output.height) > gl.getParameter(gl.MAX_TEXTURE_SIZE)) return false
-    if (this.canvas.width !== output.width) this.canvas.width = output.width
-    if (this.canvas.height !== output.height) this.canvas.height = output.height
-    gl.viewport(0, 0, output.width, output.height); gl.useProgram(program)
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-    const geometry = frame.header.geometry
-    for (let index = 0; index < 2; index++) {
-      const layer = frame.layers[index] ?? frame.layers[0]
-      const settings = display.layers[layer.descriptor.key]
-      gl.activeTexture(gl.TEXTURE0 + index); gl.bindTexture(gl.TEXTURE_2D, this.textures[index])
-      if (this.arrays[index] !== layer.values) {
-        const rgb = layer.descriptor.channels === 3
-        gl.texImage2D(gl.TEXTURE_2D, 0, rgb ? gl.RGB8 : gl.R32F, geometry.width, geometry.height, 0, rgb ? gl.RGB : gl.RED, rgb ? gl.UNSIGNED_BYTE : gl.FLOAT, layer.values)
-        this.arrays[index] = layer.values
+    if (!gl || !program || !this.pixels || this.failed || gl.isContextLost()) return false
+    if (Math.max(frame.header.geometry.width, frame.header.geometry.height, output.width, output.height) > this.maxTextureSize) return false
+    try {
+      if (this.canvas.width !== output.width) this.canvas.width = output.width
+      if (this.canvas.height !== output.height) this.canvas.height = output.height
+      gl.viewport(0, 0, output.width, output.height); gl.useProgram(program)
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+      const geometry = frame.header.geometry
+      const textures = this.pixels.prepare(frame)
+      // Prepare all LUTs before binding texture units: uploads change the active binding.
+      const luts = frame.layers.map(layer => {
+        const colors = palette(display.layers[layer.descriptor.key].preset)
+        let texture = this.luts.get(colors)
+        if (!texture) {
+          texture = createSliceTexture(gl)
+          this.luts.set(colors, texture)
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, 256, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array(colors.flat()))
+        }
+        return texture
+      })
+      for (let index = 0; index < 2; index++) {
+        const layer = frame.layers[index] ?? frame.layers[0]
+        const settings = display.layers[layer.descriptor.key]
+        gl.activeTexture(gl.TEXTURE0 + index); gl.bindTexture(gl.TEXTURE_2D, textures[index] ?? textures[0])
+        gl.activeTexture(gl.TEXTURE0 + 2 + index); gl.bindTexture(gl.TEXTURE_2D, luts[index] ?? luts[0])
+        gl.uniform4f(this.uniforms[`window${index}`], settings.width, settings.center, settings.scale, settings.offset)
+        gl.uniform1i(this.uniforms[`inverted${index}`], Number(settings.invert))
+        gl.uniform1i(this.uniforms[`rgb${index}`], Number(layer.descriptor.channels === 3))
       }
-      gl.activeTexture(gl.TEXTURE0 + 2 + index); gl.bindTexture(gl.TEXTURE_2D, this.textures[2 + index])
-      if (this.lutNames[index] !== settings.preset) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, 256, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array(palette(settings.preset).flat()))
-        this.lutNames[index] = settings.preset
-      }
-      gl.uniform4f(gl.getUniformLocation(program, `window${index}`), settings.width, settings.center, settings.scale, settings.offset)
-      gl.uniform1i(gl.getUniformLocation(program, `inverted${index}`), Number(settings.invert))
-      gl.uniform1i(gl.getUniformLocation(program, `rgb${index}`), Number(layer.descriptor.channels === 3))
+      const [a,b,c,d,e,f] = invertDisplay(displayMatrix(geometry, display.transform, width, height))
+      gl.uniformMatrix3fv(this.uniforms.screenToPixel, false, new Float32Array([a,b,0,c,d,0,e,f,1]))
+      gl.uniform2f(this.uniforms.viewport, output.width, output.height)
+      gl.uniform2i(this.uniforms.shape, geometry.width, geometry.height)
+      gl.uniform1f(this.uniforms.dpr, dpr)
+      gl.uniform1f(this.uniforms.alpha, display.alpha)
+      gl.uniform1i(this.uniforms.interpolate, Number(display.interpolation === 'linear'))
+      gl.uniform1i(this.uniforms.fusion, Number(frame.layers.length === 2))
+      gl.drawArrays(gl.TRIANGLES, 0, 6)
+      if (gl.getError() !== gl.NO_ERROR) throw new Error('Slice GPU draw failed')
+      output.getContext('2d', { alpha: false })!.drawImage(this.canvas, 0, 0)
+      return true
+    } catch {
+      this.failed = true
+      this.release()
+      return false
+    } finally {
+      this.pixels?.trim()
     }
-    const [a,b,c,d,e,f] = invertDisplay(displayMatrix(geometry, display.transform, width, height))
-    gl.uniformMatrix3fv(gl.getUniformLocation(program, 'screenToPixel'), false, new Float32Array([a,b,0,c,d,0,e,f,1]))
-    gl.uniform2f(gl.getUniformLocation(program, 'viewport'), output.width, output.height)
-    gl.uniform2i(gl.getUniformLocation(program, 'shape'), geometry.width, geometry.height)
-    gl.uniform1f(gl.getUniformLocation(program, 'dpr'), dpr)
-    gl.uniform1f(gl.getUniformLocation(program, 'alpha'), display.alpha)
-    gl.uniform1i(gl.getUniformLocation(program, 'interpolate'), Number(display.interpolation === 'linear'))
-    gl.uniform1i(gl.getUniformLocation(program, 'fusion'), Number(frame.layers.length === 2))
-    gl.drawArrays(gl.TRIANGLES, 0, 6)
-    if (gl.getError() !== gl.NO_ERROR) { this.failed = true; return false }
-    output.getContext('2d', { alpha: false })!.drawImage(this.canvas, 0, 0)
-    return true
   }
 }
 
 let sharedGpu: SharedSliceGpu | undefined
+export function clearSliceRendererCache(): void {
+  sharedGpu?.clearTextures()
+  clearCanvasSliceBuffers()
+}
+
 export function drawSlice(frame: SliceFrame, display: SliceDisplay, canvas: HTMLCanvasElement, width: number, height: number, forceCanvas = false): 'WebGL2' | 'Canvas2D' {
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const w = Math.max(1, Math.round(width * dpr)), h = Math.max(1, Math.round(height * dpr))
@@ -165,14 +199,6 @@ export function drawSlice(frame: SliceFrame, display: SliceDisplay, canvas: HTML
     sharedGpu ??= new SharedSliceGpu()
     if (sharedGpu.draw(frame, display, canvas, width, height, dpr)) return 'WebGL2'
   }
-  const context = canvas.getContext('2d', { alpha: false })!
-  const rgba = context.createImageData(w, h)
-  const inverse = invertDisplay(displayMatrix(frame.header.geometry, display.transform, width, height))
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    const pixel = project2(inverse, [(x + .5) / dpr, (y + .5) / dpr])
-    const color = colorAt(frame, display, pixel[0], pixel[1]), offset = (y * w + x) * 4
-    rgba.data[offset] = color[0]; rgba.data[offset + 1] = color[1]; rgba.data[offset + 2] = color[2]; rgba.data[offset + 3] = 255
-  }
-  context.putImageData(rgba, 0, 0)
+  drawCanvasSlice(frame, display, canvas, width, height, dpr)
   return 'Canvas2D'
 }

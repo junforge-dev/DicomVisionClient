@@ -1,4 +1,5 @@
 import { nextTick, watch, type ComputedRef, type Ref } from 'vue'
+import type { LocalAiTarget } from '../../segmentation/useLocalAi'
 import { VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
 import { copySliceDisplays, getSliceViewport, resizeSliceViewport } from '../../../rendering/slice/runtime'
 import { resolveBackendAssetUrl } from '../../../services/apiBase'
@@ -659,6 +660,17 @@ interface LayoutViewSizeUpdate {
 }
 
 const VIEWPORT_LAYOUT_WAIT_FRAMES = 60
+
+export function resolveLocalAiDisplayTarget(tab: ViewerTabItem | null, viewportKey: string, loading: boolean): LocalAiTarget | null {
+  if (!tab || (tab.viewType !== 'MPR' && tab.viewType !== '4D')) return null
+  const plane = isMprViewportKey(viewportKey) ? viewportKey : 'mpr-ax'
+  const viewId = tab.viewportViewIds?.[plane] ?? ''
+  const phaseId = tab.viewType === '4D' ? getFourDPhaseKey(tab.fourDPhaseIndex ?? 0) : null
+  const phase = phaseId === null ? null : getFourDPhaseByKey(tab, phaseId)
+  const confirmed = !!viewId && !loading && !tab.fourDIsPlaying &&
+    (phaseId === null || (!!phase?.seriesId && isFourDPhaseDisplayed(tab, phaseId) && tab.fourDPhaseCache?.[phaseId]?.status === 'ready'))
+  return { viewId, seriesId: phase?.seriesId ?? tab.seriesId, phaseId, confirmed, editing: false }
+}
 
 export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   const viewSizeCache = new Map<string, string>()
@@ -3031,6 +3043,12 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
                 ? mergeViewportMprRevision(phaseCacheSeed.viewportMprStateRevisions, viewportKey, mprRevision)
                 : phaseCacheSeed.viewportMprStateRevisions,
               viewportImages: nextViewportImages,
+              viewportMaskBases: {
+                ...phaseCacheSeed.viewportMaskBases,
+                [viewportKey]: preserveCurrentImageSource ? phaseCacheSeed.viewportMaskBases?.[viewportKey] ?? null
+                  : payload.maskPlane && !payload.fastPreview && payload.imageTransport !== 'webrtc'
+                    ? { source: nextViewportImages[viewportKey], reference: payload.maskPlane, matrix: mprPlane?.imageToCanvasMatrix ?? null } : null
+              },
               viewportSliceLabels: {
                 ...(phaseCacheSeed.viewportSliceLabels ?? createEmptyMprSliceLabels()),
                 [viewportKey]: shouldApplyMprMetadataFromImage ? sliceLabel : phaseCacheSeed.viewportSliceLabels?.[viewportKey] ?? ''
@@ -3167,6 +3185,12 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
                 ...(item.viewportImages ?? createEmptyMprImages()),
                 [viewportKey]: getIncomingImageSrc(currentViewportImage)
               },
+          viewportMaskBases: {
+            ...item.viewportMaskBases,
+            [viewportKey]: preserveCurrentImageSource || shouldPreserveImageForMprSegmentationUpdate ? item.viewportMaskBases?.[viewportKey] ?? null
+              : payload.maskPlane && !payload.fastPreview && payload.imageTransport !== 'webrtc'
+                ? { source: getIncomingImageSrc(currentViewportImage), reference: payload.maskPlane, matrix: mprPlane?.imageToCanvasMatrix ?? null } : null
+          },
           viewportSliceLabels: {
             ...(item.viewportSliceLabels ?? createEmptyMprSliceLabels()),
             [viewportKey]: shouldApplyMprMetadataFromImage ? sliceLabel : item.viewportSliceLabels?.[viewportKey] ?? ''

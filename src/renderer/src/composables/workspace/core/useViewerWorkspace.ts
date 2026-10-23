@@ -1,4 +1,6 @@
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComputedRef, type Ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComputedRef, type Ref } from 'vue'
+import { LOCAL_AI_TARGET } from '../../segmentation/useLocalAi'
+import { ORGAN_MASKS, useOrganMasks } from '../../segmentation/useOrganMasks'
 import type { SliceHeader } from '../../../rendering/slice/protocol'
 import { acceptNumericMetrics, acceptSlice, applyLocalSliceOperation, getSliceViewport, releaseSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from '../../../rendering/slice/runtime'
 import {
@@ -43,6 +45,7 @@ import {
   resolveFusionPaneKey,
   resolveMprResetOperationViewIds,
   resolveOperationTargets,
+  resolveRotate3dResetViewId,
   resolveViewIdForTabViewport,
   usesContinuousDragPreview
 } from '../views/viewerViewportTargets'
@@ -78,7 +81,7 @@ import {
   type ActiveMprCrosshairDragLock,
   type IncomingMprViewportUpdate
 } from '../views/mprInteractionGuard'
-import { useViewerWorkspaceViews } from '../views/useViewerWorkspaceViews'
+import { resolveLocalAiDisplayTarget, useViewerWorkspaceViews } from '../views/useViewerWorkspaceViews'
 import { MPR_VIEWPORT_KEYS } from '../views/fourDPhaseState'
 import { createKeyedLatestRequestGuard, createLatestRequestGuard } from '../requests/latestRequest'
 import {
@@ -463,6 +466,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     () => seriesList.value.find((item) => item.seriesId === selectedSeriesId.value) ?? null
   )
   const activeTab = computed(() => viewerTabs.value.find((item) => item.key === activeTabKey.value) ?? null)
+  const localAiDisplayTarget = computed(() => resolveLocalAiDisplayTarget(activeTab.value, activeViewportKey.value, isViewLoading.value))
+  provide(LOCAL_AI_TARGET, localAiDisplayTarget)
+  provide(ORGAN_MASKS, useOrganMasks(localAiDisplayTarget))
   const hasSelectedSeries = computed(() => Boolean(selectedSeriesId.value))
 
   watch(
@@ -1320,6 +1326,12 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     return Boolean(getActiveVolumeViewId(tab))
   }
 
+  function getRotationResetViewId(tab: ViewerTabItem): string {
+    return isMprLikeViewType(tab.viewType)
+      ? resolveRotate3dResetViewId(tab, activeViewportKey.value)
+      : getActiveVolumeViewId(tab)
+  }
+
   function isMprVolumeViewport(tab: ViewerTabItem, viewportKey: string): boolean {
     return tab.viewType === 'MPR' && viewportKey === 'volume' && Boolean(tab.viewId)
   }
@@ -1451,7 +1463,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
-    if (payload.action === 'rotate3dReset' && !hasVolumeView(tab)) {
+    if (payload.action === 'rotate3dReset' && !getRotationResetViewId(tab)) {
       return
     }
 
@@ -1936,7 +1948,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     if (payload.action === 'rotate3dReset') {
-      const viewId = getActiveVolumeViewId(tab)
+      const viewId = getRotationResetViewId(tab)
       if (!viewId) {
         return
       }

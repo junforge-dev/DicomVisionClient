@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
+import { LOCAL_AI_IPC, type LocalAiDesktopBridge } from '../shared/localAi'
 
 let latestDroppedFilePaths: string[] = []
 let pendingOpenFilePaths: string[] = []
@@ -28,6 +29,10 @@ window.addEventListener(
 )
 
 contextBridge.exposeInMainWorld('viewerApi', {
+  localAi: {
+    getSessionAccess: () => ipcRenderer.invoke(LOCAL_AI_IPC.access),
+    configureEnvironment: () => ipcRenderer.invoke(LOCAL_AI_IPC.configure)
+  } satisfies LocalAiDesktopBridge,
   platform: process.platform,
   chooseFolder: (mode?: 'files' | 'folder' | 'archive'): Promise<string[] | null> => ipcRenderer.invoke('viewer:choose-folder', mode),
   chooseExportDirectory: (): Promise<string | null> => ipcRenderer.invoke('viewer:choose-export-directory'),

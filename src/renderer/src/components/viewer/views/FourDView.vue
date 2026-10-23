@@ -358,6 +358,7 @@ watch(
         >
         <MprView
           :active-tab="activeTab"
+          :organ-masks-enabled="!interactionLocked"
           :active-operation="interactionLocked ? '' : activeOperation"
           :active-viewport-key="activeViewportKey"
           :allow-viewport-maximize="!interactionLocked"

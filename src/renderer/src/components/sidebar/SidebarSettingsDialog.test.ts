@@ -67,6 +67,12 @@ function mountSettingsDialog() {
   })
 }
 
+it('routes the AI environment section through settings navigation', () => {
+  const wrapper = mount(SidebarSettingsDialog, { props: { isOpen: true, initialSection: 'localAi' }, global: { stubs: { Teleport: true } } })
+  expect(wrapper.find('[data-testid=local-ai-settings]').exists()).toBe(true)
+  wrapper.unmount()
+})
+
 async function openViewportLayoutSection(
   wrapper: ReturnType<typeof mountSettingsDialog>,
   labels = { display: '显示', viewportLayout: '视口布局' }
@@ -118,6 +124,23 @@ describe('SidebarSettingsDialog viewport layout settings', () => {
     expect(wrapper.find('.settings-nav-scroll').exists()).toBe(true)
     expect(wrapper.find('.settings-nav-scroll').find('.settings-nav-search-wrap').exists()).toBe(false)
 
+    wrapper.unmount()
+  })
+
+  it('labels the dialog, search and close action in both languages', async () => {
+    const preferences = useUiPreferences()
+    const wrapper = mountSettingsDialog()
+    expect(wrapper.get('[role="dialog"]').attributes('aria-modal')).toBe('true')
+    expect(wrapper.get('.settings-nav-search__input').attributes('aria-label')).toBe('搜索设置')
+    expect(wrapper.get('.settings-dialog-header button').attributes('aria-label')).toBe('关闭设置')
+
+    preferences.setLocale('en-US')
+    await nextTick()
+    expect(wrapper.get('.settings-nav-search__input').attributes('aria-label')).toBe('Search settings')
+    const close = wrapper.get('.settings-dialog-header button')
+    expect(close.attributes('aria-label')).toBe('Close settings')
+    await close.trigger('click')
+    expect(wrapper.emitted('close')).toHaveLength(1)
     wrapper.unmount()
   })
 

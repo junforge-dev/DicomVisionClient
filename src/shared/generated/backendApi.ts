@@ -109,6 +109,18 @@ export interface DicomTagsResponse {
   items?: DicomTagItem[]
 }
 
+export interface EditTargetRequest {
+  view_id: string
+  confirmation_id: string
+  frame_id: string
+  expected_geometry_revision: number
+  expected_source_revision: string
+  expected_collection_revision: number
+  mask_ids?: null
+  source_key: SourceKeyResponse
+  idempotency_key: string
+}
+
 export interface ExportMeasurementQuantity {
   name: string
   value: number
@@ -261,6 +273,191 @@ export interface LoadSampleResponse {
   seriesId?: string | null
   seriesList?: SeriesSummary[]
   samplePath: string
+}
+
+export interface LocalAiApplyRequest {
+  view_id: string
+  expected_source_revision: string
+  expected_collection_revision: number
+  idempotency_key: string
+}
+
+export interface LocalAiApplyResponse {
+  id: string
+  source_key: SourceKeyResponse
+  mask_ids: string[]
+}
+
+export interface LocalAiCapabilitiesResponse {
+  config_generation: number
+  engine_version: string | null
+  devices: string[]
+  organs: string[]
+  model_ready: boolean
+  reason: string | null
+}
+
+export interface LocalAiJobResponse {
+  id: string
+  workspace_id: string
+  source_key: SourceKeyResponse
+  state: 'queued' | 'preparing' | 'running' | 'validating' | 'ready' | 'applied' | 'cancelled' | 'failed' | 'discarded'
+  stage: string
+  error: string | null
+  result_summary: LocalAiResultSummary | null
+  expires_at: number | null
+  cleanup_state: 'clear' | 'pending' | 'quarantined'
+}
+
+export interface LocalAiResultSummary {
+  organs: string[]
+  empty_organs: string[]
+}
+
+export interface LocalAiStartRequest {
+  view_id: string
+  series_id: string
+  phase_id?: string | null
+  data_revision: string
+  organs: string[]
+  device: 'auto' | 'cpu' | 'gpu' | 'mps'
+  config_generation: number
+  submission_id?: string | null
+  submission_epoch?: string | null
+}
+
+export interface LocalAiTargetResponse {
+  eligible: boolean
+  reason: string | null
+  source_key: SourceKeyResponse | null
+  collection_revision: number | null
+  submission_epoch?: string | null
+}
+
+export interface MaskCommandResponse {
+  id: string
+  source_key: SourceKeyResponse
+  collection_revision: number
+  mask_ids: string[]
+  masks: MaskMetadata[]
+  mask_epoch: number
+}
+
+export interface MaskDescriptorResponse {
+  source_key: SourceKeyResponse
+  collection_revision: number
+  masks: MaskMetadata[]
+  mask_epoch: number
+  confirmation_id: string
+  frame_id: string
+  sample_id: string
+  geometry_revision: number
+}
+
+export interface MaskEditRequest {
+  view_id: string
+  confirmation_id: string
+  frame_id: string
+  expected_geometry_revision: number
+  expected_source_revision: string
+  expected_collection_revision: number
+  mask_ids?: null
+  source_key: SourceKeyResponse
+  idempotency_key: string
+  mask_id: string
+  expected_mask_revision: number
+}
+
+export interface MaskLayerResponse {
+  mask_id: string
+  mask_revision: number
+  dtype?: 'uint8'
+  encoding?: 'base64'
+  data_base64: string
+}
+
+export interface MaskListResponse {
+  source_key: SourceKeyResponse
+  collection_revision: number
+  masks: MaskMetadata[]
+}
+
+export interface MaskMetadata {
+  id: string
+  organ_code: string
+  label: string
+  color: string
+  visible: boolean
+  revision: number
+  provenance: Record<string, unknown>
+}
+
+export interface MaskPlaneReference {
+  confirmationId: string
+  sampleId: string
+  frameId: string
+  geometryRevision: number
+  maskEpoch: number
+}
+
+export interface MaskSliceRequest {
+  view_id: string
+  confirmation_id: string
+  frame_id: string
+  expected_geometry_revision: number
+  expected_source_revision: string
+  expected_collection_revision: number
+  mask_ids?: string[] | null
+}
+
+export interface MaskSliceResponse {
+  source_key: SourceKeyResponse
+  frame_id: string
+  sample_id: string
+  confirmation_id: string
+  geometry_revision: number
+  collection_revision: number
+  mask_epoch: number
+  width: number
+  height: number
+  pixel_to_lps: number[][]
+  thickness_mm: number
+  layers: MaskLayerResponse[]
+}
+
+export interface MaskStatsResponse {
+  mask_revision: number
+  voxel_count: number
+  volume_cm3: number
+  valid_sample_count: number
+  mean: number | null
+  minimum: number | null
+  maximum: number | null
+  population_sd: number | null
+}
+
+export interface MaskStatsStatusResponse {
+  requested_revision: number
+  busy: boolean
+  stats: MaskStatsResponse | null
+  error: string | null
+}
+
+export interface MaskStyleRequest {
+  view_id: string
+  confirmation_id: string
+  frame_id: string
+  expected_geometry_revision: number
+  expected_source_revision: string
+  expected_collection_revision: number
+  mask_ids?: null
+  source_key: SourceKeyResponse
+  idempotency_key: string
+  mask_id: string
+  expected_mask_revision: number
+  label?: string
+  color?: string
+  visible?: boolean
 }
 
 export interface MeasurementOverlayPayload {
@@ -968,6 +1165,30 @@ export interface SliceRequest {
   expectedMprRevision?: number | null
 }
 
+export interface SourceKeyResponse {
+  workspace_id: string
+  series_id: string
+  phase_id: string | null
+  data_revision: string
+}
+
+export interface StrokeRequest {
+  view_id: string
+  confirmation_id: string
+  frame_id: string
+  expected_geometry_revision: number
+  expected_source_revision: string
+  expected_collection_revision: number
+  mask_ids?: null
+  source_key: SourceKeyResponse
+  idempotency_key: string
+  mask_id: string
+  expected_mask_revision: number
+  operation: 'paint' | 'erase'
+  diameter_mm: number
+  points_lps: number[][]
+}
+
 export interface SurfaceRenderConfig {
   preset?: string
   isoValue?: number
@@ -1075,6 +1296,8 @@ export interface ViewImageResponse {
   mprCursor?: MprCursorInfo | null
   mprFrame?: MprFrameInfo | null
   mprRevision?: number | null
+  maskPlane?: MaskPlaneReference | null
+  maskPlaneUnavailable?: string | null
   mprPlane?: MprPlaneInfo | null
   scaleBar?: ScaleBarInfo | null
   cornerInfo?: CornerInfoPayload | null
@@ -1271,10 +1494,18 @@ export interface WindowInfo {
 }
 
 export interface ApiOperations {
+  CapabilitiesApiV1AiCapabilitiesGet: { method: 'GET'; path: '/api/v1/ai/capabilities'; request: never; response: LocalAiCapabilitiesResponse }
+  StartJobApiV1AiJobsPost: { method: 'POST'; path: '/api/v1/ai/jobs'; request: LocalAiStartRequest; response: LocalAiJobResponse }
+  GetJobApiV1AiJobsJobIdGet: { method: 'GET'; path: '/api/v1/ai/jobs/{job_id}'; request: never; response: LocalAiJobResponse }
+  ApplyJobApiV1AiJobsJobIdApplyPost: { method: 'POST'; path: '/api/v1/ai/jobs/{job_id}/apply'; request: LocalAiApplyRequest; response: LocalAiApplyResponse }
+  CancelJobApiV1AiJobsJobIdCancelPost: { method: 'POST'; path: '/api/v1/ai/jobs/{job_id}/cancel'; request: never; response: LocalAiJobResponse }
+  DiscardJobApiV1AiJobsJobIdDiscardPost: { method: 'POST'; path: '/api/v1/ai/jobs/{job_id}/discard'; request: never; response: LocalAiJobResponse }
+  ProbeApiV1AiProbePost: { method: 'POST'; path: '/api/v1/ai/probe'; request: never; response: LocalAiCapabilitiesResponse }
+  TargetApiV1AiTargetsViewIdGet: { method: 'GET'; path: '/api/v1/ai/targets/{view_id}'; request: never; response: LocalAiTargetResponse }
   CheckDicomCompatibilityApiV1DicomCompatibilityPost: { method: 'POST'; path: '/api/v1/dicom/compatibility'; request: DicomCompatibilityRequest; response: DicomCompatibilityResponse }
   GetCornerInfoApiV1DicomCornerInfoPost: { method: 'POST'; path: '/api/v1/dicom/cornerInfo'; request: CornerInfoRequest; response: CornerInfoResponse }
   DeidentifyDicomSeriesApiV1DicomDeidentifyPost: { method: 'POST'; path: '/api/v1/dicom/deidentify'; request: DicomDeidentifyRequest; response: unknown }
-  CreateDeidentifyDicomSeriesJobApiV1DicomDeidentifyJobsPost: { method: 'POST'; path: '/api/v1/dicom/deidentify/jobs'; request: DicomDeidentifyRequest; response: unknown }
+  CreateDeidentifyDicomSeriesJobApiV1DicomDeidentifyJobsPost: { method: 'POST'; path: '/api/v1/dicom/deidentify/jobs'; request: DicomDeidentifyRequest; response: DicomTagModifyJobStatusResponse }
   GetDeidentifyDicomSeriesJobApiV1DicomDeidentifyJobsJobIdGet: { method: 'GET'; path: '/api/v1/dicom/deidentify/jobs/{job_id}'; request: never; response: DicomTagModifyJobStatusResponse }
   GetDeidentifyDicomSeriesJobArtifactApiV1DicomDeidentifyJobsJobIdArtifactGet: { method: 'GET'; path: '/api/v1/dicom/deidentify/jobs/{job_id}/artifact'; request: never; response: unknown }
   GetFourDPhasesApiV1DicomFourDPhasesPost: { method: 'POST'; path: '/api/v1/dicom/fourD/phases'; request: FourDPhasesRequest; response: FourDPhasesResponse }
@@ -1282,7 +1513,7 @@ export interface ApiOperations {
   LoadFolderApiV1DicomLoadFolderPost: { method: 'POST'; path: '/api/v1/dicom/loadFolder'; request: LoadFolderRequest; response: LoadFolderResponse }
   LoadSampleFolderApiV1DicomLoadSamplePost: { method: 'POST'; path: '/api/v1/dicom/loadSample'; request: never; response: LoadSampleResponse }
   ModifyDicomTagApiV1DicomModifyTagPost: { method: 'POST'; path: '/api/v1/dicom/modifyTag'; request: DicomTagModifyRequest; response: unknown }
-  CreateModifyDicomTagJobApiV1DicomModifyTagJobsPost: { method: 'POST'; path: '/api/v1/dicom/modifyTag/jobs'; request: DicomTagModifyRequest; response: unknown }
+  CreateModifyDicomTagJobApiV1DicomModifyTagJobsPost: { method: 'POST'; path: '/api/v1/dicom/modifyTag/jobs'; request: DicomTagModifyRequest; response: DicomTagModifyJobStatusResponse }
   GetModifyDicomTagJobApiV1DicomModifyTagJobsJobIdGet: { method: 'GET'; path: '/api/v1/dicom/modifyTag/jobs/{job_id}'; request: never; response: DicomTagModifyJobStatusResponse }
   GetModifyDicomTagJobArtifactApiV1DicomModifyTagJobsJobIdArtifactGet: { method: 'GET'; path: '/api/v1/dicom/modifyTag/jobs/{job_id}/artifact'; request: never; response: unknown }
   GetMontageCornerInfoApiV1DicomMontageCornerInfoGet: { method: 'GET'; path: '/api/v1/dicom/montage/corner-info'; request: never; response: CornerInfoResponse }
@@ -1304,6 +1535,15 @@ export interface ApiOperations {
   QueryDimseSeriesApiV1PacsDimseSeriesPost: { method: 'POST'; path: '/api/v1/pacs/dimse/series'; request: PacsDimseSeriesQueryRequest; response: PacsQidoSeriesQueryResponse }
   QueryDimseStudiesApiV1PacsDimseStudiesPost: { method: 'POST'; path: '/api/v1/pacs/dimse/studies'; request: PacsDimseStudyQueryRequest; response: PacsQidoStudyQueryResponse }
   TestDimseConnectionApiV1PacsDimseTestPost: { method: 'POST'; path: '/api/v1/pacs/dimse/test'; request: PacsDimseTestRequest; response: PacsDicomwebTestResponse }
+  DeleteApiV1SegmentationDeletePost: { method: 'POST'; path: '/api/v1/segmentation/delete'; request: MaskEditRequest; response: MaskCommandResponse }
+  DescriptorApiV1SegmentationDescriptorViewIdGet: { method: 'GET'; path: '/api/v1/segmentation/descriptor/{view_id}'; request: never; response: MaskDescriptorResponse }
+  ListMasksApiV1SegmentationMasksViewIdGet: { method: 'GET'; path: '/api/v1/segmentation/masks/{view_id}'; request: never; response: MaskListResponse }
+  RedoApiV1SegmentationRedoPost: { method: 'POST'; path: '/api/v1/segmentation/redo'; request: EditTargetRequest; response: MaskCommandResponse }
+  SampleApiV1SegmentationSlicePost: { method: 'POST'; path: '/api/v1/segmentation/slice'; request: MaskSliceRequest; response: MaskSliceResponse }
+  StatisticsApiV1SegmentationStatisticsPost: { method: 'POST'; path: '/api/v1/segmentation/statistics'; request: MaskEditRequest; response: MaskStatsStatusResponse }
+  StrokeApiV1SegmentationStrokePost: { method: 'POST'; path: '/api/v1/segmentation/stroke'; request: StrokeRequest; response: MaskCommandResponse }
+  StyleApiV1SegmentationStylePost: { method: 'POST'; path: '/api/v1/segmentation/style'; request: MaskStyleRequest; response: MaskCommandResponse }
+  UndoApiV1SegmentationUndoPost: { method: 'POST'; path: '/api/v1/segmentation/undo'; request: EditTargetRequest; response: MaskCommandResponse }
   CloseViewApiV1ViewClosePost: { method: 'POST'; path: '/api/v1/view/close'; request: ViewCloseRequest; response: OperationAcceptedResponse }
   CreateViewApiV1ViewCreatePost: { method: 'POST'; path: '/api/v1/view/create'; request: ViewCreateRequest; response: ViewCreateResponse }
   ExportViewApiV1ViewExportPost: { method: 'POST'; path: '/api/v1/view/export'; request: ViewExportRequest; response: unknown }
