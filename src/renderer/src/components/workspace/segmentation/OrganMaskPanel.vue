@@ -1,14 +1,29 @@
 <script setup lang="ts">
 import { computed, inject } from 'vue'
 import AppIcon from '../../AppIcon.vue'
+import MaskArchiveActions from './MaskArchiveActions.vue'
+import RadiomicsResults from './RadiomicsResults.vue'
+import NoduleReviewPanel from './NoduleReviewPanel.vue'
 import { ORGAN_MASKS } from '../../../composables/segmentation/useOrganMasks'
+import { SINGLE_CT_ACTIVITY } from '../../../composables/segmentation/singleCtActivity'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
 import { organLabel, reasonLabel } from '../../../composables/segmentation/localAiPresentation'
 const emit = defineEmits<{ close: [] }>()
-defineProps<{ closable?: boolean }>()
+const props = defineProps<{ closable?: boolean }>()
 const state = inject(ORGAN_MASKS, null)
+const singleBusy = inject(SINGLE_CT_ACTIVITY, null)
 const { locale } = useUiLocale()
 const zh = computed(() => locale.value === 'zh-CN')
+const historyLabels = computed(() => zh.value
+  ? { undo: '撤销此影像源的蒙版更改', redo: '重做此影像源的蒙版更改' }
+  : { undo: 'Undo source mask change', redo: 'Redo source mask change' })
+const directions = ['undo', 'redo'] as const
+const editLabel = computed(() => zh.value ? '在当前切片编辑所选蒙版' : 'Edit selected mask in current plane')
+const canStartBrush = computed(() => state?.canEdit.value && !state.measuring.value && !state.detecting.value && !state.locating.value &&
+  state.masks.value.some(mask => mask.id === state.selectedId.value && mask.visible))
+function editSelection() {
+  if (state?.startBrushOnSelection() && props.closable) emit('close')
+}
 const value = (event: Event): string => (event.target as HTMLInputElement).value
 const displayName = (mask: { label: string; organ_code: string }): string =>
   mask.label === mask.organ_code ? (zh.value ? organLabel(mask.organ_code) : mask.organ_code.replaceAll('_', ' ')) : mask.label
@@ -17,9 +32,17 @@ const displayName = (mask: { label: string; organ_code: string }): string =>
 <template>
   <section class="organ-mask-panel" data-testid="organ-mask-panel" :data-editable="state?.canEdit.value ? 'true' : 'false'">
     <header><h3>{{ zh ? '器官蒙版' : 'Organ Masks' }}</h3>
+      <template v-if="state">
+        <button v-for="direction in directions" :key="direction" type="button" :data-testid="`organ-mask-${direction}`"
+          :title="historyLabels[direction]" :aria-label="historyLabels[direction]"
+          :disabled="!(direction === 'undo' ? state.canUndo : state.canRedo).value" @click="state.moveHistory(direction)">
+          <AppIcon :name="direction" :size="18" />
+        </button>
+      </template>
       <button type="button" data-testid="organ-mask-refresh" :title="zh ? '刷新' : 'Refresh'" :aria-label="zh ? '刷新' : 'Refresh'" @click="state?.refresh()"><AppIcon name="sync" :size="18" /></button>
       <button v-if="closable" type="button" :title="zh ? '关闭' : 'Close'" :aria-label="zh ? '关闭' : 'Close'" @click="emit('close')"><AppIcon name="close" :size="18" /></button>
     </header>
+    <MaskArchiveActions v-if="state" :zh="zh" />
     <div v-if="state" class="organ-display">
       <select v-model="state.mode.value" data-testid="organ-mask-mode" :aria-label="zh ? '显示模式' : 'Display mode'">
         <option value="fill">{{ zh ? '填充' : 'Fill' }}</option><option value="outline">{{ zh ? '轮廓' : 'Outline' }}</option>
@@ -35,8 +58,19 @@ const displayName = (mask: { label: string; organ_code: string }): string =>
       </li>
     </ul>
     <p v-else>{{ zh ? '暂无器官蒙版' : 'No organ masks' }}</p>
+    <template v-if="state?.selectedId.value">
+      <button type="button" class="measure" data-testid="organ-mask-edit" :disabled="!canStartBrush" @click="editSelection">
+        <AppIcon name="annotate" :size="16" />{{ editLabel }}
+      </button>
+      <button type="button" class="measure" :disabled="!state.canEdit.value || state.measuring.value || !!singleBusy" @click="!singleBusy && state.measure()">
+        {{ state.measuring.value ? (zh ? '计算中…' : 'Calculating…') : (zh ? '计算 CT 影像组学特征' : 'Calculate CT radiomics') }}
+      </button>
+      <p v-if="state.measurementError.value" role="status">{{ reasonLabel(state.measurementError.value, zh) }}</p>
+      <RadiomicsResults v-if="state.report.value" :report="state.report.value" :zh="zh"/>
+    </template>
     <p v-if="state?.error.value" role="status">{{ reasonLabel(state.error.value, zh) }}</p>
     <p v-else-if="state && !state.canEdit.value && state.masks.value.length" role="status">{{ zh ? '等待确认切片' : 'Waiting for confirmed slice' }}</p>
+    <NoduleReviewPanel v-if="!closable"/>
   </section>
 </template>
 
@@ -54,6 +88,7 @@ li { display: grid; grid-template-columns: 30px 28px minmax(0, 1fr) 24px; gap: 6
 li[data-selected=true] { background: color-mix(in srgb, var(--theme-accent) 12%, transparent); }
 input[type=color] { width: 26px; height: 26px; padding: 0; border: 0; background: none; }
 input[type=checkbox] { width: 16px; height: 16px; }
-input:disabled { opacity: .55; }
+input:disabled, button:disabled { opacity: .55; }
 p { font-size: 12px; margin: 8px 0 0; overflow-wrap: anywhere; }
+.measure { width: auto; max-width: 100%; padding: 0 8px; margin-top: 8px; }
 </style>

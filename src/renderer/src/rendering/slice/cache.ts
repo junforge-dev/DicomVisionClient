@@ -61,5 +61,6 @@ export class LatestSliceQueue<T> {
       }
     } finally { this.running = false }
   }
-  dispose(): void { this.closed = true; this.pending = null; this.generation++ }
+  invalidate(): void { this.pending = null; this.generation++ }
+  dispose(): void { this.closed = true; this.invalidate() }
 }

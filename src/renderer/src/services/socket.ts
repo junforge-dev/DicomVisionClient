@@ -90,6 +90,7 @@ interface BindViewPayload {
 }
 
 export interface ViewOperationPayload {
+  freeformMode?: 'smooth' | 'polygon'
   viewId: string
   opType: ViewOperationType
   imageFormat?: ViewerImageTransportFormat
@@ -97,6 +98,7 @@ export interface ViewOperationPayload {
   expectedMprRevision?: number
   expectedMprSamplingRevision?: number
   patientPoint?: [number, number, number]
+  confirmationId?: string
   patientAnchor?: [number, number, number]
   patientPivot?: [number, number, number]
   expectedFusionRevision?: number

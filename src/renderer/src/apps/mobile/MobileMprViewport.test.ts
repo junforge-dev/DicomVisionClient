@@ -172,6 +172,7 @@ describe('MobileMprViewport', () => {
     await flushPromises()
     await waitForWorkspaceReadyFrame()
 
+    const coronal = wrapper.get('.viewer-stage-stub[data-viewport-key="mpr-cor"]').element
     await wrapper.setProps({ activeMprViewportKey: 'mpr-cor' })
     await flushPromises()
     await waitForWorkspaceReadyFrame()
@@ -187,6 +188,7 @@ describe('MobileMprViewport', () => {
       viewportKey: string
     }
     expect(payload.viewportKey).toBe('mpr-cor')
+    expect(payload.viewportElements['mpr-cor']).toBe(coronal)
     expect(payload.viewportElements['mpr-ax']?.dataset.activeRenderSurface).toBe('true')
     expect(payload.viewportElements['mpr-cor']?.dataset.activeRenderSurface).toBe('true')
     expect(payload.viewportElements['mpr-sag']?.dataset.activeRenderSurface).toBe('true')

@@ -11,6 +11,7 @@ import { resolvePrimaryTwoDimensionalViewType } from './composables/workspace/vi
 import { normalizeInlineSvg } from './utils/svg'
 import { initializePwaInstall } from './platform/pwaInstall'
 import { usePointerDockResize } from './composables/ui/usePointerDockResize'
+import { createWorkspacePaneLoader } from './workspacePaneLoader'
 
 const SidebarBootFallback = defineComponent({
   name: 'SidebarBootFallback',
@@ -96,12 +97,9 @@ const SidebarPanel = defineAsyncComponent({
   delay: 0,
   suspensible: false
 })
-const ViewerWorkspace = defineAsyncComponent({
-  loader: () => import('./components/workspace/ViewerWorkspace.vue'),
-  loadingComponent: WorkspaceBootFallback,
-  delay: 0,
-  suspensible: false
-})
+const { component: ViewerWorkspace, state: paneState, load: loadWorkspacePane } =
+  createWorkspacePaneLoader(() => import('./components/workspace/ViewerWorkspace.vue'))
+onMounted(loadWorkspacePane)
 const ViewUnavailableDialog = defineAsyncComponent({
   loader: () => import('./components/workspace/ViewUnavailableDialog.vue'),
   delay: 0,
@@ -551,7 +549,19 @@ const handleDicomFileDrop = (event: DragEvent): void => {
         ></div>
         <div v-if="isSidebarResizing" class="app-sidebar-resize-preview" aria-hidden="true"></div>
 
-        <ViewerWorkspace
+        <section v-if="paneState === 'failed' || paneState === 'exhausted'"
+          class="app-workspace-error" role="alert">
+          <h2>{{ isZh ? '影像视图不可用' : 'Viewer unavailable' }}</h2>
+          <p>{{ isZh ? '未能加载影像视图。已恢复的标签页尚未显示。当前会话仍然保留。'
+            : 'The viewer could not load. Restored tabs are not displayed. Your session is still open.' }}</p>
+          <button v-if="paneState === 'failed'" type="button" @click="loadWorkspacePane">
+            {{ isZh ? '重试加载视图' : 'Retry viewer' }}
+          </button>
+          <p v-else>{{ isZh ? '已达到重试次数上限。请保留当前窗口并检查应用资源是否可用。'
+            : 'Retry limit reached. Keep this window open and check that the application files are available.' }}</p>
+        </section>
+        <WorkspaceBootFallback v-else-if="!ViewerWorkspace" />
+        <component v-else :is="ViewerWorkspace"
           :active-operation="viewer.activeOperation.value"
           :active-tab="viewer.activeTab.value"
           :active-tab-key="viewer.activeTabKey.value"
@@ -697,6 +707,20 @@ const handleDicomFileDrop = (event: DragEvent): void => {
 </template>
 
 <style scoped>
+.app-workspace-error {
+  align-self: center;
+  justify-self: center;
+  max-width: 48ch;
+  padding: 24px;
+  color: var(--theme-text-primary);
+}
+.app-workspace-error h2 { font-size: 18px; }
+.app-workspace-error p { margin-block: 8px; }
+.app-workspace-error button {
+  border: 1px solid var(--theme-border-soft);
+  border-radius: 4px;
+  padding: 5px 12px;
+}
 .app-main-layout {
   position: relative;
   gap: 8px;

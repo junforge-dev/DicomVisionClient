@@ -1,3 +1,5 @@
+import { isPhantomQaOperation } from '../../../composables/qa/qaOperations'
+
 export type DrawingScopeToolKey = 'measurement' | 'annotation' | 'qaWater'
 
 export function resolveDrawingScopeToolKey(
@@ -10,7 +12,7 @@ export function resolveDrawingScopeToolKey(
   if (toolKey === 'annotate') {
     return 'annotation'
   }
-  if (toolKey === 'qa' && selectedQaOption === 'qa:water-phantom') {
+  if (toolKey === 'qa' && isPhantomQaOperation(selectedQaOption ?? '')) {
     return 'qaWater'
   }
   return null

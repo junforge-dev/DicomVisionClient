@@ -37,7 +37,7 @@ test('4D phase changes retain local windows on new and cached numeric frames', a
   const adjusted = await windows()
   expect(adjusted[0]).not.toEqual(before[0])
   for (const phase of [2, 1, 2]) {
-    await page.getByRole('button', { name: `选择 4D 第 ${phase} 帧`, exact: true }).click()
+    await page.getByRole('button', { name: new RegExp(`^选择 4D 第 ${phase} 帧:`) }).click()
     if (phase === 1) await expect(canvases.first()).toHaveAttribute('data-view-id', firstId!)
     else await expect(canvases.first()).not.toHaveAttribute('data-view-id', firstId!)
     await expect.poll(windows).toEqual(adjusted)

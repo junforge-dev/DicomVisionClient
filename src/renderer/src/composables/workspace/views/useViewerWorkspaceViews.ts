@@ -65,6 +65,7 @@ import {
   createLayoutTab,
   createPetCtFusionTabKey,
   createTab,
+  createTabKey,
   FUSION_CT_AXIAL_PANE_KEY,
   FUSION_OVERLAY_AXIAL_PANE_KEY,
   FUSION_PANE_KEYS,
@@ -156,7 +157,7 @@ import {
   normalizeSurfaceRenderConfig
 } from '../volume/surfaceRenderConfig'
 import { createRenderTabScheduler } from './renderTabScheduler'
-import { createRenderedImageUrlRegistry } from './renderedImageUrlRegistry'
+import { createRenderedImageUrlRegistry, invalidateRenderedExportToken } from './renderedImageUrlRegistry'
 import { COMPARE_SYNC_DEFAULTS } from '../sync/viewSyncConfig'
 import {
   resolveMprCrosshairForImageUpdate,
@@ -215,7 +216,8 @@ interface ViewerWorkspaceViewsOptions {
   isViewLoading: Ref<boolean>
   message: Ref<string>
   onViewUnavailable?: (notice: ViewUnavailableNotice) => void
-  onBeforeCloseTab?: (tab: ViewerTabItem) => void
+  // IDs released by their original owner still need ordinary local teardown.
+  onBeforeCloseTab?: (tab: ViewerTabItem) => ReadonlySet<string> | void
   selectedSeries: ComputedRef<FolderSeriesItem | null>
   selectedSeriesId: Ref<string>
   seriesCornerInfoMap: Ref<Record<string, CornerInfo>>
@@ -270,6 +272,8 @@ interface PendingMprFrameBatchEntry {
 interface PendingMprFrameBatch {
   id: string
   tabKey: string
+  scopeKey: string
+  phaseKey: string | null
   interactionId: string | null
   revision: number | null
   final: boolean
@@ -584,6 +588,13 @@ function getImageUpdateRenderRevision(payload: Partial<ViewImageResponse>): numb
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : null
 }
 
+function finalExportFrame(payload: Partial<ViewImageResponse>) {
+  return Array.isArray(payload.annotations) && Array.isArray(payload.measurements) && payload.cornerInfo != null &&
+    !payload.fastPreview && payload.imageTransport !== 'webrtc' &&
+    payload.mprBatchFinal !== false && normalizeImageUpdateRenderIntent(payload) === 'full' &&
+    !getImageUpdateMetadataMode(payload).includes('preview') ? payload : undefined
+}
+
 function updateImageUpdateRevisions(
   item: ViewerTabItem,
   viewId: string | undefined,
@@ -669,24 +680,62 @@ export function resolveLocalAiDisplayTarget(tab: ViewerTabItem | null, viewportK
   const phase = phaseId === null ? null : getFourDPhaseByKey(tab, phaseId)
   const confirmed = !!viewId && !loading && !tab.fourDIsPlaying &&
     (phaseId === null || (!!phase?.seriesId && isFourDPhaseDisplayed(tab, phaseId) && tab.fourDPhaseCache?.[phaseId]?.status === 'ready'))
-  return { viewId, seriesId: phase?.seriesId ?? tab.seriesId, phaseId, confirmed, editing: false }
+  const base = tab.viewportMaskBases?.[plane], image = tab.viewportImages?.[plane]
+  const displayFrame = base && base.source === image ? base.reference.frameId : image ?? tab.viewportMprImageRevisions?.[plane]
+  return { viewId, seriesId: phase?.seriesId ?? tab.seriesId, phaseId, confirmed, editing: false, displayFrame,
+    ...(phaseId !== null ? {fourDSourceSeriesId:tab.seriesId} : {}),
+    ...(confirmed && phase?.stablePhaseKey ? {expectedStablePhaseKey:phase.stablePhaseKey} : {}) }
 }
 
 export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   const viewSizeCache = new Map<string, string>()
   const viewSizeRequestGenerations = new Map<string, number>()
   const viewSizeUpdateDeduper = createViewSizeUpdateDeduper()
-  const queuedFourDPreloadTabKeys = new Set<string>()
-  const fourDPreloadRequests = new Map<string, Promise<void>>()
-  const fourDPhaseSwitchInFlightTabKeys = new Set<string>()
-  const queuedFourDPhaseSwitches = new Map<string, { phaseIndex: number; phaseOptions: SetFourDPhaseOptions }>()
+  type PhaseViews = Record<MprViewportKey, string>
+  interface FourDSession {
+    current: () => boolean
+    openRequests: number
+    creations: Map<string, Promise<PhaseViews | null>>
+    syncs: Map<string, { result: Promise<boolean>; background: boolean; interactionId: string }>
+    foreground?: { phaseKey: string; cancel: () => void }
+    nextSwitch?: { phaseIndex: number; phaseOptions: SetFourDPhaseOptions }
+    switching?: boolean
+    preload?: Promise<void>
+    repeatPreload?: boolean
+  }
+  // A reopened tab has the same public key, but never owns the previous tab's requests.
+  const fourDSessions = new Map<string, FourDSession>()
+  function fourDSession(key: string): FourDSession {
+    const existing = fourDSessions.get(key)
+    if (existing) return existing
+    const session: FourDSession = {
+      current: () => fourDSessions.get(key) === session,
+      openRequests: 0,
+      creations: new Map(),
+      syncs: new Map()
+    }
+    fourDSessions.set(key, session)
+    return session
+  }
+
+  let fourDLoading: { session: FourDSession } | undefined
+  function beginViewLoading(owner?: { session: FourDSession }): void {
+    fourDLoading = owner
+    options.isViewLoading.value = true
+  }
+  function finishFourDLoading(owner: { session: FourDSession }): void {
+    if (fourDLoading !== owner) return
+    fourDLoading = undefined
+    options.isViewLoading.value = false
+  }
   const fourDManifestRequests = new Map<string, Promise<FourDPhasesResponse | null>>()
   const tagRequestGuard = createKeyedLatestRequestGuard<string>()
   const fourDPhaseRenderTracker = new FourDPhaseRenderTracker()
+  let fourDSyncSequence = 0
   const imageUrlRegistry = createRenderedImageUrlRegistry()
   const pendingMprFrameBatches = new Map<string, PendingMprFrameBatch>()
-  const latestMprFrameBatchIdsByTab = new Map<string, string>()
-  const latestMprFrameBatchOrderByTab = new Map<string, {
+  const latestMprFrameBatchIds = new Map<string, string>()
+  const latestMprFrameBatchOrder = new Map<string, {
     id: string
     interactionId: string | null
     revision: number | null
@@ -737,14 +786,17 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   }
 
   function recoverMprFrameBatch(batch: PendingMprFrameBatch): void {
-    if (latestMprFrameBatchIdsByTab.get(batch.tabKey) !== batch.id) {
+    if (latestMprFrameBatchIds.get(batch.scopeKey) !== batch.id) {
       return
     }
-    latestMprFrameBatchIdsByTab.delete(batch.tabKey)
-    if (latestMprFrameBatchOrderByTab.get(batch.tabKey)?.id === batch.id) {
-      latestMprFrameBatchOrderByTab.delete(batch.tabKey)
+    latestMprFrameBatchIds.delete(batch.scopeKey)
+    if (latestMprFrameBatchOrder.get(batch.scopeKey)?.id === batch.id) {
+      latestMprFrameBatchOrder.delete(batch.scopeKey)
     }
-    if (options.activeMprCrosshairDragLock.value?.tabKey === batch.tabKey) {
+    const tab = options.viewerTabs.value.find(item => item.key === batch.tabKey)
+    if (!tab || (batch.phaseKey !== null && !isFourDPhaseDisplayed(tab, batch.phaseKey))) return
+    const lock = options.activeMprCrosshairDragLock.value
+    if (lock?.tabKey === batch.tabKey && lock.phaseKey === batch.phaseKey) {
       options.clearActiveMprCrosshairDragLock?.()
     }
     void renderTab(batch.tabKey, true)
@@ -755,6 +807,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     const interactionLock = options.activeMprCrosshairDragLock.value
     const metadataOnlyViewportKey =
       interactionLock?.tabKey === batch.tabKey &&
+      interactionLock.phaseKey === batch.phaseKey &&
       (
         !batch.interactionId ||
         !interactionLock.interactionId ||
@@ -773,16 +826,16 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         }
         prepared.set(
           viewportKey,
-          imageUrlRegistry.create(entry.imageBinary, getImageMimeType(entry.payload.imageFormat))
+          imageUrlRegistry.create(entry.imageBinary, getImageMimeType(entry.payload.imageFormat), finalExportFrame(entry.payload))
         )
       }
       await Promise.all([...prepared.values()].map(decodeMprBatchImage))
-      if (latestMprFrameBatchIdsByTab.get(batch.tabKey) !== batch.id) {
+      if (latestMprFrameBatchIds.get(batch.scopeKey) !== batch.id) {
         discardMprFrameBatch(batch, [...prepared.values()])
         return
       }
       discardMprFrameBatch(batch)
-      latestMprFrameBatchIdsByTab.delete(batch.tabKey)
+      latestMprFrameBatchIds.delete(batch.scopeKey)
       for (const viewportKey of batch.expectedViewportKeys) {
         const entry = batch.entries.get(viewportKey)
         const preparedImageSrc = prepared.get(viewportKey)
@@ -824,11 +877,15 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     const interactionId = payload.interactionId ?? null
     const revision = normalizeMprRevision(payload.mprRevision)
     const final = payload.mprBatchFinal === true
-    const activeInteractionId = options.activeMprCrosshairDragLock.value?.interactionId ?? null
+    // Revisions belong to the MPR group, which is distinct for each respiratory phase.
+    const phaseKey = findFourDPhaseViewportByViewId(tab, payload.viewId)?.phaseKey ?? null
+    const scopeKey = JSON.stringify([tabKey, phaseKey])
+    const lock = options.activeMprCrosshairDragLock.value
+    const activeInteractionId = lock?.tabKey === tabKey && lock.phaseKey === phaseKey ? lock.interactionId : null
     if (activeInteractionId && interactionId && activeInteractionId !== interactionId) {
       return true
     }
-    const latestOrder = latestMprFrameBatchOrderByTab.get(tabKey)
+    const latestOrder = latestMprFrameBatchOrder.get(scopeKey)
     if (
       latestOrder &&
       (
@@ -849,26 +906,27 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       latestOrder.interactionId &&
       interactionId &&
       latestOrder.interactionId !== interactionId &&
-      options.activeMprCrosshairDragLock.value?.interactionId !== interactionId
+      activeInteractionId !== interactionId
     ) {
       return true
     }
 
-    const previousBatchId = latestMprFrameBatchIdsByTab.get(tabKey)
+    const previousBatchId = latestMprFrameBatchIds.get(scopeKey)
     if (previousBatchId && previousBatchId !== batchId) {
       const previousBatch = pendingMprFrameBatches.get(previousBatchId)
       if (previousBatch) {
         discardMprFrameBatch(previousBatch)
       }
     }
-    latestMprFrameBatchIdsByTab.set(tabKey, batchId)
-    latestMprFrameBatchOrderByTab.set(tabKey, { id: batchId, interactionId, revision, final })
+    latestMprFrameBatchIds.set(scopeKey, batchId)
+    latestMprFrameBatchOrder.set(scopeKey, { id: batchId, interactionId, revision, final })
 
     let batch = pendingMprFrameBatches.get(batchId)
     if (!batch) {
       batch = {
         id: batchId,
         tabKey,
+        scopeKey, phaseKey,
         interactionId,
         revision,
         final,
@@ -1551,13 +1609,15 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     return 'AX'
   }
 
-  async function createMprViewportViews(seriesId: string, viewGroupKey?: string): Promise<Record<MprViewportKey, string>> {
+  async function createMprViewportViews(seriesId: string, viewGroupKey?: string,
+    phaseBinding?:{fourDSourceSeriesId:string;expectedStablePhaseKey:string}): Promise<Record<MprViewportKey, string>> {
     const { postApi } = await loadTypedApi()
     const responses = await Promise.allSettled(
       MPR_VIEWPORT_KEYS.map(async (viewportKey) => {
         const data = await postApi('CreateViewApiV1ViewCreatePost', {
           seriesId,
           viewType: getCreateViewTypeForViewport(viewportKey),
+          ...phaseBinding,
           ...(viewGroupKey ? { viewGroupKey } : {})
         })
         return [viewportKey, data.viewId] as const
@@ -1652,10 +1712,6 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     )
   }
 
-  function createFourDViewGroupKey(tab: ViewerTabItem, phaseIndex: number): string {
-    return `4d:${tab.key}:${getFourDPhaseKey(phaseIndex)}`
-  }
-
   function getFourDMprStateSourceViewId(tab: ViewerTabItem): string {
     const activeViewport = isMprViewportKey(options.activeViewportKey.value) ? options.activeViewportKey.value : 'mpr-ax'
     return tab.viewportViewIds?.[activeViewport] || MPR_VIEWPORT_KEYS.map((viewportKey) => tab.viewportViewIds?.[viewportKey] ?? '').find(Boolean) || ''
@@ -1672,19 +1728,74 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     return targetViewId
   }
 
-  async function emitFourDMprStateSync(
+  async function syncFourDPhase(
+    tabKey: string, phaseKey: string,
     viewIds: Partial<Record<MprViewportKey, string>>,
-    sourceViewId: string
+    sourceViewId: string,
+    foreground = false
   ): Promise<boolean> {
     const targetViewId = resolveFourDMprStateSyncTargetViewId(viewIds, sourceViewId)
     if (!targetViewId) {
-      return false
+      return true
     }
-    return emitViewOperationWithAck({
-      viewId: targetViewId,
-      opType: VIEW_OPERATION_TYPES.mprStateSync,
-      sourceViewId
+    const cache = options.viewerTabs.value.find(tab => tab.key === tabKey)?.fourDPhaseCache?.[phaseKey]
+    const generation = cache?.pendingMprSync
+    const session = fourDSession(tabKey)
+    const key = JSON.stringify([phaseKey, sourceViewId, ...MPR_VIEWPORT_KEYS.map(k => viewIds[k]), generation])
+    let job = session.syncs.get(key)
+    if (!job) {
+      const interactionId = `phase-sync-${++fourDSyncSequence}`
+      const stillCurrent = () => session.current() && session.syncs.get(key)?.interactionId === interactionId
+      const result = confirmFourDPhase(stillCurrent, tabKey, phaseKey, viewIds, sourceViewId, targetViewId, generation, interactionId)
+        .finally(() => { if (stillCurrent()) session.syncs.delete(key) })
+      job = { result, interactionId, background: false }
+      session.syncs.set(key, job)
+    }
+    if (!foreground) {
+      job.background = true
+      return job.result
+    }
+    // Leaving the phase cancels this selection, not a preload waiting for the same three frames.
+    const shared = job
+    let cancel!: () => void
+    const cancelled = new Promise<boolean>(resolve => {
+      cancel = () => {
+        if (!shared.background) {
+          if (session.syncs.get(key) === shared) session.syncs.delete(key)
+          fourDPhaseRenderTracker.cancelSync(tabKey, phaseKey, shared.interactionId)
+        }
+        resolve(false)
+      }
     })
+    session.foreground = { phaseKey, cancel }
+    try {
+      return await Promise.race([shared.result, cancelled])
+    } finally {
+      if (session.foreground?.cancel === cancel) session.foreground = undefined
+    }
+  }
+
+  async function confirmFourDPhase(
+    stillCurrent: () => boolean, tabKey: string, phaseKey: string, viewIds: Partial<PhaseViews>,
+    sourceViewId: string, targetViewId: string, generation: number | undefined, interactionId: string
+  ): Promise<boolean> {
+    const rendered = fourDPhaseRenderTracker.waitForRender(tabKey, phaseKey, viewIds, 10000, interactionId)
+    try {
+      if (!await emitViewOperationWithAck({
+        viewId: targetViewId, opType: VIEW_OPERATION_TYPES.mprStateSync, sourceViewId, interactionId
+      }) || !await rendered) return false
+    } finally {
+      fourDPhaseRenderTracker.cancelSync(tabKey, phaseKey, interactionId)
+    }
+    const tab = options.viewerTabs.value.find(item => item.key === tabKey)
+    const current = tab?.fourDPhaseCache?.[phaseKey]
+    if (!stillCurrent() || !tab || !current || current.pendingMprSync !== generation ||
+        !MPR_VIEWPORT_KEYS.every(key => tab.fourDPhaseViewIds?.[phaseKey]?.[key] === viewIds[key]) ||
+        !hasCompleteMprViewportImages(current.viewportImages)) return false
+    options.viewerTabs.value = options.viewerTabs.value.map(item => item !== tab ? item : {
+      ...item, fourDPhaseCache: { ...item.fourDPhaseCache, [phaseKey]: { ...current, pendingMprSync: undefined, status: 'ready' } }
+    })
+    return true
   }
 
   function bindMprViewIds(viewIds: Partial<Record<MprViewportKey, string>>, render = true): void {
@@ -1930,13 +2041,15 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
   async function ensureRequestedVolumeViewAvailable(
     seriesId: string,
-    viewType: 'MPR' | '3D' | '4D'
+    viewType: 'MPR' | '3D' | '4D',
+    current: () => boolean = () => true
   ): Promise<boolean> {
     let series = options.seriesList.value.find((item) => item.seriesId === seriesId) ?? null
     if (viewType === '4D' && !series?.viewCapabilities?.['4d']) {
       try {
         await loadFourDManifest(seriesId, true)
       } catch (error) {
+        if (!current()) return false
         options.onViewUnavailable?.({
           viewType,
           blockedCode: 'availability-check-failed',
@@ -1947,6 +2060,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       series = options.seriesList.value.find((item) => item.seriesId === seriesId) ?? series
     }
 
+    if (!current()) return false
     const availability = getSeriesViewAvailability(series, viewType)
     if (availability.supported) {
       return true
@@ -2027,6 +2141,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       return null
     }
 
+    const session = fourDSession(tabKey)
     let normalizedPhaseIndex = clampFourDPhaseIndex(tab, phaseIndex)
     const currentPhaseItems = getFourDPhaseItems(tab)
     if (currentPhaseItems.length > 1 && countDistinctFourDPhaseSeriesIds(currentPhaseItems) <= 1) {
@@ -2035,6 +2150,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       if (series) {
         const activePhaseIndex = clampFourDPhaseIndex(tab, tab.fourDPhaseIndex ?? 0)
         const { phaseCount, phaseItems } = await resolveFourDPhaseItems(tabSeriesId)
+        if (!session.current()) return null
         updateFourDTab(tabKey, series, phaseCount, phaseItems, activePhaseIndex)
         tab = options.viewerTabs.value.find((item) => item.key === tabKey)
         if (!tab || tab.viewType !== '4D') {
@@ -2055,19 +2171,34 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       return null
     }
 
-    const viewIds = await createMprViewportViews(phaseSeriesId, createFourDViewGroupKey(tab, normalizedPhaseIndex))
-    options.viewerTabs.value = options.viewerTabs.value.map((item) =>
-      item.key === tabKey && item.viewType === '4D'
-        ? {
-            ...item,
-            fourDPhaseViewIds: {
-              ...(item.fourDPhaseViewIds ?? {}),
-              [phaseKey]: viewIds
-            }
-          }
-        : item
-    )
-    return viewIds
+    const stablePhaseKey = getFourDPhaseByKey(tab, phaseKey)?.stablePhaseKey
+    const sourceId = tab.seriesId
+    const binding = JSON.stringify([phaseKey, sourceId, phaseSeriesId, stablePhaseKey])
+    const inFlight = session.creations.get(binding)
+    if (inFlight) return inFlight
+
+    const request = (async () => {
+      const groupKey = '4d:' + crypto.getRandomValues(new Uint32Array(4)).join('-')
+      const viewIds = await createMprViewportViews(phaseSeriesId, groupKey,
+        stablePhaseKey ? { fourDSourceSeriesId: sourceId, expectedStablePhaseKey: stablePhaseKey } : undefined)
+      const live = options.viewerTabs.value.find(item => item.key === tabKey)
+      if (!session.current() || live?.viewType !== '4D' || live.seriesId !== sourceId ||
+          getFourDPhaseSeriesId(live, normalizedPhaseIndex) !== phaseSeriesId ||
+          getFourDPhaseByKey(live, phaseKey)?.stablePhaseKey !== stablePhaseKey) {
+        releaseBackendViews(Object.values(viewIds))
+        return null
+      }
+      options.viewerTabs.value = options.viewerTabs.value.map(item => item !== live ? item : {
+        ...item, fourDPhaseViewIds: { ...item.fourDPhaseViewIds, [phaseKey]: viewIds }
+      })
+      return viewIds
+    })()
+    session.creations.set(binding, request)
+    try {
+      return await request
+    } finally {
+      session.creations.delete(binding)
+    }
   }
 
   async function applyFourDPhase(tabKey: string, phaseIndex: number, phaseOptions: SetFourDPhaseOptions = {}): Promise<void> {
@@ -2077,11 +2208,20 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     }
 
     const interactive = phaseOptions.interactive ?? true
+    const session = fourDSession(tabKey)
     const normalizedPhaseIndex = clampFourDPhaseIndex(tab, phaseIndex)
     await options.ensureSeriesCornerInfo(getFourDPhaseSeriesId(tab, normalizedPhaseIndex)).catch((error) => {
       console.error(error)
       return createEmptyCornerInfo()
     })
+    const targetTab = options.viewerTabs.value.find(item => item.key === tabKey)
+    if (!session.current() || !targetTab || targetTab.viewType !== '4D') return
+    tab = targetTab
+    const superseded = () => {
+      const next = session.nextSwitch
+      return !session.current() || !!next && clampFourDPhaseIndex(targetTab, next.phaseIndex) !== normalizedPhaseIndex
+    }
+    if (superseded()) return
     const sourceViewId = getFourDMprStateSourceViewId(tab)
     const sourceViewIds = { ...tab.viewportViewIds }
     const phaseKey = getFourDPhaseKey(normalizedPhaseIndex)
@@ -2090,7 +2230,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     const hasReadyPhaseDisplay = hasReadyFourDPhaseCache(tab.fourDPhaseCache?.[phaseKey])
     const shouldDeferDisplaySwitch = interactive && (!hasExistingViewIds || !hasReadyPhaseDisplay)
     if (shouldDeferDisplaySwitch) {
-      markFourDPhaseLoading(tabKey, normalizedPhaseIndex)
+      markFourDPhaseLoading(tabKey, normalizedPhaseIndex, Boolean(sourceViewId && !Object.values(existingViewIds ?? {}).includes(sourceViewId)))
     }
 
     const displayViewIds = hasExistingViewIds
@@ -2129,7 +2269,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     }
 
     const viewIds = await ensureFourDPhaseViewIds(tabKey, normalizedPhaseIndex)
-    if (!viewIds) {
+    if (!viewIds || superseded()) {
       return
     }
 
@@ -2148,29 +2288,38 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     }
 
     await nextTick()
+    if (superseded()) return
     await bindMprViewIdsSilentlyWithAck(viewIds)
-    await renderFourDPhaseSizeUpdatesAndWait(tabKey, phaseKey, viewIds)
-    if (!hasCompleteMprViewportLayout(viewIds)) {
+    if (superseded()) return
+    await renderFourDPhaseSizeUpdatesAndWait(tabKey, phaseKey, viewIds, false, session.current)
+    if (superseded() || !hasCompleteMprViewportLayout(viewIds)) {
       return
     }
     await emitMprPseudocolorOperations(viewIds, pseudocolorSourceTab)
-    const syncTargetViewId = resolveFourDMprStateSyncTargetViewId(viewIds, sourceViewId)
-    const syncRenderWait = syncTargetViewId
-      ? fourDPhaseRenderTracker.waitForRender(tabKey, phaseKey, viewIds)
-      : Promise.resolve()
-    const didSyncState = await emitFourDMprStateSync(viewIds, sourceViewId)
-    if (didSyncState) {
-      await syncRenderWait
+    if (superseded()) return
+    if (!await syncFourDPhase(tabKey, phaseKey, viewIds, sourceViewId, true)) {
+      if (!superseded()) {
+        options.viewerTabs.value = options.viewerTabs.value.map(item => {
+          if (item.key !== tabKey) return item
+          const displayed = findFourDPhaseViewportByViewId(item, sourceViewId)
+          const cache = item.fourDPhaseCache?.[phaseKey]
+          return { ...item, ...(displayed && {fourDPhaseIndex: Number(displayed.phaseKey)}),
+            ...(cache && { fourDPhaseCache: {...item.fourDPhaseCache, [phaseKey]: {...cache, status:'error'}} }) }
+        })
+        options.message.value = viewMessage('未能确认目标时相的三个切面，已保留当前画面。', 'Could not confirm all three planes for the selected phase. The current images were kept.')
+      }
+      return
     }
 
     const renderedTab = options.viewerTabs.value.find((item) => item.key === tabKey)
     if (renderedTab?.viewType === '4D') {
       const renderedCache = renderedTab.fourDPhaseCache?.[phaseKey]
       if (!hasExistingViewIds && !hasCompleteMprViewportImages(renderedCache?.viewportImages)) {
-        await renderFourDPhaseSizeUpdatesAndWait(tabKey, phaseKey, viewIds, true)
+        await renderFourDPhaseSizeUpdatesAndWait(tabKey, phaseKey, viewIds, true, session.current)
       }
     }
 
+    if (superseded()) return
     copySliceDisplays(sourceViewIds, viewIds)
     const finalRenderedTab = options.viewerTabs.value.find((item) => item.key === tabKey)
     const renderedDisplayState =
@@ -2191,31 +2340,39 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   }
 
   async function setFourDPhase(tabKey: string, phaseIndex: number, phaseOptions: SetFourDPhaseOptions = {}): Promise<void> {
-    queuedFourDPhaseSwitches.set(tabKey, {
+    const target = options.viewerTabs.value.find(item => item.key === tabKey)
+    if (target?.viewType !== '4D') return
+    const session = fourDSession(tabKey)
+    if (session.foreground && session.foreground.phaseKey !== getFourDPhaseKey(clampFourDPhaseIndex(target, phaseIndex))) {
+      session.foreground.cancel()
+    }
+    session.nextSwitch = {
       phaseIndex,
       phaseOptions
-    })
+    }
 
-    if (fourDPhaseSwitchInFlightTabKeys.has(tabKey)) {
+    if (session.switching) {
       return
     }
 
-    fourDPhaseSwitchInFlightTabKeys.add(tabKey)
+    session.switching = true
     try {
-      while (true) {
-        const nextSwitch = queuedFourDPhaseSwitches.get(tabKey)
+      while (session.current()) {
+        const nextSwitch = session.nextSwitch
         if (!nextSwitch) {
           return
         }
-        queuedFourDPhaseSwitches.delete(tabKey)
+        session.nextSwitch = undefined
         await applyFourDPhase(tabKey, nextSwitch.phaseIndex, nextSwitch.phaseOptions)
       }
+    } catch (error) {
+      if (session.current()) throw error
     } finally {
-      fourDPhaseSwitchInFlightTabKeys.delete(tabKey)
+      session.switching = false
     }
   }
 
-  function markFourDPhaseLoading(tabKey: string, phaseIndex: number): void {
+  function markFourDPhaseLoading(tabKey: string, phaseIndex: number, requiresSync: boolean): void {
     const phaseKey = getFourDPhaseKey(phaseIndex)
     options.viewerTabs.value = options.viewerTabs.value.map((item) => {
       if (item.key !== tabKey || item.viewType !== '4D') {
@@ -2232,6 +2389,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
           ...(item.fourDPhaseCache ?? {}),
           [phaseKey]: {
             ...nextPhaseCache,
+              ...(requiresSync && {pendingMprSync: nextPhaseCache.pendingMprSync ?? ++fourDSyncSequence}),
             status: nextPhaseCache.status === 'ready' ? 'ready' : 'loading'
           }
         }
@@ -2245,14 +2403,15 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         return item
       }
 
-      const activePhaseKey = getFourDPhaseKey(clampFourDPhaseIndex(item, item.fourDPhaseIndex ?? 0))
+      const activePhaseKey = findFourDPhaseViewportByViewId(item, getFourDMprStateSourceViewId(item))?.phaseKey
       const nextCache = Object.entries(item.fourDPhaseCache ?? {}).reduce<Record<string, FourDPhaseCacheItem>>(
         (accumulator, [phaseKey, cache]) => {
           accumulator[phaseKey] =
-            phaseKey === activePhaseKey || cache.status === 'error'
+            phaseKey === activePhaseKey
               ? cache
               : {
                   ...cache,
+                  pendingMprSync: ++fourDSyncSequence,
                   status: 'pending'
                 }
           return accumulator
@@ -2273,6 +2432,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       return
     }
 
+    const session = fourDSession(tabKey)
     const phaseItems = getFourDPhaseItems(tab)
     const preloadSourceViewId = getFourDMprStateSourceViewId(tab)
     options.viewerTabs.value = options.viewerTabs.value.map((item) =>
@@ -2289,7 +2449,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       await ensureFourDPhaseCornerInfos(phaseItems, tab.seriesId)
       for (let phaseIndex = 0; phaseIndex < phaseItems.length; phaseIndex += 1) {
         const currentTab = options.viewerTabs.value.find((item) => item.key === tabKey)
-        if (!currentTab || currentTab.viewType !== '4D') {
+        if (!session.current() || !currentTab || currentTab.viewType !== '4D') {
           return
         }
 
@@ -2306,38 +2466,41 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         }
 
         if (!hasReadyPhaseDisplay) {
-          markFourDPhaseLoading(tabKey, phaseIndex)
+          markFourDPhaseLoading(tabKey, phaseIndex, Boolean(sourceViewId && !Object.values(existingViewIds ?? {}).includes(sourceViewId)))
         }
 
         const viewIds = await ensureFourDPhaseViewIds(tabKey, phaseIndex)
+        if (!session.current()) return
         if (!viewIds) {
           continue
         }
 
         await nextTick()
+        if (!session.current()) return
         await bindMprViewIdsSilentlyWithAck(viewIds)
-        await renderFourDPhaseSizeUpdatesAndWait(tabKey, phaseKey, viewIds)
+        if (!session.current()) return
+        await renderFourDPhaseSizeUpdatesAndWait(tabKey, phaseKey, viewIds, false, session.current)
+        if (!session.current()) return
         if (!hasCompleteMprViewportLayout(viewIds)) {
           continue
         }
         await emitMprPseudocolorOperations(viewIds, currentTab)
-        const syncTargetViewId = resolveFourDMprStateSyncTargetViewId(viewIds, sourceViewId)
-        const syncRenderWait = syncTargetViewId
-          ? fourDPhaseRenderTracker.waitForRender(tabKey, phaseKey, viewIds)
-          : Promise.resolve()
-        const didSyncState = await emitFourDMprStateSync(viewIds, sourceViewId)
-        if (didSyncState) {
-          await syncRenderWait
+        if (!session.current()) return
+        if (!await syncFourDPhase(tabKey, phaseKey, viewIds, sourceViewId)) {
+          throw new Error(viewMessage('无法确认时相切面，未开始播放。', 'Phase planes could not be confirmed for playback.'))
         }
 
+        if (!session.current()) return
         const refreshedTab = options.viewerTabs.value.find((item) => item.key === tabKey)
         const refreshedCache = refreshedTab?.viewType === '4D' ? refreshedTab.fourDPhaseCache?.[phaseKey] : null
         if (!hasCompleteMprViewportImages(refreshedCache?.viewportImages)) {
-          await renderFourDPhaseSizeUpdatesAndWait(tabKey, phaseKey, viewIds, true)
+          await renderFourDPhaseSizeUpdatesAndWait(tabKey, phaseKey, viewIds, true, session.current)
         }
       }
+    } catch (error) {
+      if (session.current()) throw error
     } finally {
-      options.viewerTabs.value = options.viewerTabs.value.map((item) =>
+      if (session.current()) options.viewerTabs.value = options.viewerTabs.value.map((item) =>
         item.key === tabKey && item.viewType === '4D'
           ? {
               ...item,
@@ -2349,22 +2512,25 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   }
 
   async function preloadFourDPhases(tabKey: string): Promise<void> {
-    const existingRequest = fourDPreloadRequests.get(tabKey)
+    if (!options.viewerTabs.value.some(tab => tab.key === tabKey && tab.viewType === '4D')) return
+    const session = fourDSession(tabKey)
+    const existingRequest = session.preload
     if (existingRequest) {
-      queuedFourDPreloadTabKeys.add(tabKey)
+      session.repeatPreload = true
       await existingRequest
       return
     }
 
     const request = runPreloadFourDPhases(tabKey)
-    fourDPreloadRequests.set(tabKey, request)
+    session.preload = request
     try {
       await request
     } finally {
-      fourDPreloadRequests.delete(tabKey)
+      session.preload = undefined
     }
 
-    if (queuedFourDPreloadTabKeys.delete(tabKey)) {
+    if (session.current() && session.repeatPreload) {
+      session.repeatPreload = false
       await preloadFourDPhases(tabKey)
     }
   }
@@ -2434,13 +2600,16 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       }
       const preserveCurrentImageSource =
         preservePixelSource || (imageBinary.byteLength === 0 && payload.imageTransport === 'webrtc')
+      let exportMetadataMatches = true
       const getIncomingImageSrc = (currentImageSrc?: string | null): string => {
         if (preserveCurrentImageSource) {
+          invalidateRenderedExportToken(currentImageSrc)
           return currentImageSrc ?? ''
         }
         if (incomingImageSrc == null) {
-          incomingImageSrc = imageUrlRegistry.create(imageBinary, mimeType)
+          incomingImageSrc = imageUrlRegistry.create(imageBinary, mimeType, finalExportFrame(payload))
         }
+        if (!exportMetadataMatches) invalidateRenderedExportToken(incomingImageSrc)
         return incomingImageSrc
       }
       const revokeIncomingImageSrcIfNeeded = (): void => {
@@ -2944,6 +3113,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         }
         const shouldApplyMprMetadataFromImage =
           mprRevision == null || acceptedMprStateRevision == null || mprRevision >= acceptedMprStateRevision
+        exportMetadataMatches = shouldApplyMprMetadataFromImage
         const shouldCompleteSettling = shouldCompleteMprCrosshairSettling({
           lock: options.activeMprCrosshairDragLock.value,
           update: mprViewportUpdate,
@@ -2965,6 +3135,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
           currentViewportImage != null &&
           currentSegmentationProgress?.phase === 'render'
         if (shouldPreserveImageForMprSegmentationUpdate) {
+          invalidateRenderedExportToken(currentViewportImage)
           revokeIncomingImageSrcIfNeeded()
         } else if (currentViewportKey && !preserveCurrentImageSource) {
           revokeObjectUrlIfNeeded(currentViewportImage)
@@ -2972,7 +3143,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
         let nextFourDPhaseCache = item.fourDPhaseCache
         if (item.viewType === '4D' && fourDViewportMatch) {
-          fourDPhaseRenderTracker.notifyRendered(tabKey, fourDViewportMatch.phaseKey, payload.viewId ?? '')
+          fourDPhaseRenderTracker.notifyRendered(tabKey, fourDViewportMatch.phaseKey, payload.viewId ?? '', payload.interactionId)
           const phase = getFourDPhaseByKey(item, fourDViewportMatch.phaseKey)
           const existingPhaseCache = item.fourDPhaseCache?.[fourDViewportMatch.phaseKey]
           const phaseCacheSeed = createFourDPhaseCacheSeed(phase, existingPhaseCache)
@@ -3009,7 +3180,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
             ...(item.fourDPhaseCache ?? {}),
             [fourDViewportMatch.phaseKey]: {
               ...phaseCacheSeed,
-              status: hasCompleteMprViewportImages(nextViewportImages) ? 'ready' : 'loading',
+              status: phaseCacheSeed.pendingMprSync != null ? phaseCacheSeed.status :
+                hasCompleteMprViewportImages(nextViewportImages) ? 'ready' : 'loading',
               windowLabel,
               initialWindowInfo: rememberInitialWindowInfo(phaseCacheSeed.initialWindowInfo, ww, wl) ?? null,
               currentWindowInfo: resolveCurrentWindowInfo(
@@ -3379,6 +3551,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         ...item,
         viewId: payload.viewId ?? item.viewId,
         imageSrc: getIncomingImageSrc(item.imageSrc),
+        mtfPlane: payload.mtfPlane ?? (preserveCurrentImageSource ? item.mtfPlane : null),
         sliceLabel,
         windowLabel: singleWindowLabel,
         initialWindowInfo: singlePetWindowInfo ?? rememberInitialWindowInfo(item.initialWindowInfo, ww, wl) ?? null,
@@ -3477,6 +3650,9 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         phaseKey: item.viewType === '4D' ? fourDViewportMatch?.phaseKey ?? activeFourDPhaseKey : null,
         mprRevision
       }
+      invalidateRenderedExportToken(fourDViewportMatch
+        ? item.fourDPhaseCache?.[fourDViewportMatch.phaseKey]?.viewportImages?.[viewportKey]
+        : item.viewportImages?.[viewportKey])
 
       const sliceLabel = payload.slice_info
         ? `${payload.slice_info.current + 1} / ${payload.slice_info.total}`
@@ -4564,12 +4740,14 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     tabKey: string,
     phaseKey: string,
     viewportViewIds: Partial<Record<MprViewportKey, string>>,
-    force = false
+    force = false,
+    current: () => boolean = () => true
   ): Promise<Partial<Record<MprViewportKey, string>>> {
     if (!hasCompleteMprViewportLayout(viewportViewIds)) {
       await waitForMprViewportLayout(viewportViewIds)
     }
 
+    if (!current()) return {}
     const updates = collectMprViewSizeUpdates(viewportViewIds, force)
     const updatedViewIds = viewSizeUpdatesToViewIds(updates)
     const renderWait = updates.length
@@ -4664,6 +4842,48 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     bindView(data.viewId)
   }
 
+  async function openFourDSeriesView(seriesId: string): Promise<void> {
+    const key = findTab(seriesId, '4D')?.key ?? createTabKey(seriesId, '4D')
+    const session = fourDSession(key)
+    const loading = { session }
+    session.openRequests++
+    let createdTab = false
+    try {
+      if (!await ensureRequestedVolumeViewAvailable(seriesId, '4D', session.current) || !session.current()) return
+      const series = options.seriesList.value.find(item => item.seriesId === seriesId)
+      if (!series || !isSeriesViewSupported(series, '4D')) {
+        options.message.value = viewMessage('当前序列不支持 4D 视图。', '4D view is not supported for this series.')
+        return
+      }
+      const existing = findTab(seriesId, '4D')
+      if (!existing && !ensureTab(seriesId, '4D')) return
+      createdTab = !existing
+      options.activeTabKey.value = key
+      options.activeViewportKey.value = 'mpr-ax'
+      beginViewLoading(loading)
+      const { phaseCount, phaseItems } = await resolveFourDPhaseItems(seriesId)
+      if (!session.current()) return
+      await ensureFourDPhaseCornerInfos(phaseItems, seriesId)
+      if (!session.current()) return
+      const initialPhase = resolveFourDInitialPhaseIndex(seriesId, phaseItems, existing?.fourDPhaseIndex ?? 0)
+      updateFourDTab(key, series, phaseCount, phaseItems, initialPhase)
+      finishFourDLoading(loading)
+      await nextTick()
+      if (session.current()) await setFourDPhase(key, initialPhase)
+    } catch (error) {
+      if (!session.current()) return
+      if (!createdTab) throw error
+      handleOpenSeriesViewFailure(error, seriesId, '4D', key)
+      console.error(error)
+    } finally {
+      finishFourDLoading(loading)
+      session.openRequests--
+      if (session.current() && !session.openRequests && !options.viewerTabs.value.some(tab => tab.key === key)) {
+        fourDSessions.delete(key)
+      }
+    }
+  }
+
   async function openSeriesView(seriesId: string, viewType: ViewType): Promise<void> {
     if (!seriesId) {
       return
@@ -4673,12 +4893,13 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     }
 
     options.selectedSeriesId.value = seriesId
+    if (viewType === '4D') return openFourDSeriesView(seriesId)
     let targetSeries = options.seriesList.value.find((item) => item.seriesId === seriesId) ?? null
     const isPetBackedView =
       viewType === 'PET' ||
       ((viewType === 'Montage' || viewType === 'MPR' || viewType === '3D') && isPetSeries(targetSeries))
     if (
-      (viewType === 'MPR' || viewType === '3D' || viewType === '4D') &&
+      (viewType === 'MPR' || viewType === '3D') &&
       !(await ensureRequestedVolumeViewAvailable(seriesId, viewType))
     ) {
       return
@@ -4691,31 +4912,13 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
     const existingTab = findTab(seriesId, viewType)
     const hasExistingView =
-      viewType === 'Tag' || viewType === '4D' || viewType === 'Montage'
+      viewType === 'Tag' || viewType === 'Montage'
         ? Boolean(existingTab)
         : viewType === 'MPR'
           ? Object.values(existingTab?.viewportViewIds ?? {}).some(Boolean)
           : Boolean(existingTab?.viewId)
     if (hasExistingView && existingTab) {
       options.activeTabKey.value = existingTab.key
-      if (viewType === '4D') {
-        options.activeViewportKey.value = 'mpr-ax'
-        options.isViewLoading.value = true
-        try {
-          const series = options.seriesList.value.find((item) => item.seriesId === seriesId)
-          if (series) {
-            const { phaseCount, phaseItems } = await resolveFourDPhaseItems(seriesId)
-            await ensureFourDPhaseCornerInfos(phaseItems, seriesId)
-            const initialPhaseIndex = resolveFourDInitialPhaseIndex(seriesId, phaseItems, existingTab.fourDPhaseIndex ?? 0)
-            updateFourDTab(existingTab.key, series, phaseCount, phaseItems, initialPhaseIndex)
-          }
-        } finally {
-          options.isViewLoading.value = false
-        }
-        await nextTick()
-        const refreshedTab = options.viewerTabs.value.find((item) => item.key === existingTab.key)
-        await setFourDPhase(existingTab.key, refreshedTab?.fourDPhaseIndex ?? existingTab.fourDPhaseIndex ?? 0)
-      }
       if (viewType === 'Tag' && !(existingTab.tagItems?.length) && !existingTab.tagIsLoading) {
         await loadTagTab(existingTab.key, existingTab.tagIndex ?? resolveInitialTagIndex(seriesId))
       }
@@ -4739,36 +4942,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       return
     }
 
-    if (viewType === '4D') {
-      const series = targetSeries
-      if (!series) {
-        return
-      }
 
-      options.isViewLoading.value = true
-      try {
-        const { phaseCount, phaseItems } = await resolveFourDPhaseItems(seriesId)
-        await ensureFourDPhaseCornerInfos(phaseItems, seriesId)
-        const updatedSeries = options.seriesList.value.find((item) => item.seriesId === seriesId) ?? series
-        const initialPhaseIndex = resolveFourDInitialPhaseIndex(seriesId, phaseItems, 0)
-        updateFourDTab(tabKey, updatedSeries, phaseCount, phaseItems, initialPhaseIndex)
-        options.activeViewportKey.value = 'mpr-ax'
-        options.activeTabKey.value = tabKey
-        options.isViewLoading.value = false
-        await nextTick()
-        const refreshedTab = options.viewerTabs.value.find((item) => item.key === tabKey)
-        await setFourDPhase(tabKey, refreshedTab?.fourDPhaseIndex ?? 0)
-        options.message.value = ''
-      } catch (error) {
-        handleOpenSeriesViewFailure(error, seriesId, viewType, tabKey)
-        console.error(error)
-      } finally {
-        options.isViewLoading.value = false
-      }
-      return
-    }
-
-    options.isViewLoading.value = true
+    beginViewLoading()
 
     try {
       if (viewType === 'Tag') {
@@ -5150,7 +5325,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
     options.activeTabKey.value = tabKey
     options.activeViewportKey.value = FUSION_OVERLAY_AXIAL_PANE_KEY
-    options.isViewLoading.value = true
+    beginViewLoading()
 
     try {
       const [ctCornerInfo, petCornerInfo, nextFusionViewIds] = await Promise.all([
@@ -5289,7 +5464,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
     options.activeTabKey.value = tabKey
     options.activeViewportKey.value = COMPARE_STACK_SOURCE_PANE_KEY
-    options.isViewLoading.value = true
+    beginViewLoading()
 
     try {
       const [sourceCornerInfo, targetCornerInfo, nextCompareViewIds] = await Promise.all([
@@ -5594,30 +5769,27 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     }
 
     const closingTab = options.viewerTabs.value[currentIndex]
-    const pendingBatchId = latestMprFrameBatchIdsByTab.get(tabKey)
-    if (pendingBatchId) {
-      const pendingBatch = pendingMprFrameBatches.get(pendingBatchId)
-      if (pendingBatch) {
-        discardMprFrameBatch(pendingBatch)
-      }
-      latestMprFrameBatchIdsByTab.delete(tabKey)
+    if (fourDLoading && fourDLoading.session === fourDSessions.get(tabKey)) finishFourDLoading(fourDLoading)
+    for (const phaseKey of [null, ...Object.keys(closingTab.fourDPhaseViewIds ?? {})]) {
+      const scopeKey = JSON.stringify([tabKey, phaseKey])
+      const pending = pendingMprFrameBatches.get(latestMprFrameBatchIds.get(scopeKey) ?? '')
+      if (pending) discardMprFrameBatch(pending)
+      latestMprFrameBatchIds.delete(scopeKey)
+      latestMprFrameBatchOrder.delete(scopeKey)
     }
-    latestMprFrameBatchOrderByTab.delete(tabKey)
-    options.onBeforeCloseTab?.(closingTab)
+    const handledBackendViewIds = options.onBeforeCloseTab?.(closingTab)
 
     fourDPhaseRenderTracker.clearTab(tabKey)
     tagRequestGuard.cancel(tabKey)
-    queuedFourDPhaseSwitches.delete(tabKey)
-    fourDPhaseSwitchInFlightTabKeys.delete(tabKey)
-    queuedFourDPreloadTabKeys.delete(tabKey)
-    fourDPreloadRequests.delete(tabKey)
+    fourDSessions.get(tabKey)?.foreground?.cancel()
+    fourDSessions.delete(tabKey)
     releaseBackendViews([
       closingTab.viewId,
       ...Object.values(closingTab.compareViewIds ?? {}),
       ...Object.values(closingTab.viewportViewIds ?? {}),
       ...getFourDPhaseBackendViewIds(closingTab),
       ...getLayoutSlotViewIds(closingTab)
-    ])
+    ].filter(viewId => viewId && !handledBackendViewIds?.has(viewId)))
     if (closingTab.viewId) {
       options.clearPendingVolumeConfig(closingTab.viewId)
       viewSizeCache.delete(closingTab.viewId)

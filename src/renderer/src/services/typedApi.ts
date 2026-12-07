@@ -1,6 +1,7 @@
 import type { AxiosRequestConfig, AxiosResponse } from 'axios'
 import type { ApiOperations } from '@shared/generated/backendApi'
 import { api } from './api'
+import { DICOM_METADATA_COPY_ROOT, dicomMetadataCopyFileName } from '../constants/dicomMetadataCopy'
 
 type ApiOperationKey = keyof ApiOperations
 type SupportedOperationPaths = Partial<{ [K in ApiOperationKey]: ApiOperations[K]['path'] }>
@@ -14,12 +15,16 @@ const API_V1_PREFIX_PATTERN = /^\/api\/v1(?=\/)/
 const operationPaths = {
   AnalyzeMtfApiV1ViewMtfAnalyzePost: '/api/v1/view/mtf/analyze',
   AnalyzeQaWaterApiV1ViewQaWaterAnalyzePost: '/api/v1/view/qa/water/analyze',
+  AnalyzeQaRampApiV1ViewQaRampAnalyzePost: '/api/v1/view/qa/ramp/analyze',
+  IdentifyQaRampApiV1ViewQaRampSourcePost: '/api/v1/view/qa/ramp/source',
+  RenderQaRampReferenceApiV1ViewQaRampReferencePost: '/api/v1/view/qa/ramp/reference',
   CheckDicomCompatibilityApiV1DicomCompatibilityPost: '/api/v1/dicom/compatibility',
   CloseViewApiV1ViewClosePost: '/api/v1/view/close',
   CreateViewApiV1ViewCreatePost: '/api/v1/view/create',
   DeidentifyDicomSeriesApiV1DicomDeidentifyPost: '/api/v1/dicom/deidentify',
   GetCornerInfoApiV1DicomCornerInfoPost: '/api/v1/dicom/cornerInfo',
   GetDicomTagsApiV1DicomTagsPost: '/api/v1/dicom/tags',
+  SourceIdentitiesApiV1WorkspaceSourceIdentitiesPost: '/api/v1/workspace/source-identities',
   GetFourDPhasesApiV1DicomFourDPhasesPost: '/api/v1/dicom/fourD/phases',
   LoadFolderApiV1DicomLoadFolderPost: '/api/v1/dicom/loadFolder',
   LoadSampleFolderApiV1DicomLoadSamplePost: '/api/v1/dicom/loadSample',
@@ -237,16 +242,16 @@ function decodeHeaderFileName(value: string): string {
 
 function buildDicomBinaryArtifact(
   response: AxiosResponse<ArrayBuffer>,
-  fallbackFileNames: { dicomFileName: string; zipFileName: string }
+  purpose: 'tagEdit' | 'metadataCopy'
 ): DicomTagModifyArtifact {
-  const contentDisposition = getResponseHeader(response.headers, 'content-disposition')
   const mediaType = getResponseHeader(response.headers, 'content-type') || 'application/octet-stream'
   const artifactKindHeader = getResponseHeader(response.headers, 'x-dicomvision-artifact-kind')
-  const artifactKind = artifactKindHeader === 'zip' ? 'zip' : 'dicom'
-  const fileName =
+  const metadataCopy = purpose === 'metadataCopy'
+  const artifactKind = artifactKindHeader === 'zip' || (metadataCopy && !artifactKindHeader && mediaType.split(';')[0].trim().toLowerCase() === 'application/zip') ? 'zip' : 'dicom'
+  const fileName = metadataCopy ? dicomMetadataCopyFileName(artifactKind) :
     decodeHeaderFileName(getResponseHeader(response.headers, 'x-dicomvision-file-name')) ||
-    getFileNameFromContentDisposition(contentDisposition) ||
-    (artifactKind === 'zip' ? fallbackFileNames.zipFileName : fallbackFileNames.dicomFileName)
+    getFileNameFromContentDisposition(getResponseHeader(response.headers, 'content-disposition')) ||
+    (artifactKind === 'zip' ? 'dicom-tag-edits.zip' : 'dicom-tag-edit.dcm')
   const modifiedCount = Number.parseInt(getResponseHeader(response.headers, 'x-dicomvision-modified-count'), 10)
 
   return {
@@ -255,7 +260,7 @@ function buildDicomBinaryArtifact(
     fileName,
     mediaType,
     modifiedCount: Number.isFinite(modifiedCount) ? modifiedCount : 1,
-    seriesFolder: getResponseHeader(response.headers, 'x-dicomvision-series-folder')
+    seriesFolder: metadataCopy ? DICOM_METADATA_COPY_ROOT : getResponseHeader(response.headers, 'x-dicomvision-series-folder')
   }
 }
 
@@ -271,10 +276,7 @@ export async function postDicomTagModifyArtifact(
       responseType: 'arraybuffer'
     }
   )
-  return buildDicomBinaryArtifact(response, {
-    dicomFileName: 'dicom-tag-edit.dcm',
-    zipFileName: 'dicom-tag-edits.zip'
-  })
+  return buildDicomBinaryArtifact(response, 'tagEdit')
 }
 
 export async function postDicomDeidentifyArtifact(
@@ -289,10 +291,7 @@ export async function postDicomDeidentifyArtifact(
       responseType: 'arraybuffer'
     }
   )
-  return buildDicomBinaryArtifact(response, {
-    dicomFileName: 'dicom-deidentified.dcm',
-    zipFileName: 'dicom-deidentified.zip'
-  })
+  return buildDicomBinaryArtifact(response, 'metadataCopy')
 }
 
 export async function postDicomUpload(
@@ -321,6 +320,11 @@ export async function postDicomUpload(
   return response.data
 }
 
+function withMetadataCopyNames(job: DicomTagModifyJob): DicomTagModifyJob {
+  return { ...job, fileName: job.artifactKind ? dicomMetadataCopyFileName(job.artifactKind) : null,
+    seriesFolder: DICOM_METADATA_COPY_ROOT }
+}
+
 export async function postDicomDeidentifyJob(
   data: DicomDeidentifyRequest,
   config?: AxiosRequestConfig
@@ -330,7 +334,7 @@ export async function postDicomDeidentifyJob(
     data,
     config
   )
-  return response.data
+  return withMetadataCopyNames(response.data)
 }
 
 export async function getDicomDeidentifyJob(jobId: string, config?: AxiosRequestConfig): Promise<DicomTagModifyJob> {
@@ -338,7 +342,7 @@ export async function getDicomDeidentifyJob(jobId: string, config?: AxiosRequest
     toApiBaseRelativePath(`/api/v1/dicom/deidentify/jobs/${encodeURIComponent(jobId)}`),
     config
   )
-  return response.data
+  return withMetadataCopyNames(response.data)
 }
 
 export async function getDicomDeidentifyJobArtifact(
@@ -353,10 +357,7 @@ export async function getDicomDeidentifyJobArtifact(
       responseType: 'arraybuffer'
     }
   )
-  return buildDicomBinaryArtifact(response, {
-    dicomFileName: 'dicom-deidentified.dcm',
-    zipFileName: 'dicom-deidentified.zip'
-  })
+  return buildDicomBinaryArtifact(response, 'metadataCopy')
 }
 
 export async function postDicomTagModifyJob(
@@ -391,10 +392,7 @@ export async function getDicomTagModifyJobArtifact(
       responseType: 'arraybuffer'
     }
   )
-  return buildDicomBinaryArtifact(response, {
-    dicomFileName: 'dicom-tag-edit.dcm',
-    zipFileName: 'dicom-tag-edits.zip'
-  })
+  return buildDicomBinaryArtifact(response, 'tagEdit')
 }
 
 export async function postPacsWadoSeriesDownloadJob(

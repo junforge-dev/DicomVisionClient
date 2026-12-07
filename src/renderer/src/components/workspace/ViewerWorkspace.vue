@@ -1,9 +1,16 @@
 ﻿<script setup lang="ts">
-import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, provide, ref, useTemplateRef, watch } from 'vue'
+import { AIR_PLACEMENT } from '../../composables/qa/airPlacement'
+import { matchesMtfPlane } from '../../composables/workspace/core/mtfAnalysisState'
+import { WATER_CIRCLE } from '../../composables/qa/waterCircle'
 import { LOCAL_AI_TARGET } from '../../composables/segmentation/useLocalAi'
+import { ctAiEnabled } from '../../composables/ui/ctAiPreference'
 import LocalAiDialog from './segmentation/LocalAiDialog.vue'
+import RenalReviewFileDialog from './segmentation/RenalReviewFileDialog.vue'
 import OrganMaskPanel from './segmentation/OrganMaskPanel.vue'
+import NoduleReviewPanel from './segmentation/NoduleReviewPanel.vue'
 import { ORGAN_MASKS } from '../../composables/segmentation/useOrganMasks'
+import { provideSingleCtActivity } from '../../composables/segmentation/singleCtActivity'
 import type { ViewOperationType } from '@shared/viewerConstants'
 import type {
   AnnotationDraft,
@@ -12,6 +19,7 @@ import type {
   CompareSyncSettingKey,
   CornerInfo,
   DrawingScope,
+  MtfCommitPayload,
   DraftMeasurementMode,
   MeasurementDraft,
   MeasurementDraftPoint,
@@ -22,8 +30,6 @@ import type {
   MprSegmentationConfigActionType,
   MprSegmentationConfig,
   MprSegmentationPanelState,
-  QaWaterAnalysis,
-  QaWaterMetricKey,
   ViewerLayoutTemplate,
   ViewerTabItem,
   ViewType,
@@ -55,11 +61,13 @@ import { useUiPreferences } from '../../composables/ui/useUiPreferences'
 import { usePointerDockResize } from '../../composables/ui/usePointerDockResize'
 import { applyViewportCornerInfoPreference } from '../../composables/ui/viewportCornerInfo'
 import { parseSliceLabel, useKeySliceStars } from '../../composables/workspace/slices/useKeySliceStars'
-import type { ViewerExportFormat, ViewerExportOverlays } from '../../composables/workspace/export/viewExport'
+import { useWorkspaceQaWaterAnalysis } from '../../composables/workspace/overlays/useWorkspaceQaWaterAnalysis'
+import { isPhantomQaOperation, isExternalAirOperation } from '../../composables/qa/qaOperations'
+import { provideRampQa, RAMP_OPERATION } from '../../composables/qa/useRampQa'
 import { resolveBackendErrorDetail } from '../../composables/workspace/tasks/workspaceStatus'
 import { viewerRuntime, type DicomDropInput } from '../../platform/runtime'
 import type { FusionRegistrationExportMode, FusionRegistrationExportResponse } from '../../services/typedApi'
-import { useWorkspaceExportUi } from '../../composables/workspace/export/useWorkspaceExportUi'
+import { useWorkspaceViewExport } from '../../composables/workspace/export/useWorkspaceViewExport'
 import { DEFAULT_MPR_LAYOUT_KEY, parseMprLayoutSelectionValue } from '../../composables/workspace/layout/mprLayoutOptions'
 import type { VolumeOrientationFace } from '../../composables/workspace/volume/volumeOrientation'
 import {
@@ -88,15 +96,11 @@ const VolumeRenderConfigPanel = defineAsyncComponent(() => import('./VolumeRende
 const MeasurementMetricsPanelContent = defineAsyncComponent(() => import('./results/MeasurementMetricsPanelContent.vue'))
 const MtfCurvePanelContent = defineAsyncComponent(() => import('./results/MtfCurvePanelContent.vue'))
 const QaWaterResultPanelContent = defineAsyncComponent(() => import('./results/QaWaterResultPanelContent.vue'))
+const RampQaPanel = defineAsyncComponent(() => import('./results/RampQaPanel.vue'))
 const FusionRegistrationSaveDialog = defineAsyncComponent(() => import('./export/FusionRegistrationSaveDialog.vue'))
 const WorkspaceExportNameDialog = defineAsyncComponent(() => import('./export/WorkspaceExportNameDialog.vue'))
+const WorkspacePngPreviewDialog = defineAsyncComponent(() => import('./export/WorkspacePngPreviewDialog.vue'))
 const WorkspaceExportNotice = defineAsyncComponent(() => import('./export/WorkspaceExportNotice.vue'))
-let waterPhantomQaModulePromise: Promise<typeof import('../../composables/qa/waterPhantomQa')> | null = null
-
-function loadWaterPhantomQa(): Promise<typeof import('../../composables/qa/waterPhantomQa')> {
-  waterPhantomQaModulePromise ??= import('../../composables/qa/waterPhantomQa')
-  return waterPhantomQaModulePromise
-}
 
 const props = defineProps<{
   activeOperation: string
@@ -140,7 +144,7 @@ const emit = defineEmits<{
   }]
   tagIndexChange: [payload: { tabKey: string; index: number }]
   mtfClear: []
-  mtfCommit: [payload: { viewportKey: string; points: { x: number; y: number }[]; mtfId?: string; scope?: DrawingScope; sourceSliceIndex?: number | null }]
+  mtfCommit: [payload: MtfCommitPayload]
   mtfCopy: [payload?: { mtfId?: string | null }]
   mtfDelete: [payload?: { mtfId?: string | null }]
   mtfSelect: [payload: { mtfId: string | null }]
@@ -256,7 +260,7 @@ const RIGHT_RESULT_DOCK_COLLAPSE_THRESHOLD = 260
 const RIGHT_DOCK_COLLAPSED_WIDTH = 58
 const pendingDeletedMeasurementIds = ref<Partial<Record<string, string[]>>>({})
 const previousDrawingScopePreference = ref({ ...drawingScopePreference.value })
-type WorkspaceResultPanel = 'measurement' | 'mtfCurve' | 'qaWater'
+type WorkspaceResultPanel = 'measurement' | 'mtfCurve' | 'qaWater' | 'ramp'
 
 type AnnotationInteractionState =
   | { kind: 'idle' }
@@ -287,6 +291,7 @@ const {
   deleteSelectedMeasurement,
   draftMeasurements,
   finishPointSequenceMeasurement,
+  cancelMeasurementDraft,
   getMtfDraft,
   getMtfDraftMode,
   getDraftMeasurementMode,
@@ -368,8 +373,8 @@ const {
   emitOpenLayoutView: (template) => emit('openLayoutView', template),
   emitViewportWheel: (payload) => emit('viewportWheel', payload),
   emitOpenSeriesView: (seriesId, viewType, openOptions) => emit('openSeriesView', seriesId, viewType, openOptions),
-  exportCurrentView: (format, viewportKey) => {
-    void handleExportCurrentView(format, viewportKey)
+  exportCurrentView: (...args) => {
+    void handleExportCurrentView(...args)
   },
   activeViewportKey,
   cleanupPointerInteractions,
@@ -412,7 +417,8 @@ function closeRightToolbarUtilityPanel(): void {
 function handleToolbarApplyTool(tool: StackTool, behavior?: StackToolOptionSelectBehavior): void {
   closeResultPanel()
   applyTool(tool, behavior)
-  if (tool.key === 'qa' && isWaterPhantomQaOperation(stackToolSelections.value.qa ?? '')) {
+  if (tool.key === 'qa' && stackToolSelections.value.qa === RAMP_OPERATION) activeResultPanel.value = 'ramp'
+  if (tool.key === 'qa' && isPhantomQaOperation(stackToolSelections.value.qa ?? '')) {
     requestQaWaterResultPanel()
   }
 }
@@ -420,7 +426,8 @@ function handleToolbarApplyTool(tool: StackTool, behavior?: StackToolOptionSelec
 function handleToolbarSelectToolOption(tool: StackTool, optionValue: string, behavior?: StackToolOptionSelectBehavior): void {
   closeResultPanel()
   selectToolOption(tool, optionValue, behavior)
-  if (tool.key === 'qa' && isWaterPhantomQaOperation(optionValue)) {
+  if (tool.key === 'qa' && optionValue === RAMP_OPERATION) activeResultPanel.value = 'ramp'
+  if (tool.key === 'qa' && isPhantomQaOperation(optionValue)) {
     requestQaWaterResultPanel()
   }
 }
@@ -523,12 +530,12 @@ const draftAnnotations = ref<Partial<Record<string, AnnotationDraft | null>>>({}
 const pendingDeletedAnnotationIds = ref<Partial<Record<string, string[]>>>({})
 const annotationInteraction = ref<AnnotationInteractionState>({ kind: 'idle' })
 const annotationActivePointerId = ref<number | null>(null)
-const qaWaterAnalysis = ref<QaWaterAnalysis | null>(null)
-const qaWaterAnalysisCache = ref<Record<string, QaWaterAnalysis>>({})
-let qaWaterAnalysisRequestId = 0
 const activeResultPanel = ref<WorkspaceResultPanel | null>(null)
 const {
   cancelExportNameDialog,
+  pngPreview,
+  cancelPngPreview,
+  confirmPngPreview,
   cleanupExportUi,
   confirmExportNameDialog,
   exportNameDialogFormat,
@@ -536,12 +543,17 @@ const {
   exportNameExtension,
   exportNameInput,
   exportNotice,
+  handleExportCurrentView,
   handleOpenExportLocation,
-  isExportNameDialogOpen,
-  requestExportFileName,
-  showExportFailureNotice,
-  showExportNotice
-} = useWorkspaceExportUi(workspaceExportCopy, exportNameInputRef)
+  isExportNameDialogOpen
+} = useWorkspaceViewExport({
+  activeTab: activeTabRef,
+  activeViewportKey,
+  exportNameInputRef,
+  getAnnotations,
+  getExportMeasurements,
+  workspaceExportCopy
+})
 const isFusionRegistrationSaveDialogOpen = ref(false)
 const isFusionRegistrationSaving = ref(false)
 const fusionRegistrationSaveMode = ref<FusionRegistrationExportMode>('newDicom')
@@ -556,39 +568,18 @@ const canOpenFusionRegistrationFolder = computed(() =>
   !isFusionRegistrationWebMode.value && Boolean(lastFusionRegistrationExport.value?.directoryPath && window.viewerApi?.openExportLocation)
 )
 
-function isWaterPhantomQaOperation(value: string): boolean {
-  const normalized = value.startsWith('stack:') ? value.slice('stack:'.length) : value
-  return normalized === 'qa:water-phantom' || normalized === 'qa:water-accuracy' || normalized === 'qa:water-uniformity'
-}
-
-function getEnabledQaWaterMetricKeys(): QaWaterMetricKey[] {
-  return qaWaterMetrics.value
-    .filter((metric) => metric.enabled)
-    .map((metric) => metric.key)
-}
-
-const qaWaterAnalysisKey = computed(() => {
-  const tab = props.activeTab
-  if (!isWaterPhantomQaOperation(props.activeOperation) || tab?.viewType !== 'Stack' || !tab.viewId || !tab.imageSrc) {
-    return ''
-  }
-
-  return [
-    props.activeOperation,
-    drawingScopePreference.value.qaWater,
-    tab.key,
-    tab.viewId,
-    tab.imageSrc,
-    qaWaterMetrics.value.map((metric) => `${metric.key}:${metric.enabled ? '1' : '0'}`).join(',')
-  ].join('|')
+const { qaWaterAnalysis, qaWaterAnalysisKey, refreshQaWaterAnalysis, airPlacement, waterGeometry, waterCircle } = useWorkspaceQaWaterAnalysis({
+  activeTab: computed(() => props.activeTab),
+  activeOperation: computed(() => props.activeOperation),
+  qaWaterMetrics,
+  scope: computed(() => drawingScopePreference.value.qaWater),
 })
-
-function rememberQaWaterAnalysis(key: string, analysis: QaWaterAnalysis): void {
-  qaWaterAnalysisCache.value = {
-    ...qaWaterAnalysisCache.value,
-    [key]: analysis
-  }
-}
+provide(AIR_PLACEMENT, airPlacement)
+provide(WATER_CIRCLE, waterCircle)
+provideRampQa(computed(()=>props.activeTab),()=>props.viewerTabs,()=>{
+  if (openMenuKey.value !== 'qa') setMenuOpen('qa')
+  activeResultPanel.value = 'ramp'
+})
 
 function requestQaWaterResultPanel(): void {
   const key = qaWaterAnalysisKey.value
@@ -598,46 +589,6 @@ function requestQaWaterResultPanel(): void {
   activeResultPanel.value = 'qaWater'
   if (!qaWaterAnalysis.value) {
     void refreshQaWaterAnalysis(key)
-  }
-}
-
-async function refreshQaWaterAnalysis(key = qaWaterAnalysisKey.value): Promise<void> {
-  const requestId = qaWaterAnalysisRequestId + 1
-  qaWaterAnalysisRequestId = requestId
-  const tab = props.activeTab
-  if (!key || !isWaterPhantomQaOperation(props.activeOperation) || tab?.viewType !== 'Stack' || !tab.viewId || !tab.imageSrc) {
-    qaWaterAnalysis.value = null
-    return
-  }
-
-  activeResultPanel.value = 'qaWater'
-  qaWaterAnalysis.value = {
-    viewId: tab.viewId,
-    viewportKey: 'single',
-    rois: [],
-    status: 'loading'
-  }
-
-  try {
-    const { analyzeWaterPhantomView } = await loadWaterPhantomQa()
-    const analysis = await analyzeWaterPhantomView(tab.viewId, 'single', getEnabledQaWaterMetricKeys())
-    rememberQaWaterAnalysis(key, analysis)
-    if (requestId === qaWaterAnalysisRequestId && key === qaWaterAnalysisKey.value) {
-      qaWaterAnalysis.value = analysis
-    }
-  } catch (error) {
-    console.error('Failed to analyze water phantom QA.', error)
-    const analysis: QaWaterAnalysis = {
-      viewId: tab.viewId,
-      viewportKey: 'single',
-      rois: [],
-      status: 'error',
-      message: overlayCopy.value.qaWaterFailed
-    }
-    rememberQaWaterAnalysis(key, analysis)
-    if (requestId === qaWaterAnalysisRequestId && key === qaWaterAnalysisKey.value) {
-      qaWaterAnalysis.value = analysis
-    }
   }
 }
 
@@ -707,101 +658,6 @@ function isScopedDrawingVisible(
     return true
   }
   return itemSliceIndex === currentSliceIndex
-}
-
-function getActiveCornerInfoForExport(tab: ViewerTabItem, viewportKey: string): CornerInfo {
-  if (isMprLikeViewType(tab.viewType)) {
-    return getMprCornerInfo(viewportKey)
-  }
-  if (isCompareStackViewType(tab.viewType)) {
-    const paneKey =
-      viewportKey === COMPARE_STACK_TARGET_PANE_KEY
-        ? COMPARE_STACK_TARGET_PANE_KEY
-        : COMPARE_STACK_SOURCE_PANE_KEY
-    return tab.compareCornerInfos?.[paneKey] ?? tab.cornerInfo
-  }
-  if (isLayoutViewType(tab.viewType)) {
-    return resolveLayoutSlot(tab, viewportKey)?.cornerInfo ?? tab.cornerInfo
-  }
-  if (isPetCtFusionViewType(tab.viewType)) {
-    const paneKey = isFusionPaneKey(viewportKey) ? viewportKey : FUSION_OVERLAY_AXIAL_PANE_KEY
-    return tab.fusionCornerInfos?.[paneKey] ?? tab.cornerInfo
-  }
-  return tab.cornerInfo
-}
-
-async function handleExportCurrentView(format: ViewerExportFormat, viewportKeyOverride?: string): Promise<void> {
-  try {
-    if (!props.activeTab) {
-      showExportNotice(null, format)
-      return
-    }
-
-    const shouldUseActiveViewport =
-      isMprLikeViewType(props.activeTab.viewType) ||
-      isCompareStackViewType(props.activeTab.viewType) ||
-      isLayoutViewType(props.activeTab.viewType) ||
-      isPetCtFusionViewType(props.activeTab.viewType)
-    const exportViewportKey = viewportKeyOverride ?? (shouldUseActiveViewport ? activeViewportKey.value : 'single')
-    const { buildExportFileStem, exportCurrentView } = await import('../../composables/workspace/export/viewExport')
-    const exportFileNameStem = buildExportFileStem(props.activeTab, exportViewportKey)
-    const defaultFileNameStem =
-      format === 'dicom-sr'
-        ? `${exportFileNameStem}-measurements-sr`
-        : format === 'dicom-gsps'
-          ? `${exportFileNameStem}-presentation-state`
-          : exportFileNameStem
-    let customFileNameStem: string | null = null
-    if (!exportPreference.value.useDefaultFileName) {
-      customFileNameStem = await requestExportFileName(format, defaultFileNameStem)
-      if (!customFileNameStem) {
-        return
-      }
-    }
-
-    const overlays: ViewerExportOverlays = {
-      annotations: getAnnotations(exportViewportKey),
-      cornerInfo: getActiveCornerInfoForExport(props.activeTab, exportViewportKey),
-      measurements: getExportMeasurements(exportViewportKey)
-    }
-    const exportOverlays: ViewerExportOverlays =
-      format === 'png'
-        ? {
-            annotations: exportPreference.value.includePngAnnotations ? overlays.annotations : [],
-            cornerInfo: exportPreference.value.includePngCornerInfo ? overlays.cornerInfo : null,
-            measurements: exportPreference.value.includePngMeasurements ? overlays.measurements : []
-          }
-        : format === 'dicom-sr'
-          ? {
-              annotations: [],
-              cornerInfo: null,
-              measurements: overlays.measurements
-            }
-          : format === 'dicom-gsps'
-            ? {
-                annotations: overlays.annotations,
-                cornerInfo: null,
-                measurements: overlays.measurements
-              }
-            : {
-                annotations: exportPreference.value.includeDicomAnnotations ? overlays.annotations : [],
-                cornerInfo: null,
-                measurements: exportPreference.value.includeDicomMeasurements ? overlays.measurements : []
-              }
-    const result = await exportCurrentView({
-      activeTab: props.activeTab,
-      activeViewportKey: exportViewportKey,
-      data: null,
-      exportFormat: format,
-      exportPreference: exportPreference.value,
-      fileNameStem: customFileNameStem,
-      overlays: exportOverlays
-    })
-    showExportNotice(result, format)
-  } catch (error) {
-    console.error('Failed to export current view.', error)
-    showExportFailureNotice(error)
-  }
 }
 
 function createAnnotationId(): string {
@@ -1184,13 +1040,13 @@ function getCommittedMeasurements(viewportKey: string): MeasurementOverlay[] {
   if (!props.activeTab) {
     return []
   }
-  if (isMprLikeViewType(props.activeTab.viewType) || isCompareStackViewType(props.activeTab.viewType) || isLayoutViewType(props.activeTab.viewType)) {
+  if (isMprLikeViewType(props.activeTab.viewType) || isCompareStackViewType(props.activeTab.viewType) || isLayoutViewType(props.activeTab.viewType) || props.activeTab.viewType === 'PETCTFusion') {
     return props.activeTab.viewportMeasurements?.[viewportKey] ?? []
   }
   return props.activeTab.measurements ?? []
 }
 
-function getVisibleCommittedMeasurements(viewportKey: string): MeasurementOverlay[] {
+function getVisibleCommittedMeasurements(viewportKey: string, includeSelectedLabel = false): MeasurementOverlay[] {
   const committedMeasurements = getCommittedMeasurements(viewportKey)
   const draft = draftMeasurements.value[viewportKey]
   const editingMeasurementId = draft?.measurementId
@@ -1207,7 +1063,7 @@ function getVisibleCommittedMeasurements(viewportKey: string): MeasurementOverla
   }
 
   return scopedMeasurements
-    .filter((measurement) => measurement.measurementId !== editingMeasurementId)
+    .filter((measurement) => measurement.measurementId !== editingMeasurementId || (includeSelectedLabel && measurement.labelMoveToken))
     .map((measurement) => filterMeasurementOverlayByPreferences(measurement, roiStatOptions.value))
 }
 
@@ -1223,6 +1079,7 @@ function getMtfItems(viewportKey: string) {
   const items = (props.activeTab?.mtfState?.items ?? []).filter(
     (item) =>
       item.viewportKey === viewportKey &&
+      matchesMtfPlane(item,props.activeTab?.mtfPlane) &&
       isScopedDrawingVisible(item.scope, item.sliceIndex, currentSliceIndex)
   )
   const draft = getMtfDraft(viewportKey)
@@ -1742,14 +1599,24 @@ const isMprSegmentationProcessing = computed(() => {
 const localAiDisplayTarget = inject(LOCAL_AI_TARGET, ref(null))
 const organMasks = inject(ORGAN_MASKS, null)
 const isOrganMaskOpen = ref(false)
+const reviewNodules = ref(false)
 const isLocalAiOpen = ref(false)
+const batchMode = ref(false)
+provideSingleCtActivity()
 const localAiPrepared = ref(false)
+const localAiDialog = ref<InstanceType<typeof LocalAiDialog> | null>(null)
+const renalFiles = ref<InstanceType<typeof RenalReviewFileDialog> | null>(null)
 const localAiTarget = computed(() => localAiDisplayTarget.value ? {
   ...localAiDisplayTarget.value,
   editing: isMprSegmentationProcessing.value || Object.values(draftMeasurements.value).some(Boolean) ||
     Object.values(draftAnnotations.value).some(Boolean) || annotationActivePointerId.value != null
 } : null)
-function openLocalAi(): void { localAiPrepared.value = true; isLocalAiOpen.value = true }
+function openLocalAi(batch = false): void {
+  if (!ctAiEnabled.value) return
+  batchMode.value = batch
+  localAiPrepared.value = true; isLocalAiOpen.value = true
+}
+watch(ctAiEnabled, enabled => { if (!enabled) isLocalAiOpen.value = false }, { flush:'sync' })
 watch(() => props.viewerTabs.length, (count) => {
   if (!count) { isLocalAiOpen.value = false; localAiPrepared.value = false }
 })
@@ -1833,6 +1700,7 @@ const selectedMeasurementEntry = computed<{ viewportKey: string; measurement: Me
   return null
 })
 const activeResultPanelKind = computed<WorkspaceResultPanel | null>(() => {
+  if (activeResultPanel.value === 'ramp' && props.activeOperation.endsWith(RAMP_OPERATION)) return 'ramp'
   if (selectedMeasurementEntry.value) {
     return 'measurement'
   }
@@ -1840,13 +1708,15 @@ const activeResultPanelKind = computed<WorkspaceResultPanel | null>(() => {
     return selectedMtfItem.value ? 'mtfCurve' : null
   }
   if (activeResultPanel.value === 'qaWater') {
-    return isWaterPhantomQaOperation(props.activeOperation) ? 'qaWater' : null
+    return isPhantomQaOperation(props.activeOperation) ? 'qaWater' : null
   }
   return null
 })
-const qaResultPanelTitle = computed(() => (locale.value === 'zh-CN' ? 'QA 报告' : 'QA Report'))
+const qaResultPanelTitle = computed(() => isExternalAirOperation(props.activeOperation)
+  ? (locale.value === 'zh-CN' ? '模体外空气' : 'External air') : (locale.value === 'zh-CN' ? 'QA 报告' : 'QA Report'))
 const measurementResultPanelTitle = computed(() => (locale.value === 'zh-CN' ? '测量详情' : 'Measurement Details'))
 const resultPanelTitle = computed(() => {
+  if (activeResultPanelKind.value === 'ramp') return locale.value === 'zh-CN' ? '线斜坡层厚' : 'Wire ramp thickness'
   if (activeResultPanelKind.value === 'measurement') {
     return measurementResultPanelTitle.value
   }
@@ -1856,6 +1726,7 @@ const resultPanelTitle = computed(() => {
   return qaResultPanelTitle.value
 })
 const resultPanelIcon = computed(() => {
+  if (activeResultPanelKind.value === 'ramp') return 'qa'
   if (activeResultPanelKind.value === 'measurement') {
     return 'measure'
   }
@@ -1868,7 +1739,7 @@ const resultPanelToolKey = computed(() => {
   if (activeResultPanelKind.value === 'mtfCurve') {
     return activeTools.value.some((tool) => tool.key === 'mtf') ? 'mtf' : 'qa'
   }
-  if (activeResultPanelKind.value === 'qaWater') {
+  if (activeResultPanelKind.value === 'qaWater' || activeResultPanelKind.value === 'ramp') {
     return 'qa'
   }
   return null
@@ -1986,7 +1857,8 @@ function getViewportDraftMeasurement(viewportKey: string): MeasurementDraft | nu
 }
 
 function getViewportMeasurements(viewportKey: string): MeasurementOverlay[] {
-  return getVisibleCommittedMeasurements(viewportKey)
+  // The overlay renders one selected shape but needs its live projection and frame token.
+  return getVisibleCommittedMeasurements(viewportKey, true)
 }
 
 function getViewportMtfDraftMode(viewportKey: string): ReturnType<typeof getMtfDraftMode> {
@@ -2152,40 +2024,16 @@ watch(
     }
     if (value.qaWater !== previousValue.qaWater) {
       clearTransientDrawingDrafts()
-      qaWaterAnalysisRequestId += 1
-      qaWaterAnalysisCache.value = {}
-      qaWaterAnalysis.value = null
-      if (activeResultPanel.value === 'qaWater') {
-        closeResultPanel()
-      }
     }
     previousDrawingScopePreference.value = { ...value }
   },
   { deep: true }
 )
 
-watch(
-  () => qaWaterAnalysisKey.value,
-  (value) => {
-    if (!value) {
-      qaWaterAnalysisRequestId += 1
-      qaWaterAnalysis.value = null
-      if (activeResultPanel.value === 'qaWater') {
-        closeResultPanel()
-      }
-      return
-    }
-    const cachedAnalysis = qaWaterAnalysisCache.value[value]
-    if (cachedAnalysis) {
-      qaWaterAnalysisRequestId += 1
-      qaWaterAnalysis.value = cachedAnalysis
-      activeResultPanel.value = 'qaWater'
-      return
-    }
-    void refreshQaWaterAnalysis(value)
-  },
-  { immediate: true }
-)
+watch(qaWaterAnalysisKey, key => {
+  if (key) activeResultPanel.value = 'qaWater'
+  else if (activeResultPanel.value === 'qaWater') closeResultPanel()
+}, { immediate: true })
 
 watch(
   () => props.activeTabKey,
@@ -2256,6 +2104,8 @@ watch(
 )
 
 useWorkspaceHotkeys({
+  organBrush: organMasks,
+  airPlacement,
   activeOperation: activeOperationRef,
   activeTab: activeTabRef,
   activeTabKey: activeTabKeyRef,
@@ -2280,6 +2130,7 @@ useWorkspaceHotkeys({
     void handleExportCurrentView(format)
   },
   finishPointSequenceMeasurement,
+  cancelMeasurementDraft,
   quickPreviewSelectedSeries: () => emit('quickPreviewSelectedSeries'),
   selectedSeriesId: selectedSeriesIdRef,
   tagIndexChange: (payload) => emit('tagIndexChange', payload),
@@ -2300,11 +2151,19 @@ onBeforeUnmount(() => {
     class="viewer-workspace-shell theme-shell-panel relative min-h-0 min-w-0 overflow-hidden rounded-[24px] border p-0 shadow-[inset_0_1px_0_rgba(255,255,255,0.04),0_28px_56px_rgba(0,0,0,0.28)]"
     :style="{ '--workspace-window-controls-reserve': showWindowControls ? '118px' : '0px' }"
   >
-    <LocalAiDialog v-if="localAiPrepared && viewerTabs.length" :is-open="isLocalAiOpen" :target="localAiTarget" @close="isLocalAiOpen = false" @applied="organMasks?.refresh()" />
+    <LocalAiDialog v-if="localAiPrepared && viewerTabs.length" ref="localAiDialog" :is-open="isLocalAiOpen" :target="localAiTarget" :batch-mode="batchMode"
+      @single="openLocalAi()" @files="renalFiles?.show()" @nodules="isLocalAiOpen = false; reviewNodules = true; isOrganMaskOpen = true"
+      :matches-report-frame="organMasks?.matchesReportFrame"
+      :renal-action="organMasks ? (action, source, lesion, signal) => organMasks!.locateRenalLesion(source, lesion, action === 'edit', signal) : undefined"
+      :renal-action-ready="organMasks ? (action, source, lesion) => organMasks!.canLocateRenalLesion(source, lesion, action === 'edit') : undefined"
+      @close="isLocalAiOpen = false" @applied="organMasks?.refresh()" />
+    <RenalReviewFileDialog v-if="viewerTabs.length" ref="renalFiles" :runs="localAiDialog?.exportableRenalRuns"
+      :selected-id="localAiDialog?.selectedReportId" :editing="localAiTarget?.editing"/>
     <Teleport to="body">
       <div v-if="isOrganMaskOpen && viewerTabs.length" class="organ-dialog-backdrop" @click.self="isOrganMaskOpen = false" @keydown.esc="isOrganMaskOpen = false">
-        <div role="dialog" aria-modal="true" :aria-label="isZh ? '器官蒙版' : 'Organ Masks'" class="organ-dialog">
-          <OrganMaskPanel closable @close="isOrganMaskOpen = false" />
+        <div role="dialog" aria-modal="true" :aria-label="reviewNodules ? (isZh ? '肺结节候选' : 'Lung nodule candidates') : (isZh ? '器官蒙版' : 'Organ Masks')" class="organ-dialog">
+          <NoduleReviewPanel v-if="reviewNodules" closable @close="isOrganMaskOpen = false"/>
+          <OrganMaskPanel v-else closable @close="isOrganMaskOpen = false" />
         </div>
       </div>
     </Teleport>
@@ -2338,7 +2197,7 @@ onBeforeUnmount(() => {
       </button>
     </div>
     <div
-      v-if="!hasSelectedSeries"
+      v-if="!hasSelectedSeries && !activeTab"
       class="viewer-workspace-empty grid h-full place-items-center rounded-[20px] border border-transparent p-8 text-center transition duration-150"
       :class="quickPreviewDropClass"
       @dragenter="handleQuickPreviewDragEnter"
@@ -2358,12 +2217,24 @@ onBeforeUnmount(() => {
 
     <div v-else class="flex h-full min-h-0 flex-col gap-0">
       <div v-if="activeTab?.viewType === 'MPR' || activeTab?.viewType === '4D'" class="flex shrink-0 items-center justify-end border-b border-[var(--theme-border-soft)] px-3 py-1">
-        <button type="button" data-testid="workspace-organ-masks" :title="isZh ? '器官蒙版' : 'Organ Masks'" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)]" @click="isOrganMaskOpen = true">
+        <button type="button" data-testid="workspace-nodules" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)]" @click="reviewNodules = true; isOrganMaskOpen = true">
+          <AppIcon name="segmentation" :size="16"/>{{ isZh ? '肺结节候选' : 'Lung nodules' }}
+        </button>
+        <button type="button" data-testid="workspace-organ-masks" :title="isZh ? '器官蒙版' : 'Organ Masks'" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)]" @click="reviewNodules = false; isOrganMaskOpen = true">
           <AppIcon name="segmentation" :size="16" />{{ isZh ? '器官蒙版' : 'Organ Masks' }}
         </button>
-        <button type="button" data-testid="workspace-automatic" :title="isZh ? '自动分割' : 'Automatic Segmentation'" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)]" @click="openLocalAi">
+        <button type="button" data-testid="workspace-batch" :disabled="!ctAiEnabled" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)] disabled:opacity-50" @click="openLocalAi(true)">
+          <AppIcon name="segmentation" :size="16" />{{ isZh ? '病灶批量分析' : 'Batch lesion analysis' }}
+        </button>
+        <button type="button" data-testid="workspace-automatic" :disabled="!ctAiEnabled" :title="isZh ? '自动分割' : 'Automatic Segmentation'" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)] disabled:opacity-50" @click="openLocalAi()">
           <AppIcon name="segmentation" :size="16" />{{ isZh ? '自动分割' : 'Automatic' }}
         </button>
+        <button v-if="localAiDialog?.reportAvailable" type="button" data-testid="workspace-renal-report" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)]" @click="localAiDialog.openReport()">
+          {{ isZh ? '肾囊肿报告' : 'Renal cyst report' }}
+        </button>
+        <button v-if="renalFiles?.available" type="button" data-testid="workspace-renal-files" class="inline-flex items-center rounded-md px-2 py-1"
+          :aria-label="isZh ? '肾囊肿复核文件' : 'Renal review files'" :title="isZh ? '肾囊肿复核文件' : 'Renal review files'"
+          @click="renalFiles.show()"><AppIcon name="import" :size="16"/></button>
       </div>
       <ViewerTabStrip
         v-if="shouldShowTabStrip"
@@ -2689,9 +2560,11 @@ onBeforeUnmount(() => {
             <MtfCurvePanelContent
               v-if="activeResultPanelKind === 'mtfCurve'"
               :mtf-item="selectedMtfItem"
+              @reanalyze="emit('mtfCommit', $event)"
               @copy="handleCopySelectedMtf"
               @delete="handleDeleteSelectedMtf"
             />
+            <RampQaPanel v-if="activeResultPanelKind === 'ramp'" />
           </template>
         </FourDView>
 
@@ -2755,13 +2628,16 @@ onBeforeUnmount(() => {
             <MtfCurvePanelContent
               v-if="activeResultPanelKind === 'mtfCurve'"
               :mtf-item="selectedMtfItem"
+              @reanalyze="emit('mtfCommit', $event)"
               @copy="handleCopySelectedMtf"
               @delete="handleDeleteSelectedMtf"
             />
             <QaWaterResultPanelContent
-              v-else-if="activeResultPanelKind === 'qaWater'"
+              v-if="activeResultPanelKind === 'qaWater'"
+              :geometry="waterGeometry"
               :analysis="qaWaterAnalysis"
             />
+            <RampQaPanel v-if="activeResultPanelKind === 'ramp'" />
           </template>
           <template #panel>
             <VolumeRenderConfigPanel
@@ -2802,7 +2678,7 @@ onBeforeUnmount(() => {
               @config-change="handleMprSegmentationConfigChange"
               @panel-state-change="handleMprSegmentationPanelStateChange"
               @mode-change="handleMprSegmentationModeChange"
-              @automatic="openLocalAi"
+              @automatic="openLocalAi()"
             />
           </template>
         </ViewerToolbarDock>
@@ -2856,6 +2732,9 @@ onBeforeUnmount(() => {
       accept=".br,application/json"
       @change="handleFusionRegistrationFileSelected"
     />
+
+    <WorkspacePngPreviewDialog v-if="pngPreview" :blob="pngPreview" :zh="isZh"
+      @cancel="cancelPngPreview" @confirm="confirmPngPreview" />
 
     <WorkspaceExportNameDialog
       v-if="isExportNameDialogOpen"

@@ -41,5 +41,5 @@ watch(() => [props.frame, props.masks, props.matrix, props.width, props.height, 
   <canvas ref="canvas" data-testid="organ-mask-overlay" :data-mask-state="frame && matrix ? 'paired' : 'unconfirmed'"
     :data-frame-id="frame?.frameId ?? ''" :data-source-identity="frame?.sourceIdentity ?? ''"
     :data-geometry-revision="frame?.geometryRevision ?? ''" :data-collection-revision="frame?.collectionRevision ?? ''"
-    :data-base-renderer="baseRenderer" aria-hidden="true" class="pointer-events-none absolute inset-0 h-full w-full" />
+    :data-base-renderer="baseRenderer" aria-hidden="true" class="pointer-events-none absolute inset-0 z-[2] h-full w-full" />
 </template>

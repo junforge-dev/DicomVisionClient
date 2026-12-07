@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
-import { LOCAL_AI_IPC, type LocalAiDesktopBridge } from '../shared/localAi'
+import { randomUUID } from 'node:crypto'
+import { isManagedTool, LOCAL_AI_IPC, parseInstallProgress, type LocalAiDesktopBridge, type ManagedTool } from '../shared/localAi'
 
 let latestDroppedFilePaths: string[] = []
 let pendingOpenFilePaths: string[] = []
@@ -28,13 +29,46 @@ window.addEventListener(
   true
 )
 
+const progressSubscriptions = new Map<() => void, ManagedTool>()
+const localAi: LocalAiDesktopBridge = {
+  getSessionAccess: () => ipcRenderer.invoke(LOCAL_AI_IPC.access),
+  configureEnvironment: () => ipcRenderer.invoke(LOCAL_AI_IPC.configure),
+  configureRadiomics: () => ipcRenderer.invoke(LOCAL_AI_IPC.radiomics),
+  installTotalSeg: () => ipcRenderer.invoke(LOCAL_AI_IPC.installTotalSeg),
+  installRadiomics: () => ipcRenderer.invoke(LOCAL_AI_IPC.installRadiomics),
+  installNodules: () => ipcRenderer.invoke(LOCAL_AI_IPC.installNodules),
+  installWithProgress: async (tool, onProgress) => {
+    if (!isManagedTool(tool) || typeof onProgress !== 'function') throw new Error('local_ai_unavailable')
+    const id = randomUUID()
+    const channel = `${LOCAL_AI_IPC.progress}:${id}`
+    const listener = (_: IpcRendererEvent, payload: unknown) => {
+      if (!progressSubscriptions.has(detach)) return
+      const progress = parseInstallProgress(payload)
+      if (progress) onProgress(progress)
+    }
+    const detach = () => {
+      if (progressSubscriptions.delete(detach)) ipcRenderer.off(channel, listener)
+    }
+    ipcRenderer.on(channel, listener)
+    progressSubscriptions.set(detach, tool)
+    try { return await ipcRenderer.invoke(LOCAL_AI_IPC.installWithProgress, tool, id) }
+    finally { detach() }
+  },
+  cancelManagedInstall: tool => {
+    for (const [detach, installing] of progressSubscriptions) {
+      if (tool === undefined ? installing !== 'nodules' : installing === tool) detach()
+    }
+    return tool === undefined ? ipcRenderer.invoke(LOCAL_AI_IPC.cancelInstall) :
+      ipcRenderer.invoke(LOCAL_AI_IPC.cancelInstall, tool)
+  }
+}
+
+contextBridge.exposeInMainWorld('localAi', localAi)
 contextBridge.exposeInMainWorld('viewerApi', {
-  localAi: {
-    getSessionAccess: () => ipcRenderer.invoke(LOCAL_AI_IPC.access),
-    configureEnvironment: () => ipcRenderer.invoke(LOCAL_AI_IPC.configure)
-  } satisfies LocalAiDesktopBridge,
+  localAi,
   platform: process.platform,
   chooseFolder: (mode?: 'files' | 'folder' | 'archive'): Promise<string[] | null> => ipcRenderer.invoke('viewer:choose-folder', mode),
+  chooseWorkspaceDirectoryFromDialog: (): Promise<string | null> => ipcRenderer.invoke('viewer:choose-workspace-directory'),
   chooseExportDirectory: (): Promise<string | null> => ipcRenderer.invoke('viewer:choose-export-directory'),
   closeWindow: (): Promise<void> => ipcRenderer.invoke('viewer:close-window'),
   consumeLatestDroppedFilePaths: (): string[] => {

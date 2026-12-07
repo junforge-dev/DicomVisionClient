@@ -3,7 +3,10 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
 import MobileWorkspaceShell from './MobileWorkspaceShell.vue'
+import * as workspaceExport from '../../composables/workspace/export/useWorkspaceViewExport'
 import LocalAiDialog from '../../components/workspace/segmentation/LocalAiDialog.vue'
+import { setCtAiEnabled } from '../../composables/ui/ctAiPreference'
+import { localAiApi } from '../../services/localAi'
 import { LOCAL_AI_TARGET, type LocalAiTarget } from '../../composables/segmentation/useLocalAi'
 import type { FolderSeriesItem, ViewerTabItem } from '../../types/viewer'
 
@@ -587,6 +590,35 @@ afterEach(() => {
 })
 
 describe('MobileWorkspaceShell', () => {
+  it.each([['zh-CN', '预览 PNG'], ['en-US', 'Preview PNG']])('routes explicit PNG preview for the active pane (%s)', async (locale, label) => {
+    mockLocale.value = locale
+    mockViewer.__setActiveTab(createMprTab())
+    const original = workspaceExport.useWorkspaceViewExport
+    const handleExportCurrentView = vi.fn()
+    const spy = vi.spyOn(workspaceExport, 'useWorkspaceViewExport').mockImplementation(options => ({
+      ...original(options), handleExportCurrentView
+    }))
+    const wrapper = mountShell()
+    try {
+      await wrapper.get('[data-testid="stub-mpr-cor"]').trigger('click')
+      const openExport = async () => {
+        await wrapper.get('[data-testid="mobile-more-button"]').trigger('click')
+        await wrapper.get('[data-testid="mobile-sheet-tab-export"]').trigger('click')
+      }
+      await openExport()
+      const preview = wrapper.get('[data-testid="mobile-export-preview-png"]')
+      expect(preview.get('strong').text()).toBe(label)
+      await preview.trigger('click')
+      expect(handleExportCurrentView).toHaveBeenLastCalledWith('png', 'mpr-cor', true)
+      await openExport()
+      await wrapper.findAll('[data-testid="mobile-export-format"]').find(row => row.get('strong').text() === 'PNG')!.trigger('click')
+      expect(handleExportCurrentView).toHaveBeenLastCalledWith('png', 'mpr-cor')
+    } finally {
+      wrapper.unmount()
+      spy.mockRestore()
+    }
+  })
+
   it('renders demo, local file, and PACS entries before any Stack tab is open', () => {
     const wrapper = mountShell()
     expect(wrapper.find('[data-testid="mobile-brand-title"]').text()).toContain('DicomVision')
@@ -1046,7 +1078,7 @@ describe('MobileWorkspaceShell', () => {
 
     await wrapper.get('[data-testid="mobile-more-button"]').trigger('click')
     await wrapper.get('[data-testid="mobile-sheet-tab-export"]').trigger('click')
-    expect(wrapper.findAll('[data-testid="mobile-export-format"]')).toHaveLength(4)
+    expect(wrapper.findAll('[data-testid="mobile-export-format"]')).toHaveLength(import.meta.env.VITE_CLIENT_SLICE_RENDERING === '1' ? 5 : 4)
     expect(wrapper.find('[data-testid="mobile-sheet-title-icon"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-testid="mobile-export-row-icon"]')).toHaveLength(0)
 
@@ -1610,7 +1642,7 @@ describe('MobileWorkspaceShell', () => {
     expect(wrapper.find('[data-testid="mobile-sheet-tab-tag"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="mobile-sheet-tab-color"]').exists()).toBe(false)
     await wrapper.get('[data-testid="mobile-sheet-tab-export"]').trigger('click')
-    expect(wrapper.findAll('[data-testid="mobile-export-format"]')).toHaveLength(4)
+    expect(wrapper.findAll('[data-testid="mobile-export-format"]')).toHaveLength(import.meta.env.VITE_CLIENT_SLICE_RENDERING === '1' ? 5 : 4)
     await wrapper.get('.mobile-shell__sheet-close').trigger('click')
 
     expect(wrapper.find('[data-testid="mobile-inline-tool-panel"]').exists()).toBe(false)
@@ -1997,10 +2029,15 @@ describe('MobileWorkspaceShell', () => {
   })
 
   it('opens automatic segmentation from details and keeps the dialog mounted when closed', async () => {
+    setCtAiEnabled(false)
     mockViewer.__setActiveTab(createMprTab())
     const wrapper = mountShell()
     await wrapper.get('[data-testid="mobile-tool-segmentation"]').trigger('click')
     await wrapper.get('[data-testid="mobile-tool-segmentation-details"]').trigger('click')
+    await wrapper.get('[data-testid="mobile-segmentation-automatic"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(LocalAiDialog).exists()).toBe(false)
+    setCtAiEnabled(true)
     await wrapper.get('[data-testid="mobile-segmentation-automatic"]').trigger('click')
     await flushPromises()
     await vi.waitFor(() => expect(wrapper.find('.ai-dialog').exists()).toBe(true))
@@ -2020,10 +2057,45 @@ describe('MobileWorkspaceShell', () => {
     expect(dialogComponent.props('target')).toBeNull()
     await dialog.get('button[aria-label="AI 环境"]').trigger('click')
     expect(wrapper.find('[data-testid="ai-connect"]').exists()).toBe(true)
-    await dialog.get('button[aria-label="关闭"]').trigger('click')
-    expect(wrapper.get('.ai-backdrop').isVisible()).toBe(false)
+    setCtAiEnabled(false); await flushPromises()
+    expect(wrapper.find('.ai-backdrop').exists()).toBe(false)
     expect(wrapper.getComponent(LocalAiDialog).vm.$).toBe(dialogComponent.vm.$)
     wrapper.unmount()
+  })
+
+  it('opens an applied renal report from mobile details while inference stays off', async () => {
+    setCtAiEnabled(true)
+    mockViewer.__setActiveTab(createMprTab())
+    mockLocalAiTarget.value = {viewId:'ax',seriesId:'series-1',phaseId:null,confirmed:true,editing:false}
+    const source = {workspace_id:'w',series_id:'series-1',phase_id:null,data_revision:'v1'}
+    const organs = ['kidney_cyst_left','kidney_cyst_right']
+    const caps = vi.spyOn(localAiApi,'capabilities').mockResolvedValue({config_generation:1,engine_version:'2',devices:['cpu'],organs,model_ready:true,reason:null})
+    const target = vi.spyOn(localAiApi,'target').mockResolvedValue({eligible:true,source_key:source,reason:null,collection_revision:1,submission_epoch:'e'})
+    const start = vi.spyOn(localAiApi,'start').mockResolvedValue({id:'renal',workspace_id:'w',source_key:source,state:'ready',stage:'ready',error:null,
+      expires_at:null,cleanup_state:'clear',result_summary:{organs,empty_organs:[],renal_lesions:[
+        {mask_id:'m',side:'left',number:1,center_lps_mm:[1,2,3],volume_ml:1,voxel_count:2}]}})
+    const apply = vi.spyOn(localAiApi,'apply').mockResolvedValue({id:'tx',source_key:source,mask_ids:['m']})
+    const wrapper = mountShell()
+    const openDetails = async () => {
+      await wrapper.get('[data-testid=mobile-tool-segmentation]').trigger('click')
+      await wrapper.get('[data-testid=mobile-tool-segmentation-details]').trigger('click')
+    }
+    try {
+      await openDetails(); await wrapper.get('[data-testid=mobile-segmentation-automatic]').trigger('click')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid=ai-task]').exists()).toBe(true))
+      await wrapper.get('[data-testid=ai-task]').setValue('renal_cysts')
+      await wrapper.get('[data-testid=ai-start]').trigger('click'); await flushPromises()
+      await wrapper.get('[data-testid=ai-apply]').trigger('click'); await flushPromises()
+      setCtAiEnabled(false); await flushPromises()
+      const counts = () => [caps,target,start,apply].map(fn => fn.mock.calls.length)
+      const before = counts()
+      await openDetails(); await wrapper.get('[data-testid=mobile-renal-report]').trigger('click')
+      await wrapper.get('[data-testid=ai-renal-lesion] select').setValue('rejected')
+      expect(wrapper.find('[data-testid=ai-start]').exists()).toBe(false)
+      mockLocalAiTarget.value = {...mockLocalAiTarget.value!,phaseId:'other'}; await flushPromises()
+      expect(wrapper.find('[data-testid=ai-renal-lesion]').exists()).toBe(false)
+      expect(counts()).toEqual(before)
+    } finally { wrapper.unmount(); for (const spy of [caps,target,start,apply]) spy.mockRestore(); setCtAiEnabled(false) }
   })
 
   it('applies mobile color, transform, and reset actions through focused toolbar entries', async () => {

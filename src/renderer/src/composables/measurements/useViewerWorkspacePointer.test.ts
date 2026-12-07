@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ref } from 'vue'
+import { nextTick, reactive, ref } from 'vue'
+import { useUiPreferences } from '../ui/useUiPreferences'
+import * as runtime from '../../rendering/slice/runtime'
+import { onLocalMeasurementDraft, offLocalMeasurementDraft } from '../../rendering/slice/measurements'
 import { DRAG_ACTION_TYPES, STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
-import type { MeasurementDraftPoint, MeasurementOverlay, MeasurementToolType, ViewerTabItem } from '../../types/viewer'
+import type { MeasurementDraftPayload, MeasurementDraftPoint, MeasurementOverlay, MeasurementToolType, ViewerTabItem } from '../../types/viewer'
 import { useViewerWorkspacePointer } from './useViewerWorkspacePointer'
+import { acceptSlice, applyLocalSliceOperation, captureStackWorkspace, clearSliceViewports } from '../../rendering/slice/runtime'
 
 function createRect(left = 0, top = 0, width = 200, height = 200): DOMRect {
   return {
@@ -127,6 +131,7 @@ function createPointerHarness(
     imageNaturalHeight?: number
     imageNaturalWidth?: number
     viewportKey?: string
+    measurements?: MeasurementOverlay[]
   } = {}
 ) {
   const viewport = installViewport(overrides.viewportKey, {
@@ -135,7 +140,7 @@ function createPointerHarness(
   })
   const activeOperation = ref(overrides.activeOperation ?? 'stack:measure:freeform')
   const activeTab = ref(overrides.activeTab ?? ({ viewType: 'Stack' } as ViewerTabItem))
-  let committedMeasurements: MeasurementOverlay[] = [
+  let committedMeasurements: MeasurementOverlay[] = overrides.measurements ?? [
     {
       measurementId: 'freeform-original',
       toolType: 'freeform',
@@ -216,6 +221,123 @@ afterEach(() => {
 })
 
 describe('useViewerWorkspacePointer', () => {
+  it.each(['mpr-ax','fusion-pet-ax'] as const)('replays precision for a stationary %s draft only until it is cancelled', key => {
+    const id = 'numeric-pane', image = 'slice:' + id + ':frame'
+    const tab = (key === 'mpr-ax' ? { viewType: 'MPR', viewportViewIds: { [key]: id }, viewportImages: { [key]: image } }
+      : { viewType: 'PETCTFusion', fusionViewIds: { [key]: id }, fusionImages: { [key]: image } }) as ViewerTabItem
+    const pref = useUiPreferences().measurementDecimalPlaces, previous = pref.value
+    pref.value = 'auto'
+    const { pointer, viewport, emitMeasurementDraft } = createPointerHarness({ viewportKey: key, activeTab: tab,
+      activeOperation: 'stack:measure:line', measurements: [] })
+    acceptSlice({ protocol: 'slice-v1', viewId: id, frameId: 'frame', dataVersion: 'test', requestId: '', generation: 0,
+      byteOrder: 'little', geometry: { width: 8, height: 8, spacing: null, pixelToPatient: null, patientToPixel: null, frameOfReferenceUid: null },
+      layers: [{ key: 'image', dtype: 'float32', channels: 1, byteOffset: 0, byteLength: 256, unit: 'HU', monochrome1: false }],
+      metadata: { viewType: tab.viewType } }, new Float32Array(64).buffer)
+    emitMeasurementDraft.mockImplementation(p => applyLocalSliceOperation({ viewId: id, viewportKey: key, opType: 'measurement',
+      subOpType: p.toolType, actionType: p.phase, points: p.points }))
+    const receive = vi.fn((p: MeasurementDraftPayload) =>
+      pointer.updateDraftMeasurementLabelLines(p.viewportKey, p.labelLines, p.toolType))
+    onLocalMeasurementDraft(receive)
+    try {
+      const event = (x: number) => createPointerEvent(viewport, { x, y: .5 })
+      pointer.handleViewportPointerDown(event(.125), key)
+      pointer.handleViewportPointerMove(event(.390625))
+      expect(pointer.draftMeasurements.value[key]?.labelLines).toEqual(['2.1 px'])
+      pref.value = 3
+      expect(pointer.draftMeasurements.value[key]?.labelLines).toEqual(['2.125 px'])
+      expect(pointer.cancelMeasurementDraft(key)).toBe(true)
+      receive.mockClear()
+      pref.value = 0
+      expect(receive).not.toHaveBeenCalled()
+    } finally { offLocalMeasurementDraft(receive); pointer.cleanupPointerInteractions(); clearSliceViewports(); pref.value = previous }
+  })
+  it('follows the numeric presentation while selected, but uses live metrics during a handle edit', async () => {
+    const key = 'mpr-ax'
+    const rows = reactive<MeasurementOverlay[]>([{ measurementId: 'line', toolType: 'line',
+      points: [{ x: .25, y: .5 }, { x: .75, y: .5 }], labelLines: ['1.1 mm'] }])
+    const { pointer, viewport } = createPointerHarness({ viewportKey: key, activeOperation: 'stack:measure:line',
+      activeTab: { viewType: 'MPR', viewportImages: { [key]: 'slice:test:frame' } } as ViewerTabItem, measurements: rows })
+    const event = (x: number) => createPointerEvent(viewport, { x, y: .5 })
+    try {
+      pointer.handleViewportPointerDown(event(.5), key)
+      pointer.handleViewportPointerUp(event(.5))
+      expect(pointer.getDraftMeasurementMode(key)).toBe('selected')
+      rows[0] = { ...rows[0], labelLines: ['1.125 mm'] }
+      await nextTick()
+      expect(pointer.draftMeasurements.value[key]?.labelLines).toEqual(['1.125 mm'])
+      pointer.updateDraftMeasurementLabelLines(key, ['1.1 mm'], 'line')
+      expect(pointer.draftMeasurements.value[key]?.labelLines).toEqual(['1.125 mm'])
+      pointer.handleViewportPointerDown(event(.75), key)
+      pointer.handleViewportPointerMove(event(.8))
+      pointer.updateDraftMeasurementLabelLines(key, ['2.375 mm'], 'line')
+      rows[0] = { ...rows[0], labelLines: ['1.12 mm'] }
+      await nextTick()
+      expect(pointer.draftMeasurements.value[key]?.labelLines).toEqual(['2.375 mm'])
+    } finally { pointer.cleanupPointerInteractions() }
+  })
+  it.each(['auto', 'manual', 'body', 'preference', 'stale', 'escape'])('guards a linked Stack geometry gesture: %s', scenario => {
+    const pref = useUiPreferences().linkMeasurementLabelToShape
+    pref.value = true
+    const row: MeasurementOverlay = { measurementId: 'line-1', toolType: 'line', labelMoveToken: 'frame',
+      ...(scenario === 'manual' && { labelPosition: { x: .3, y: .4 } }),
+      points: [{ x: .25, y: .5 }, { x: .75, y: .5 }], labelLines: ['10 mm'] }
+    const h = createPointerHarness({ activeTab: { viewType: 'Stack', viewId: 'v', imageSrc: 'slice:v:1' } as ViewerTabItem,
+      activeOperation: 'stack:measure:line', measurements: [row] })
+    const { pointer, viewport } = h
+    const canvas = document.createElement('canvas'), label = document.createElement('div')
+    canvas.className = 'viewer-numeric-slice'
+    canvas.dataset.viewId = 'v'
+    canvas.getBoundingClientRect = () => createRect()
+    label.dataset.measurementLabel = 'line-1'
+    label.dataset.labelFrameToken = 'frame'
+    label.getBoundingClientRect = () => createRect(80, 40, 80, 30)
+    viewport.replaceChildren(canvas, label)
+    const event = (x: number, y: number) => createPointerEvent(viewport, { x, y })
+    try {
+      const edit = vi.spyOn(runtime, 'editStackMeasurementGeometry').mockReturnValue(true)
+      pointer.handleViewportPointerDown(event(.5, .5), 'single')
+      pointer.handleViewportPointerUp(event(.5, .5))
+      const x = scenario === 'body' ? .5 : .75
+      pointer.handleViewportPointerDown(event(x, .5), 'single')
+      pointer.handleViewportPointerMove(event(x, .75))
+      expect(h.emitMeasurementDraft).not.toHaveBeenCalled()
+      const draft = pointer.draftMeasurements.value.single as typeof row
+      expect(draft.labelPosition).toEqual(scenario === 'body' ? { x: .4, y: .45 } : { x: .4, y: .325 })
+      if (scenario === 'preference') pref.value = false
+      if (scenario === 'stale') row.labelMoveToken = 'replaced'
+      if (scenario === 'escape') window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      pointer.handleViewportPointerUp(event(x, .75))
+      expect(h.createdMeasurements).toEqual([])
+      if (['auto', 'manual', 'body'].includes(scenario)) {
+        expect(edit).toHaveBeenCalledWith('v', 'line-1', 'frame', draft.points, { x: .4, y: .2 })
+      } else expect(edit).not.toHaveBeenCalled()
+    } finally { pointer.cleanupPointerInteractions(); pref.value = false }
+  })
+  it.each(['escape', 'pointercancel', 'switch tab', 'toolbar stop'] as const)('unblocks the original Stack workspace after %s', action => {
+    const id = 'drawing'
+    const { pointer, viewport, activeTab, emitMeasurementDraft } = createPointerHarness({
+      activeTab: { viewId: id, viewType: 'Stack' } as ViewerTabItem, activeOperation: 'stack:measure:line'
+    })
+    acceptSlice({ viewId: id, protocol: 'slice-v1', requestId: '', generation: 0, frameId: 'frame', dataVersion: 'd',
+      byteOrder: 'little', geometry: { width: 1, height: 1, spacing: null, frameOfReferenceUid: null, pixelToPatient: null, patientToPixel: null },
+      layers: [{ key: 'image', dtype: 'float32', channels: 1, byteOffset: 0, byteLength: 4, unit: 'HU', monochrome1: false }],
+      metadata: { viewType: 'Stack', slice_info: { current: 0, total: 1 } } }, new Uint8Array(4))
+    emitMeasurementDraft.mockImplementation(p => applyLocalSliceOperation({ viewId: id, opType: 'measurement',
+      subOpType: p.toolType, actionType: p.phase, points: p.points }))
+    try {
+      const event = createPointerEvent(viewport, { x: .05, y: .85 })
+      pointer.handleViewportPointerDown(event, 'single')
+      expect(captureStackWorkspace(id)).toBeNull()
+      if (action === 'escape') expect(pointer.cancelMeasurementDraft('single')).toBe(true)
+      if (action === 'pointercancel') pointer.handleViewportPointerCancel(event)
+      if (action === 'toolbar stop') pointer.stopViewportDrag()
+      if (action === 'switch tab') {
+        activeTab.value = { viewId: 'next', viewType: 'Stack' } as ViewerTabItem
+        pointer.clearDrawingDrafts()
+      }
+      expect(captureStackWorkspace(id)?.index).toBe(0)
+    } finally { pointer.cleanupPointerInteractions(); clearSliceViewports() }
+  })
   it.each(['Stack', 'PET'] as const)('allows MTF ROI creation in original %s views', (viewType) => {
     const { pointer, viewport } = createPointerHarness({
       activeOperation: 'stack:qa:mtf',
@@ -279,7 +401,48 @@ describe('useViewerWorkspacePointer', () => {
     }))
   })
 
-  it('finishes a copied point-sequence draft with Escape after moving it', () => {
+  it('cancels a handle drag without writing an edit on release', () => {
+    const { pointer, copySelectedFreeform, createdMeasurements, viewport } = createPointerHarness()
+    copySelectedFreeform()
+    const handle = pointer.draftMeasurements.value.single!.points[0]!
+    const moved = { x:handle.x + .04, y:handle.y + .05 }
+    const before = structuredClone(createdMeasurements.map(m => m.points.map(p => ({ ...p }))))
+    pointer.handleViewportPointerDown(createPointerEvent(viewport, handle, { pointerId:2 }), 'single')
+    pointer.handleViewportPointerMove(createPointerEvent(viewport, moved, { pointerId:2 }))
+    expect(pointer.cancelMeasurementDraft('other')).toBe(false)
+    expect(pointer.cancelMeasurementDraft('single')).toBe(true)
+    pointer.handleViewportPointerUp(createPointerEvent(viewport, moved, { buttons:0, pointerId:2 }))
+    expect(pointer.draftMeasurements.value.single).toBeNull()
+    expect(createdMeasurements.map(m => m.points)).toEqual(before)
+  })
+
+  it.each(['enter','double-click'])('discards a new two-point curve on %s', (finish) => {
+    const { pointer, viewport, createdMeasurements } = createPointerHarness({activeOperation:'stack:measure:curve'})
+    const a = {x:.72,y:.12}, b = {x:.96,y:.42}
+    const down = (p: MeasurementDraftPoint, timeStamp: number) =>
+      pointer.handleViewportPointerDown(createPointerEvent(viewport,p,{timeStamp}), 'single')
+    down(a,1000)
+    down(b,2000)
+    if (finish === 'enter') expect(pointer.finishPointSequenceMeasurement('single')).toBe(true)
+    else down(b,2100)
+    expect(pointer.draftMeasurements.value.single).toBeNull()
+    expect(createdMeasurements).toHaveLength(0)
+  })
+
+  it.each(['curve','freeform'])('rejects a crossing click and keeps the confirmed %s points', (tool) => {
+    const {pointer,viewport,createdMeasurements} = createPointerHarness({activeOperation:'stack:measure:'+tool})
+    const controls = [{x:.74,y:.12},{x:.97,y:.53},{x:.74,y:.53}]
+    const down = (p: MeasurementDraftPoint, timeStamp: number) =>
+      pointer.handleViewportPointerDown(createPointerEvent(viewport,p,{timeStamp}), 'single')
+    controls.forEach((p,i) => down(p,1000+i*500))
+    down({x:.97,y:.12},3000)
+    if (tool === 'freeform') down(controls[0],4000)
+    else expect(pointer.finishPointSequenceMeasurement('single')).toBe(true)
+    expect(createdMeasurements).toHaveLength(1)
+    expect(createdMeasurements[0].points).toEqual(controls)
+  })
+
+  it('finishes a copied point-sequence draft after moving it', () => {
     const { copySelectedFreeform, pointer, viewport } = createPointerHarness()
     const copiedId = copySelectedFreeform()
 
@@ -292,7 +455,7 @@ describe('useViewerWorkspacePointer', () => {
     expect(pointer.draftMeasurements.value.single).toBeNull()
   })
 
-  it('finishes a copied point-sequence draft with Escape after editing a handle', () => {
+  it('finishes a copied point-sequence draft after editing a handle', () => {
     const { copySelectedFreeform, pointer, viewport } = createPointerHarness()
     const copiedId = copySelectedFreeform()
     const firstHandle = pointer.draftMeasurements.value.single!.points[0]!

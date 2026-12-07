@@ -57,6 +57,10 @@ function selectFps(value: number): void {
   fpsMenuOpen.value = false
   emit('fpsChange', value)
 }
+
+function phaseCaption(phase: FourDPhaseItem): string {
+  return phase.label?.trim().replace(/^Phase\s+/i, '') || String(phase.phaseIndex + 1).padStart(2, '0')
+}
 </script>
 
 <template>
@@ -136,10 +140,12 @@ function selectFps(value: number): void {
           ]"
           type="button"
           :disabled="controlsLocked"
-          :aria-label="copy.select4dFrame(phase.phaseIndex + 1)"
+          :aria-label="`${copy.select4dFrame(phase.phaseIndex + 1)}: ${phaseCaption(phase)}`"
+          :aria-current="phase.phaseIndex === normalizedPhaseIndex ? 'true' : undefined"
+          :title="`${copy.select4dFrame(phase.phaseIndex + 1)}: ${phaseCaption(phase)}`"
           @click="emit('phaseChange', phase.phaseIndex)"
         >
-          <span>{{ String(phase.phaseIndex + 1).padStart(2, '0') }}</span>
+          <span>{{ phaseCaption(phase) }}</span>
           <span
             class="four-d-phase-button__status"
             :class="`four-d-phase-button__status--${phaseVisualStates[phase.phaseIndex] ?? 'unloaded'}`"
@@ -322,7 +328,7 @@ function selectFps(value: number): void {
 }
 
 .four-d-status-controls--dock .four-d-phase-grid {
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(8ch, 100%), 1fr));
 }
 
 .four-d-phase-button {
@@ -331,7 +337,9 @@ function selectFps(value: number): void {
   place-items: center;
   position: relative;
   border-radius: 10px;
-  padding: 0;
+  padding: 9px 3px 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: center;
   font-size: 12px;
   font-weight: 700;

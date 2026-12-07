@@ -269,5 +269,5 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <canvas ref="canvasRef" class="pointer-events-none absolute inset-0 z-[2]" />
+  <canvas ref="canvasRef" data-testid="mpr-crosshair" class="pointer-events-none absolute inset-0 z-[2]" />
 </template>

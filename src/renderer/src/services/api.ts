@@ -22,6 +22,8 @@ onApiBaseURLChange((baseURL) => {
 api.interceptors.request.use((config) => {
   const workspaceId = getWorkspaceId()
   config.headers = AxiosHeaders.from(config.headers)
+  if (config.headers.has(WORKSPACE_HEADER) && config.headers.get(WORKSPACE_HEADER) !== workspaceId)
+    throw new Error('workspace-changed')
   config.headers.set(WORKSPACE_HEADER, workspaceId)
   return config
 })

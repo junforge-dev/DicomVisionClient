@@ -1,4 +1,7 @@
 import type { ViewImageResponse } from '../../types/viewer'
+import type { CprGeometry } from './cpr'
+import type { CprPatientPlane } from '@shared/generated/backendApi'
+export type { CprPatientPlane } from '@shared/generated/backendApi'
 
 export interface PatientCrosshair {
   center: Point3
@@ -37,7 +40,10 @@ export interface SliceHeader {
   byteOrder: 'little'
   geometry: SliceGeometry
   layers: SliceLayer[]
-  metadata: Partial<ViewImageResponse> & { studyInstanceUid?: string | null; seriesInstanceUid?: string | null; seriesId?: string; viewGroupId?: string; viewType?: string; sourceSopInstanceUid?: string | null; sourceFrameNumber?: number | null; referenceSopInstanceUid?: string | null; modality?: string; crosshairPatient?: PatientCrosshair | null; numericNavigationGeneration?: number; mprSamplingRevision?: number }
+  metadata: Partial<ViewImageResponse> & {
+    presentationPolylines?: { measurementId: string; pixelPoints: [number, number][]; labelLines: string[] }[]
+    cprPixelFingerprint?: string
+    cprReference?: {offset:number; minOffset:number; maxOffset:number; spacingMm:number; centerPatient:Point3; pose?:CprPatientPlane}; cpr?: CprGeometry; fusionSourceUids?: { ct: string | null; pet: string | null }; studyInstanceUid?: string | null; seriesInstanceUid?: string | null; seriesId?: string; viewGroupId?: string; viewType?: string; sourceSopInstanceUid?: string | null; sourceFrameNumber?: number | null; referenceSopInstanceUid?: string | null; modality?: string; crosshairPatient?: PatientCrosshair | null; numericNavigationGeneration?: number; mprSamplingRevision?: number }
 }
 export interface SliceFrame {
   header: SliceHeader

@@ -1,4 +1,5 @@
 import { resolveRenderedImageBlobPart } from './renderedImageObjectUrl'
+import { copyExportFrame, type PresentedExportFrame } from '../../../rendering/presentedExportFrame'
 
 interface RenderedImageUrlRegistryOptions {
   createObjectUrl?: typeof URL.createObjectURL
@@ -7,12 +8,42 @@ interface RenderedImageUrlRegistryOptions {
 }
 
 interface RenderedImageObjectUrlRecord {
+  exportFrame?: {
+    viewId: string
+    exportFrameToken: string
+    presentation?: { viewportKey: string; frame: PresentedExportFrame }
+  }
   leaseCount: number
   revokeObjectUrl: typeof URL.revokeObjectURL
   revokeRequested: boolean
 }
 
 const renderedImageObjectUrlRecords = new Map<string, RenderedImageObjectUrlRecord>()
+
+export function renderedExportToken(source: string, viewId: string): string | null {
+  const record = renderedImageObjectUrlRecords.get(source)
+  return record && !record.revokeRequested && record.exportFrame?.viewId === viewId
+    ? record.exportFrame.exportFrameToken : null
+}
+
+export function invalidateRenderedExportToken(source: string | null | undefined): void {
+  const record = source && renderedImageObjectUrlRecords.get(source)
+  if (record) delete record.exportFrame
+}
+
+export function bindRenderedExportOverlays(
+  source: string, viewId: string, viewportKey: string,
+  overlays: Pick<PresentedExportFrame, 'cornerInfo' | 'annotations' | 'measurements'>
+): PresentedExportFrame | undefined {
+  const record = renderedImageObjectUrlRecords.get(source)
+  const wire = record?.exportFrame
+  if (!wire || record?.revokeRequested || wire.viewId !== viewId) return
+  // Keep the first resolved pane metadata for the lifetime of these pixels, including 4D cache revisits.
+  wire.presentation ??= { viewportKey, frame: copyExportFrame({
+    ...overlays, exportFrameToken: wire.exportFrameToken, cornerInfoFrameToken: wire.exportFrameToken
+  }) }
+  return wire.presentation.viewportKey === viewportKey ? wire.presentation.frame : undefined
+}
 
 export function isRenderedImageObjectUrl(imageSrc: string | null | undefined): imageSrc is string {
   return Boolean(imageSrc?.startsWith('blob:'))
@@ -62,9 +93,13 @@ export function createRenderedImageUrlRegistry(options: RenderedImageUrlRegistry
     }
   }
 
-  function create(imageBinary: ArrayBuffer | Uint8Array, mimeType: string): string {
+  function create(imageBinary: ArrayBuffer | Uint8Array, mimeType: string, frame?: { viewId?: string; exportFrameToken?: string | null }): string {
     const imageSrc = createObjectUrl(new Blob([resolveRenderedImageBlobPart(imageBinary)], { type: mimeType }))
     markOwned(imageSrc)
+    const record = renderedImageObjectUrlRecords.get(imageSrc)
+    if (record && imageBinary.byteLength && frame?.viewId && typeof frame.exportFrameToken === 'string' && frame.exportFrameToken.trim()) {
+      record.exportFrame = { viewId: frame.viewId, exportFrameToken: frame.exportFrameToken }
+    }
     return imageSrc
   }
 

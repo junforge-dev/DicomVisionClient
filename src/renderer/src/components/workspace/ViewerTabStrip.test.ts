@@ -3,6 +3,7 @@ import { nextTick } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import ViewerTabStrip from './ViewerTabStrip.vue'
 import type { ViewerTabItem } from '../../types/viewer'
+import { createTab as createSeriesTab } from '../../composables/workspace/views/viewerWorkspaceTabs'
 
 vi.mock('../../composables/ui/useUiLocale', () => ({
   useUiLocale: () => ({
@@ -95,6 +96,55 @@ function mountTabStrip(viewerTabs: ViewerTabItem[]) {
     }
   })
 }
+
+describe('ViewerTabStrip labels', () => {
+  const source = { patientName: 'Synthetic Truth', folderPath: '', instanceCount: 2 }
+
+  it.each(['Tag', 'Stack'] as const)('distinguishes %s series only while their labels collide', async (viewType) => {
+    const [first, second] = ['Scout', 'Axial'].map((seriesDescription) =>
+      createSeriesTab({ ...source, seriesId: seriesDescription, seriesDescription }, viewType)
+    )
+    const other = createSeriesTab({ ...source, seriesId: 'other', seriesDescription: 'Other' }, 'MPR')
+    const wrapper = mountTabStrip([first!, second!, other])
+    const tabs = wrapper.findAll('[role="tab"]')
+    for (const [index, description] of ['Scout', 'Axial'].entries()) {
+      const tab = tabs[index]!
+      expect(tab.text()).toContain(description)
+      expect(tab.attributes('title')).toContain(description)
+      expect(tab.attributes('aria-label')).toBe(tab.attributes('title'))
+      expect(tab.attributes('aria-label')).toContain('Synthetic Truth')
+      expect(tab.attributes('aria-label')?.toUpperCase()).toContain(viewType.toUpperCase())
+    }
+    expect(tabs[2]!.get('.viewer-tab-title').text()).toBe('Synthetic Truth')
+    expect(tabs[2]!.text()).not.toContain('Other')
+    await wrapper.setProps({ viewerTabs: [second!, other] })
+    expect(wrapper.get('[role="tab"]').text()).not.toContain('Axial')
+    expect(wrapper.get('.viewer-tab-title').text()).toBe('Synthetic Truth')
+  })
+
+  it('uses series numbers when PET and Stack share the same displayed type and description', () => {
+    const base = { ...source, seriesDescription: 'Axial' }
+    const ct = { ...base, seriesId: 'ct', seriesNumber: 0 }
+    const pet = { ...base, seriesId: 'pt', seriesNumber: '12' }
+    const wrapper = mountTabStrip([createSeriesTab(ct, 'Stack'), createSeriesTab(pet, 'PET')])
+    expect(wrapper.findAll('[role="tab"]').map(tab => tab.text())).toEqual([
+      expect.stringContaining('#0'), expect.stringContaining('#12')
+    ])
+  })
+
+  it('keeps identical metadata distinguishable after reorder and restore with new runtime IDs', async () => {
+    const make = (seriesId: string, seriesInstanceUid: string) =>
+      createSeriesTab({ ...source, seriesId, seriesInstanceUid, seriesDescription: 'Axial' }, 'Tag')
+    const wrapper = mountTabStrip([make('a', '1.2.10000001'), make('b', '1.2.20000001')])
+    const labels = () => wrapper.findAll('[role="tab"]').map(tab => tab.text())
+    const original = labels()
+    expect(new Set(original).size).toBe(2)
+    await wrapper.setProps({ viewerTabs: [make('c', '1.2.20000001'), make('d', '1.2.10000001')] })
+    expect(labels()).toEqual(original.reverse())
+    const noUid = mountTabStrip([createTab('source-a', 'Axial'), createTab('source-b', 'Axial')])
+    expect(new Set(noUid.findAll('[role="tab"]').map(tab => tab.text())).size).toBe(2)
+  })
+})
 
 describe('ViewerTabStrip context menu', () => {
   it('labels standalone PET 2D tabs as STACK while keeping the PET view type', () => {

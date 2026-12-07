@@ -1,8 +1,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { LOCAL_AI_TARGET } from '../../segmentation/useLocalAi'
 import { ORGAN_MASKS, useOrganMasks } from '../../segmentation/useOrganMasks'
+import { WORKSPACE_DOCUMENT, useWorkspaceDocumentAccess } from './workspaceDocumentAccess'
+import { createStackWorkspaceStaging } from './stackWorkspaceStaging'
+import { getWorkspaceId, pinWorkspaceRequest } from '../../../services/workspaceIdentity'
 import type { SliceHeader } from '../../../rendering/slice/protocol'
-import { acceptNumericMetrics, acceptSlice, applyLocalSliceOperation, getSliceViewport, releaseSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from '../../../rendering/slice/runtime'
+import { acceptNumericMetrics, acceptSlice, applyLocalSliceOperation, clientSlicesEnabled, getSliceViewport, releaseSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from '../../../rendering/slice/runtime'
 import {
   DRAG_ACTION_TYPES,
   STACK_DEFAULT_OPERATION,
@@ -13,6 +16,7 @@ import {
 import { DESKTOP_DEV_BACKEND_ORIGIN } from '@shared/appConfig'
 import type { DicomUploadProgress, LoadFolderResponse } from '../../../services/typedApi'
 import {
+  bindViewSilentlyWithAck,
   emitFourDPlaybackFps,
   emitFourDPlaybackStart,
   emitFourDPlaybackStop,
@@ -82,7 +86,7 @@ import {
   type IncomingMprViewportUpdate
 } from '../views/mprInteractionGuard'
 import { resolveLocalAiDisplayTarget, useViewerWorkspaceViews } from '../views/useViewerWorkspaceViews'
-import { MPR_VIEWPORT_KEYS } from '../views/fourDPhaseState'
+import { getFourDPhaseBackendViewIds, MPR_VIEWPORT_KEYS } from '../views/fourDPhaseState'
 import { createKeyedLatestRequestGuard, createLatestRequestGuard } from '../requests/latestRequest'
 import {
   createLayoutTemplateFromHangingProtocolRule,
@@ -97,7 +101,7 @@ import {
   resolveViewDragPreviewFeedbackMode
 } from './mprInteractionOperationScheduler'
 import { isViewerPerfDebugEnabled } from './viewerPerfDebug'
-import { applyMtfAnalysisResultToTabs, buildMtfAnalysisRequest } from './mtfAnalysisState'
+import { applyMtfAnalysisResultToTabs, buildMtfAnalysisRequest, matchesMtfPlane } from './mtfAnalysisState'
 import { parseSliceLabel } from '../slices/useKeySliceStars'
 import { resolveInitialSeriesViewType, resolvePrimaryTwoDimensionalViewType } from '../views/seriesViewSupport'
 import {
@@ -180,6 +184,7 @@ import type {
   ViewerLayoutTemplate,
   ViewTransformInfo,
   ViewerMtfItem,
+  MtfCommitPayload,
   ViewerTabItem,
   ViewUnavailableNotice,
   ViewType,
@@ -468,7 +473,62 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   const activeTab = computed(() => viewerTabs.value.find((item) => item.key === activeTabKey.value) ?? null)
   const localAiDisplayTarget = computed(() => resolveLocalAiDisplayTarget(activeTab.value, activeViewportKey.value, isViewLoading.value))
   provide(LOCAL_AI_TARGET, localAiDisplayTarget)
-  provide(ORGAN_MASKS, useOrganMasks(localAiDisplayTarget))
+  const organMasks = useOrganMasks(localAiDisplayTarget, undefined, navigateReviewPoint)
+  provide(ORGAN_MASKS, organMasks)
+  const backendOwner = () => ({ origin: backendOrigin.value, workspace: getWorkspaceId() })
+  let socketOwner: ReturnType<typeof backendOwner> | undefined
+  const socketMatchesOwner = () => socketOwner?.origin === backendOrigin.value && socketOwner.workspace === getWorkspaceId()
+  const stackStaging = createStackWorkspaceStaging({
+    owner: backendOwner, series: () => seriesList.value, tabs: () => viewerTabs.value,
+    enabled: () => clientSlicesEnabled,
+    stageSize: () => {
+      const bounds = (viewportElements.value.single ?? viewerStage.value)?.getBoundingClientRect()
+      const width = Math.round(bounds?.width ?? 0), height = Math.round(bounds?.height ?? 0)
+      return width > 0 && height > 0 ? { width, height } : null
+    },
+    bind: id => socketMatchesOwner() && connectionState.value === 'connected'
+      ? bindViewSilentlyWithAck(id) : Promise.resolve(false)
+  })
+  provide(WORKSPACE_DOCUMENT,useWorkspaceDocumentAccess({
+    captureStack: stackStaging.captureStack, stageStack: stackStaging.stageStack,
+    series:seriesList,tabs:viewerTabs,active:activeTabKey,selected:selectedSeriesId,
+    externalBusy:computed(()=>isLoadingFolder.value || isViewLoading.value),
+    scope:()=>JSON.stringify([backendOrigin.value,getWorkspaceId()]),
+    async identify(seriesIds,signal) {
+      const pinned=pinWorkspaceRequest({origin:backendOrigin.value,workspace:getWorkspaceId()},signal)
+      const {postApi}=await loadTypedApi()
+      try {
+        return (await postApi('SourceIdentitiesApiV1WorkspaceSourceIdentitiesPost',{seriesIds},{...pinned,timeout:120000})).sources
+      } catch (error) {
+        const status=(error as {response?:{status:number}} | null)?.response?.status
+        throw new Error(status===409 || status===404 ? 'workspace-changed' : status===429 ? 'workspace-busy' : 'workspace-unavailable')
+      }
+    },
+    async tags(seriesId,index,signal) {
+      const pinned=pinWorkspaceRequest({origin:backendOrigin.value,workspace:getWorkspaceId()},signal)
+      const {postApi}=await loadTypedApi()
+      try {return await postApi('GetDicomTagsApiV1DicomTagsPost',{seriesId,index},pinned)}
+      catch {throw new Error('workspace-unavailable')}
+    },
+    async locate(signal) {
+      const workspace=getWorkspaceId(), origin=backendOrigin.value
+      const valid=()=>!signal.aborted && getWorkspaceId()===workspace && backendOrigin.value===origin &&
+        !viewerTabs.value.length && !isLoadingFolder.value && !isViewLoading.value
+      const {chooseWorkspaceDirectory}=await import('../../../platform/workspaceRelink')
+      if (!valid()) throw new Error('workspace-changed')
+      let located=false
+      await chooseWorkspaceDirectory(viewerRuntime,()=>backendOrigin.value,async source=>{
+        if (!valid()) throw new Error('workspace-changed')
+        const result=await loadDicomSourceData(source,signal,undefined,{origin,workspace})
+        if (!valid()) throw new Error('workspace-changed')
+        const added=await applyLoadedDicomSeries(result,{selectLoadedSeries:false})
+        if (!added.length) throw new Error('workspace-source-missing')
+        located=true
+      },signal)
+      return located
+    },
+    resetViewport:()=>{activeViewportKey.value='single'}
+  }))
   const hasSelectedSeries = computed(() => Boolean(selectedSeriesId.value))
 
   watch(
@@ -494,7 +554,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   let observedViewerStage: HTMLElement | null = null
   let activeMprCrosshairDragLockTimer: ReturnType<typeof window.setTimeout> | null = null
   const folderLoadRequestGuard = createLatestRequestGuard()
-  const fourDPlaybackStartTokens = new Map<string, number>()
+  const fourDPlaybackStartTokens = new Map<string, symbol>()
   const FOUR_D_SHARED_MPR_OPERATION_TYPES = new Set<string>()
   const activeMprCrosshairDragLock = ref<ActiveMprCrosshairDragLock | null>(null)
   let fusionPetWindowDragOriginMax: number | null = null
@@ -597,11 +657,41 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
           suggestionZh: '请选择像素矩阵至少为 9 x 9 的源影像。',
           suggestionEn: 'Use a source image with a pixel matrix of at least 9 x 9.'
         },
+        'mtf-unstable-direct-dc': {
+          zh: '扣除背景后，有符号信号的直流分量不为正或不稳定。',
+          en: 'Signed DC is nonpositive or unstable after background subtraction.',
+          suggestionZh: '检查点源周围是否有足够背景，或切换到原拟合平面法进行比较。',
+          suggestionEn: 'Check the background around the point or compare the fitted-plane method.'
+        },
         'mtf-no-detectable-source': {
           zh: 'ROI 中没有检测到可稳定计算的点源。',
           en: 'No stable point source could be detected in the ROI.',
           suggestionZh: '请框选一个孤立的亮点或暗点，并保留足够的周围背景。',
           suggestionEn: 'Select one isolated bright or dark point source with enough surrounding background.'
+        },
+        'mtf-roi-empty': {
+          zh: '选框内没有源图像的像素中心。',
+          en: 'The selection contains no source pixel centers.',
+          suggestionZh: '请在源图像内重新框选点源。',
+          suggestionEn: 'Draw the ROI around the point source inside the image.'
+        },
+        'mtf-source-outside-selection': {
+          zh: '检测到的点源位于选框外，未生成 MTF 结果。',
+          en: 'The detected source is outside the selection. No MTF result was generated.',
+          suggestionZh: '请将点源框在区域内，并在四周留出背景。',
+          suggestionEn: 'Include the point source and leave background on all sides.'
+        },
+        'mtf-background-incomplete': {
+          zh: '源切片内没有足够的真实背景，未计算加权 MTF。',
+          en: 'Insufficient acquired background for weighted MTF.',
+          suggestionZh: '请选择四周有足够背景的点源；改变屏幕缩放不会增加源像素。',
+          suggestionEn: 'Choose a point with background on every side. Zooming does not add source pixels.'
+        },
+        'mtf-fallback-background-incomplete': {
+          zh: '检测到负旁瓣，不能用高斯拟合；源切片也缺少加权 FFT 所需的背景。',
+          en: 'Negative sidelobes preclude a Gaussian fit, and the source lacks background for the weighted FFT.',
+          suggestionZh: '请选择四周有足够真实背景的点源。',
+          suggestionEn: 'Choose an isolated point with sufficient acquired background on all sides.'
         },
         'mtf-snr-too-low': {
           zh: 'ROI 中点源的信噪比过低，无法可靠计算。',
@@ -781,6 +871,15 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
   function isFourDPlaybackLocked(tab: ViewerTabItem | null | undefined): boolean {
     return Boolean(tab?.viewType === '4D' && tab.fourDIsPlaying)
+  }
+
+  function navigateReviewPoint(operation: ViewOperationPayload): Promise<boolean> {
+    const tab = activeTab.value
+    if (tab?.viewType === '4D') {
+      if (isFourDPlaybackLocked(tab) || !Object.values(tab.viewportViewIds ?? {}).includes(operation.viewId)) return Promise.resolve(false)
+      views.invalidateFourDMprState(tab.key)
+    }
+    return emitViewOperationWithAck(operation)
   }
 
   function clearActiveMprCrosshairDragLock(): void {
@@ -2884,6 +2983,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         ? getFourDSharedMprViewIds(context.tab, context.viewportKey, context.viewId)
         : [context.viewId]
 
+    if (context.tab.viewType === '4D' && payload.opType === VIEW_OPERATION_TYPES.scroll) {
+      views.invalidateFourDMprState(context.tab.key)
+    }
     viewIds.forEach((viewId) => {
       emitScheduledViewOperation({
         ...payload,
@@ -2892,22 +2994,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     })
   }
 
-  function emitMprCrosshairStateOperation(
-    viewportKey: string,
-    payload: ViewOperationInput
-  ): void {
-    const context = getMprOperationContext(viewportKey)
-    if (!context) {
-      return
-    }
-
-    emitMprCrosshairState({
-      ...payload,
-      viewId: context.viewId
-    })
-  }
-
   function emitMeasurementOperation(payload: {
+    freeformMode?: 'smooth' | 'polygon'
     viewportKey: string
     toolType: MeasurementToolType
     phase: 'start' | 'move' | 'end'
@@ -2923,6 +3011,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
     const operationPayload: ViewOperationInput = {
       opType: VIEW_OPERATION_TYPES.measurement,
+      ...(payload.freeformMode ? {freeformMode:payload.freeformMode} : {}),
       measurementId: payload.measurementId,
       subOpType: payload.toolType,
       actionType: payload.phase,
@@ -2982,6 +3071,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       size: payload.size,
       scope: payload.scope ?? 'image',
       sliceIndex: payload.sliceIndex ?? resolveCurrentSliceIndex(tab, payload.viewportKey)
+    }
+    if ((tab.viewType === 'Stack' || tab.viewType === 'PET') && payload.actionType === 'end') {
+      stackStaging.noteAnnotation(tab.viewId)
     }
 
     if (isMprLikeViewType(tab.viewType)) {
@@ -3096,13 +3188,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
   }
 
-  async function handleMtfCommit(payload: {
-    viewportKey: string
-    points: MeasurementDraftPoint[]
-    mtfId?: string
-    scope?: DrawingScope
-    sourceSliceIndex?: number | null
-  }): Promise<void> {
+  async function handleMtfCommit(payload: MtfCommitPayload): Promise<void> {
     const tab = activeTab.value
     if (!tab || isFourDPlaybackLocked(tab) || (tab.viewType !== 'Stack' && tab.viewType !== 'PET')) {
       return
@@ -3116,14 +3202,25 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     const mtfId = payload.mtfId ?? generateMtfId()
     const tabKey = tab.key
     const analysisKey = `${tabKey}:${mtfId}`
-    const { token: analysisRevision } = mtfAnalysisRequestGuard.start(analysisKey)
     const nextSelectedMtfId = mtfId
     const sliceIndex = payload.sourceSliceIndex ?? resolveCurrentSliceIndex(tab, payload.viewportKey)
-    if (sliceIndex == null) {
+    const plane = tab.mtfPlane
+    const analysisMethod = payload.analysisMethod ?? findMtfItem(tab, mtfId)?.analysisMethod ?? (plane ? 'direct_fft' : undefined)
+    const numeric = getSliceViewport(viewId)
+    if (sliceIndex == null || (numeric?.requestedIndex != null && numeric.requestedIndex !== sliceIndex) ||
+        (payload.sourceSopInstanceUid || plane) && (!plane || plane.sopInstanceUid !== payload.sourceSopInstanceUid ||
+          plane.sliceIndex !== sliceIndex)) {
       return
     }
+    const baseline = payload.checkStability ? findMtfItem(tab, mtfId) : undefined
+    if (payload.checkStability && (!baseline?.metrics || baseline.status !== 'ready' ||
+        baseline.stabilityStatus === 'pending' || baseline.actualMethod !== 'tukey_fft' ||
+        !plane || baseline.sourceSopInstanceUid !== plane.sopInstanceUid || baseline.sliceIndex !== sliceIndex)) return
+    const { token: analysisRevision } = mtfAnalysisRequestGuard.start(analysisKey)
     const scope: DrawingScope = 'image'
-    updateTabMtfState(tabKey, (item) =>
+    if (baseline) {
+      updateTabMtfState(tabKey, item => updateMtfItemCollection(item, {...baseline, stabilityStatus:'pending'}))
+    } else updateTabMtfState(tabKey, (item) =>
       updateMtfItemCollection(
         item,
         {
@@ -3131,6 +3228,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
           viewportKey: payload.viewportKey,
           points: payload.points,
           status: 'calculating',
+          analysisMethod,
+          sourceSopInstanceUid:payload.sourceSopInstanceUid,
           metrics: null,
           curve: [],
           qualityWarnings: [],
@@ -3152,11 +3251,26 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       const data = await postApi('AnalyzeMtfApiV1ViewMtfAnalyzePost', buildMtfAnalysisRequest({
         viewId,
         viewportKey: payload.viewportKey,
-        points: payload.points,
+        points: baseline?.points ?? payload.points,
+        plane,
+        analysisMethod: baseline?.analysisMethod ?? analysisMethod,
+        checkStability: payload.checkStability,
         sourceSliceIndex: sliceIndex
       }))
 
       if (!mtfAnalysisRequestGuard.isCurrent(analysisKey, analysisRevision)) {
+        return
+      }
+      if (baseline?.metrics) {
+        const rows = data.metrics.sensitivity
+        const sameBaseline = data.actualMethod === baseline.actualMethod && data.analysisMethod === baseline.analysisMethod &&
+          (['mtf50W','mtf10W','mtf50H','mtf10H','sampleCount','unit'] as const).every(k => baseline.metrics![k] === data.metrics[k])
+        if (!sameBaseline || rows?.map(r=>r.variant).join(',') !== 'baseline110,window90,window100,background55') {
+          throw new Error('MTF comparison does not match the source measurement')
+        }
+        viewerTabs.value = applyMtfAnalysisResultToTabs(viewerTabs.value, tabKey, mtfId, item =>
+          updateMtfItemCollection(item, {...baseline, stabilityStatus:undefined, metrics:{...baseline.metrics!, sensitivity:rows}}))
+        mtfAnalysisRequestGuard.finish(analysisKey, analysisRevision)
         return
       }
       viewerTabs.value = applyMtfAnalysisResultToTabs(viewerTabs.value, tabKey, mtfId, (item) =>
@@ -3165,10 +3279,15 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
           {
             mtfId,
             viewportKey: data.viewportKey,
-            points: data.points,
+            points: plane ? payload.points : data.points,
+            sourceSopInstanceUid:payload.sourceSopInstanceUid,
             status: 'ready',
             metrics: data.metrics as MtfMetrics,
             curve: data.curve as MtfCurvePoint[],
+            curveW: data.curveW,
+            analysisMethod: data.analysisMethod,
+            actualMethod: data.actualMethod,
+            curveH: data.curveH,
             qualityWarnings: (data.qualityWarnings ?? []) as MtfQualityWarning[],
             errorCode: null,
             errorMessage: null,
@@ -3187,6 +3306,12 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if (!mtfAnalysisRequestGuard.isCurrent(analysisKey, analysisRevision)) {
         return
       }
+      if (baseline) {
+        viewerTabs.value = applyMtfAnalysisResultToTabs(viewerTabs.value, tabKey, mtfId, item =>
+          updateMtfItemCollection(item, {...baseline, stabilityStatus:'failed'}))
+        mtfAnalysisRequestGuard.finish(analysisKey, analysisRevision)
+        return
+      }
       const analysisError = resolveMtfAnalysisError(error)
 
       viewerTabs.value = applyMtfAnalysisResultToTabs(viewerTabs.value, tabKey, mtfId, (item) =>
@@ -3197,6 +3322,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
             viewportKey: payload.viewportKey,
             points: payload.points,
             status: 'error',
+            analysisMethod,
+            sourceSopInstanceUid:payload.sourceSopInstanceUid,
             metrics: null,
             curve: [],
             qualityWarnings: [],
@@ -3268,23 +3395,20 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
   }
 
-  function nextFourDPlaybackStartToken(tabKey: string): number {
-    const token = (fourDPlaybackStartTokens.get(tabKey) ?? 0) + 1
-    fourDPlaybackStartTokens.set(tabKey, token)
-    return token
-  }
-
   async function startFourDPlaybackAfterPreload(tabKey: string): Promise<void> {
-    const token = nextFourDPlaybackStartToken(tabKey)
+    const token = Symbol()
+    fourDPlaybackStartTokens.set(tabKey, token)
     try {
       await views.preloadFourDPhases(tabKey)
     } catch (error) {
+      if (fourDPlaybackStartTokens.get(tabKey) === token) fourDPlaybackStartTokens.delete(tabKey)
       console.error(error)
       return
     }
     if (fourDPlaybackStartTokens.get(tabKey) !== token) {
       return
     }
+    fourDPlaybackStartTokens.delete(tabKey)
 
     const refreshedTab = findFourDTab(tabKey)
     if (!refreshedTab || refreshedTab.fourDIsPlaying) {
@@ -3308,7 +3432,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       void startFourDPlaybackAfterPreload(payload.tabKey)
       return
     }
-    nextFourDPlaybackStartToken(payload.tabKey)
+    fourDPlaybackStartTokens.delete(payload.tabKey)
     emitFourDPlaybackStop({ tabKey: payload.tabKey })
   }
 
@@ -3373,7 +3497,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     const sourceItem = findMtfItem(tab, payload?.mtfId ?? tab.mtfState.selectedMtfId ?? null)
-    if (!sourceItem) {
+    if (!sourceItem || !matchesMtfPlane(sourceItem,tab.mtfPlane)) {
       return false
     }
 
@@ -3391,6 +3515,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       viewportKey: sourceItem.viewportKey,
       points: copiedPoints,
       mtfId: generateMtfId(),
+      sourceSliceIndex:sourceItem.sliceIndex,
+      analysisMethod:sourceItem.analysisMethod,
+      sourceSopInstanceUid:sourceItem.sourceSopInstanceUid,
       scope: sourceItem.scope ?? 'image'
     })
 
@@ -3483,22 +3610,33 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       viewUnavailableNotice.value = notice
     },
     onBeforeCloseTab: (tab) => {
+      const handledBackendViewIds = new Set<string>()
       if (tab.viewType === '4D') {
+        fourDPlaybackStartTokens.delete(tab.key)
         emitFourDPlaybackStop({ tabKey: tab.key })
       }
       const closingViewIds = new Set([
         tab.viewId,
         ...Object.values(tab.compareViewIds ?? {}),
         ...Object.values(tab.viewportViewIds ?? {}),
+        ...getFourDPhaseBackendViewIds(tab),
         ...Object.values(tab.fusionViewIds ?? {}),
         ...(tab.layoutSlots ?? []).map((slot) => slot.viewId)
       ])
       closingViewIds.forEach((viewId) => {
         if (viewId) {
           clearHoverSample(viewId)
-          releaseSliceViewport(viewId)
+          const dispose = stackStaging.disposer(viewId)
+          if (dispose && tab.viewId === viewId) {
+            handledBackendViewIds.add(viewId)
+            void dispose().catch(error => console.error('Workspace view release failed', error))
+          } else {
+            stackStaging.forget(viewId)
+            releaseSliceViewport(viewId)
+          }
         }
       })
+      return handledBackendViewIds
     },
     selectedSeries,
     selectedSeriesId,
@@ -3750,11 +3888,22 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
   function handleSliceResult(header: SliceHeader, binary: ArrayBuffer | Uint8Array): void {
     if (!views.findTabByViewId(header.viewId)) return
-    try { acceptSlice(header, binary) } catch (error) { handleImageError({ message: String(error) }) }
+    try {
+      const view = acceptSlice(header, binary)
+      if (view && socketMatchesOwner()) stackStaging.observeFrame(header)
+    } catch (error) { handleImageError({ message: String(error) }) }
   }
   const unsubscribeSlices = subscribeSlices(view => {
     const tab = views.findTabByViewId(view.frame.header.viewId)
-    if (tab) views.updateTabImage(tab.key, slicePresentation(view), new Uint8Array(), {}, view.source)
+    if (!tab) return
+    const resetWindow = tab.viewType === 'PET' && stackStaging.disposer(tab.viewId) ? tab.initialWindowInfo : null
+    views.updateTabImage(tab.key, slicePresentation(view), new Uint8Array(), {}, view.source)
+    if (resetWindow) {
+      // The PET reducer treats its incoming VOI as initial, even on a resize.
+      // Keep the source reset preset separate from the restored display.
+      const updated = views.findTabByViewId(tab.viewId)
+      if (updated) updated.initialWindowInfo = resetWindow
+    }
   })
   onBeforeUnmount(unsubscribeSlices)
   const unsubscribeSliceErrors = subscribeSliceErrors(handleImageError)
@@ -4117,6 +4266,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     hasStartedBackendConnection = true
+    socketOwner = backendOwner()
     connectBackend()
   }
 
@@ -4312,6 +4462,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if (isMprVolumeViewport(tab, viewportKey)) {
         return
       }
+      if (!organMasks.beginBrushScroll(viewId)) return
       emitMprViewOperation(viewportKey, {
         opType: VIEW_OPERATION_TYPES.scroll,
         delta: scroll
@@ -5310,10 +5461,16 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   }
 
   function handleMprCrosshair(payload: MprCrosshairInteractionPayload): void {
-    const tab = activeTab.value
+    const context = getMprOperationContext(payload.viewportKey)
+    if (!context) return
+    // Start only establishes the drag anchor. Both move and end can change the shared pose.
+    if (context.tab.viewType === '4D' && payload.phase !== DRAG_ACTION_TYPES.start) {
+      views.invalidateFourDMprState(context.tab.key)
+    }
     refreshActiveMprCrosshairDragLock(payload)
     applyOptimisticMprCrosshair(payload)
-    emitMprCrosshairStateOperation(payload.viewportKey, {
+    emitMprCrosshairState({
+      viewId: context.viewId,
       opType: payload.mode === 'rotate' ? VIEW_OPERATION_TYPES.mprOblique : VIEW_OPERATION_TYPES.crosshair,
       actionType: payload.phase,
       x: payload.x,
@@ -5325,9 +5482,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       interactionId: payload.interactionId,
       line: payload.line
     })
-    if (tab?.viewType === '4D' && !isFourDPlaybackLocked(tab) && payload.phase === DRAG_ACTION_TYPES.end) {
-      views.invalidateFourDMprState(tab.key)
-    }
   }
 
   function resolveCurrentSliceIndex(tab: ViewerTabItem, viewportKey: string): number | null {
@@ -5874,15 +6028,17 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   async function loadDicomSourceData(
     source: DicomLoadSource,
     signal: AbortSignal,
-    onUploadProgress?: (progress: DicomUploadProgress) => void
+    onUploadProgress?: (progress: DicomUploadProgress) => void,
+    pinned?: {origin:string;workspace:string}
   ) {
     const { postApi, postDicomUpload } = await loadTypedApi()
+    const config=pinned ? pinWorkspaceRequest(pinned,signal) : {signal}
     if (source.kind === 'server-sample') {
       return postApi('LoadSampleFolderApiV1DicomLoadSamplePost', undefined, { signal })
     }
 
     if (source.kind === 'files') {
-      return postDicomUpload(source.files, { signal }, onUploadProgress)
+      return postDicomUpload(source.files, config, onUploadProgress)
     }
 
     return postApi(
@@ -5890,9 +6046,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       {
         folderPath: source.path
       },
-      {
-        signal
-      }
+      config
     )
   }
 
@@ -5953,6 +6107,12 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   })
 
   onBeforeUnmount(() => {
+    fourDPlaybackStartTokens.clear()
+    void stackStaging.disposeAll().then(results => {
+      for (const result of results) {
+        if (result.status === 'rejected') console.error('Workspace view release failed', result.reason)
+      }
+    })
     if (trackpadZoomSession?.timeout != null) {
       window.clearTimeout(trackpadZoomSession.timeout)
     }

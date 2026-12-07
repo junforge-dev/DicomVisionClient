@@ -51,6 +51,8 @@ export interface SettingsCopy {
   qaWaterUniformityDesc: string
   qaWaterNoise: string
   qaWaterNoiseDesc: string
+  qaWaterAir: string
+  qaWaterAirDesc: string
   qaWaterSelectedCount: (count: number) => string
   exportTitle: string
   exportDesc: string
@@ -150,6 +152,7 @@ export interface WorkspaceExportCopy {
   exportComplete: string
   exportFailed: string
   exportFailedMessage: string
+  exportFailureDetails?: ReadonlyMap<string, string>
   exportName: string
   exportNotCompleted: string
   invalidFileName: string
@@ -231,6 +234,7 @@ export interface OverlayCopy {
   copyAnnotation: string
   deleteAnnotation: string
   copyMeasurement: string
+  perimeter: string
   deleteMeasurement: string
   mtfMetric: string
   mtfDrawRoi: string
@@ -423,12 +427,14 @@ export const uiMessages = {
       qaTitle: 'QA 质控',
       qaDesc: '配置质控工具的默认结果项。MTF 作为空间分辨率任务，水模 QA 会自动识别并生成所选指标。',
       qaWaterPhantomTitle: '水模 QA 结果项',
-      qaWaterPhantomDesc: '选择水模 QA 自动分析后需要生成的结果。可同时包含准确性、均匀性和图像噪声。',
+      qaWaterPhantomDesc: '选择水模 QA 需要测量的指标。',
       qaWaterAccuracy: '准确性',
       qaWaterAccuracyDesc: '中心 ROI 的水 CT 值与目标 0 HU 的偏差。',
       qaWaterUniformity: '均匀性',
       qaWaterUniformityDesc: '中心与周边 ROI 的 CT 值一致性。',
       qaWaterNoise: '图像噪声',
+      qaWaterAir: '水模外部空气',
+      qaWaterAirDesc: '在原始 CT 切片的水模外寻找直径 20 mm 的空气 ROI，测量均值和标准差。',
       qaWaterNoiseDesc: '水模 ROI 内 HU 标准差等噪声指标。',
       qaWaterSelectedCount: (count: number) => `已启用 ${count} 项`,
       exportTitle: '导出设置',
@@ -527,6 +533,15 @@ export const uiMessages = {
       exportComplete: '导出完成',
       exportFailed: '导出失败',
       exportFailedMessage: '导出失败，请检查后端连接和导出目录权限。',
+      exportFailureDetails: new Map([
+        ['export-frame-unavailable', '无法确认当前图像与所选图层属于同一帧。请等视口更新完毕后重试。'],
+        ['The image does not match the requested PNG size. Update the server or select Current size.', '图像与指定的 PNG 尺寸不符。请更新服务端，或选择“当前尺寸”。'],
+        ['The server did not confirm PNG guides. Update the server or disable directions and scale for export.', '服务端未确认 PNG 方向标记和比例尺。请更新服务端，或在导出设置中关闭这两个图层。'],
+        ['Another large PNG is being resized; retry shortly', '另一张大尺寸 PNG 正在处理，请稍后重试。'],
+        ['MPR SR requires a valid FrameOfReferenceUID on every source slice.', '源切片缺少有效的参考坐标系 UID，无法导出患者坐标 SR。'],
+        ['MPR SR cannot combine source slices with different FrameOfReferenceUID values.', '源切片的参考坐标系不一致，无法导出患者坐标 SR。'],
+        ['MPR SR sampling geometry does not match the registered FrameOfReferenceUID.', '当前采样平面的参考坐标系与已导入影像不匹配，无法导出患者坐标 SR。']
+      ]),
       exportName: '文件名称',
       exportNotCompleted: '导出未完成',
       invalidFileName: '请输入有效的导出文件名。',
@@ -606,6 +621,7 @@ export const uiMessages = {
       copyAnnotation: '复制标注',
       deleteAnnotation: '删除标注',
       copyMeasurement: '复制测量',
+      perimeter: '周长',
       deleteMeasurement: '删除测量',
       mtfMetric: 'MTF 指标',
       mtfDrawRoi: '绘制 ROI',
@@ -794,12 +810,14 @@ export const uiMessages = {
       qaTitle: 'QA Tools',
       qaDesc: 'Configure default result outputs for QA tools. MTF remains the spatial-resolution task; Water Phantom QA auto-detects and reports the selected metrics.',
       qaWaterPhantomTitle: 'Water Phantom QA Metrics',
-      qaWaterPhantomDesc: 'Choose which metrics the automatic water phantom QA result should include. Accuracy, uniformity, and image noise can be enabled together.',
+      qaWaterPhantomDesc: 'Choose which water phantom QA metrics to measure.',
       qaWaterAccuracy: 'Accuracy',
       qaWaterAccuracyDesc: 'Center ROI water CT number deviation from the 0 HU target.',
       qaWaterUniformity: 'Uniformity',
       qaWaterUniformityDesc: 'CT number consistency between the center and peripheral ROIs.',
       qaWaterNoise: 'Image Noise',
+      qaWaterAir: 'External air',
+      qaWaterAirDesc: 'Measure mean and standard deviation in a 20 mm air ROI outside the phantom on the source CT slice.',
       qaWaterNoiseDesc: 'Noise metrics such as HU standard deviation inside water phantom ROIs.',
       qaWaterSelectedCount: (count: number) => `${count} enabled`,
       exportTitle: 'Export Settings',
@@ -898,6 +916,9 @@ export const uiMessages = {
       exportComplete: 'Export Complete',
       exportFailed: 'Export Failed',
       exportFailedMessage: 'Export failed. Check the backend connection and export directory permissions.',
+      exportFailureDetails: new Map([
+        ['export-frame-unavailable', 'Cannot confirm that the image and selected overlays belong to the same frame. Let the viewport finish updating, then retry.']
+      ]),
       exportName: 'File name',
       exportNotCompleted: 'Export Not Completed',
       invalidFileName: 'Enter a valid export file name.',
@@ -977,6 +998,7 @@ export const uiMessages = {
       copyAnnotation: 'Copy annotation',
       deleteAnnotation: 'Delete annotation',
       copyMeasurement: 'Copy measurement',
+      perimeter: 'Perimeter',
       deleteMeasurement: 'Delete measurement',
       mtfMetric: 'MTF Metric',
       mtfDrawRoi: 'Draw ROI',

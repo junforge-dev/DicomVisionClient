@@ -1,0 +1,45 @@
+import { expect, test } from '@playwright/test'
+import { observeAiRequests, openLocalAiSettings } from './local-ai-settings'
+
+test('CT AI is opt-in; changing and restoring the preference does not request AI', async ({page,isMobile}, info) => {
+  const requests = observeAiRequests(page)
+  await page.goto(isMobile ? '/m' : '/')
+  if (!isMobile) await page.locator('.app-initial-locale').getByRole('button', {name:/简体中文/}).click()
+  const open = async () => {
+    if (!isMobile) return openLocalAiSettings(page)
+    await page.getByTestId('mobile-settings-button').tap()
+    await page.getByTestId('mobile-settings-nav-ai').tap()
+    return page.getByTestId('local-ai-settings')
+  }
+  const panel = await open()
+  const enabled = panel.getByTestId('ct-ai-enabled')
+  const probe = panel.getByTestId('nodules-probe')
+  await expect(enabled).not.toBeChecked()
+  await expect(probe).toBeDisabled()
+  await expect(panel.getByTestId('ai-probe')).toBeDisabled()
+  await expect(panel.getByTestId('radiomics-probe')).toBeEnabled()
+  expect(requests).toEqual([])
+
+  if (isMobile) await enabled.tap()
+  else await enabled.check()
+  await expect(probe).toBeEnabled()
+  if (isMobile) await page.getByTestId('mobile-settings-close').tap()
+  else await page.getByRole('button',{name:'关闭设置'}).click()
+  await open()
+  expect(requests).toEqual([])
+  await page.reload()
+  await open()
+  await expect(enabled).toBeChecked()
+  await expect(probe).toBeEnabled()
+  expect(requests).toEqual([])
+
+  if (isMobile) await enabled.tap()
+  else await enabled.uncheck()
+  await expect(enabled).not.toBeChecked()
+  await page.reload()
+  await open()
+  await expect(enabled).not.toBeChecked()
+  await expect(probe).toBeDisabled()
+  await panel.screenshot({path:info.outputPath('ct-ai-off-restored.png')})
+  expect(requests).toEqual([])
+})

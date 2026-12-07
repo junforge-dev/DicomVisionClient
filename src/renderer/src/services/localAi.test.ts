@@ -4,16 +4,65 @@ const token = 'a1'.repeat(32)
 const origin = 'http://127.0.0.1:8100'
 const ready = { config_generation: 7, engine_version: '2.18.0', devices: ['cpu'], organs: ['liver'], model_ready: true, reason: null }
 
-async function setup() {
+async function setup(optIn = true) {
+  const preference = await import('../composables/ui/ctAiPreference')
+  if (optIn) preference.setCtAiEnabled(true)
   const base = await import('./apiBase')
   base.setApiBaseURL(origin + '/api/v1')
   const ai = await import('./localAi')
-  return { base, ai }
+  return { base, ai, preference }
 }
 
 describe('local AI HTTP credential isolation', () => {
   beforeEach(() => { vi.resetModules(); localStorage.clear(); sessionStorage.clear() })
   afterEach(() => { vi.unstubAllGlobals() })
+
+  it('sends no new inference or model probes while CT AI is off, even with valid credentials', async () => {
+    const { ai, preference } = await setup(false)
+    ai.setLocalAiSessionAccess(token)
+    const fetcher = vi.fn(async (_url: string) => Response.json({}))
+    vi.stubGlobal('fetch', fetcher)
+    expect(preference.ctAiEnabled.value).toBe(false)
+    for (const call of [() => ai.probeLocalAi(), () => ai.probeNodules(),
+      () => ai.localAiApi.start({} as never), () => ai.organMaskApi.nodules({} as never)]) {
+      await expect(call()).rejects.toThrow('ct-ai-disabled')
+    }
+    expect(fetcher).not.toHaveBeenCalled()
+    await ai.localAiApi.cancel('job')
+    await ai.probeRadiomics()
+    await ai.organMaskApi.candidateMask({} as never)
+    expect(fetcher.mock.calls).toHaveLength(3)
+  })
+
+  it.each(['detector','probe','totalProbe'] as const)('aborts %s and rejects late results across disable and re-enable', async kind => {
+    const { ai, preference } = await setup()
+    ai.setLocalAiSessionAccess(token)
+    let finish!: (value: Response) => void
+    const fetcher = vi.fn((_url: string, _init: RequestInit) => new Promise<Response>(resolve => { finish = resolve }))
+    vi.stubGlobal('fetch', fetcher)
+    const pending = kind === 'probe' ? ai.probeNodules() : kind === 'totalProbe' ? ai.probeLocalAi() : ai.organMaskApi.nodules({} as never)
+    const signal = fetcher.mock.calls[0][1].signal
+    expect(signal?.aborted).toBe(false)
+    preference.setCtAiEnabled(false); preference.setCtAiEnabled(true)
+    expect(signal?.aborted).toBe(true)
+    finish(Response.json({detail:'local_ai_access_denied'}, {status:403}))
+    await expect(pending).rejects.toThrow('ct-ai-disabled')
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(ready)))
+    expect(await ai.getLocalAiCapabilities()).toEqual(ready)
+  })
+
+  it('rejects malformed detector metadata without affecting segmentation readiness', async () => {
+    const { ai } = await setup(); ai.setLocalAiSessionAccess(token)
+    const revision = ai.localAiApi.readiness!.value
+    const report = { model: 'lung_nodule_ct_detection', bundle_version: '0.6.10', torch_version: '2.4.1', monai_version: '1.4.0', devices: ['cpu'] }
+    for (const invalid of [null, { ...report, model: 'other' }, { ...report, bundle_version: '0.5' },
+      { ...report, torch_version: '/private/path' }, { ...report, devices: [] }, { ...report, devices: ['mps'] }]) {
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json(invalid)))
+      await expect(ai.probeNodules()).rejects.toThrow('nodule-invalid-result')
+    }
+    expect(ai.localAiApi.readiness!.value).toBe(revision)
+  })
 
   it.each([false, true])('automatically prepares after a successful probe (refresh during probe: %s)', async refreshDuringProbe => {
     const { ai } = await setup(); ai.setLocalAiSessionAccess(token)

@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { ctAiEnabled } from '../../composables/ui/ctAiPreference'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, provide, ref, useTemplateRef, watch } from 'vue'
+import { AIR_PLACEMENT } from '../../composables/qa/airPlacement'
+import { matchesMtfPlane } from '../../composables/workspace/core/mtfAnalysisState'
+import { WATER_CIRCLE } from '../../composables/qa/waterCircle'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
 import AppIcon from '../../components/AppIcon.vue'
 import {
@@ -20,6 +24,7 @@ import {
 import { useViewerWorkspace } from '../../composables/workspace/core/useViewerWorkspace'
 import { useWorkspaceViewExport } from '../../composables/workspace/export/useWorkspaceViewExport'
 import type { ViewerExportFormat } from '../../composables/workspace/export/viewExport'
+import { supportsExportOption } from '../../composables/workspace/export/viewExportFormat'
 import { VIEWER_LAYOUT_PRESETS } from '../../composables/workspace/layout/viewerLayoutTemplates'
 import { parseSliceLabel, useKeySliceStars } from '../../composables/workspace/slices/useKeySliceStars'
 import { getViewSyncEnabled, VIEW_SYNC_OPTION_CONFIGS } from '../../composables/workspace/sync/viewSyncConfig'
@@ -35,6 +40,10 @@ import {
 import { createDefaultSurfaceRenderConfig } from '../../composables/workspace/volume/surfaceRenderConfig'
 import { useWorkspaceAnnotations } from '../../composables/workspace/overlays/useWorkspaceAnnotations'
 import { useWorkspaceQaWaterAnalysis } from '../../composables/workspace/overlays/useWorkspaceQaWaterAnalysis'
+import { EXTERNAL_AIR_OPERATION, isPhantomQaOperation } from '../../composables/qa/qaOperations'
+import { provideRampQa, RAMP_OPERATION } from '../../composables/qa/useRampQa'
+import { provideSingleCtActivity } from '../../composables/segmentation/singleCtActivity'
+import RampQaPanel from '../../components/workspace/results/RampQaPanel.vue'
 import { isPetSeries, isSeriesViewSupported, resolveInitialSeriesViewType } from '../../composables/workspace/views/seriesViewSupport'
 import {
   COMPARE_STACK_SOURCE_PANE_KEY,
@@ -64,6 +73,7 @@ const MtfCurveDialog = defineAsyncComponent(() => import('../../components/viewe
 const SurfaceRenderConfigPanel = defineAsyncComponent(() => import('../../components/workspace/SurfaceRenderConfigPanel.vue'))
 const VolumeRenderConfigPanel = defineAsyncComponent(() => import('../../components/workspace/VolumeRenderConfigPanel.vue'))
 const WorkspaceExportNameDialog = defineAsyncComponent(() => import('../../components/workspace/export/WorkspaceExportNameDialog.vue'))
+const WorkspacePngPreviewDialog = defineAsyncComponent(() => import('../../components/workspace/export/WorkspacePngPreviewDialog.vue'))
 const WorkspaceExportNotice = defineAsyncComponent(() => import('../../components/workspace/export/WorkspaceExportNotice.vue'))
 const MobileCompareStackViewport = defineAsyncComponent(() => import('./MobileCompareStackViewport.vue'))
 const MobileMprViewport = defineAsyncComponent(() => import('./MobileMprViewport.vue'))
@@ -75,6 +85,7 @@ const PacsBrowserDialog = defineAsyncComponent(() => import('../../components/si
 const MprSegmentationPanel = defineAsyncComponent(() => import('../../components/workspace/MprSegmentationPanel.vue'))
 const OrganMaskPanel = defineAsyncComponent(() => import('../../components/workspace/segmentation/OrganMaskPanel.vue'))
 const MobileLocalAiDialog = defineAsyncComponent(() => import('./MobileLocalAiDialog.vue'))
+const RenalReviewFileDialog = defineAsyncComponent(() => import('../../components/workspace/segmentation/RenalReviewFileDialog.vue'))
 
 let typedApiModulePromise: Promise<typeof import('../../services/typedApi')> | null = null
 
@@ -199,16 +210,21 @@ const SURFACE_PRESET_OPTIONS = [
   { value: 'surfacePreset:highDensity', icon: 'volume-preset-mip', label: 'High Density / Metal' }
 ]
 
-const MOBILE_EXPORT_OPTIONS: Array<{ value: ViewerExportFormat; icon: string; zh: string; en: string; detailZh: string; detailEn: string }> = [
+const MOBILE_EXPORT_OPTIONS: Array<{ value: ViewerExportFormat; preview?: true; icon: string; zh: string; en: string; detailZh: string; detailEn: string }> = [
   { value: 'png', icon: 'export', zh: 'PNG', en: 'PNG', detailZh: '导出当前视图截图', detailEn: 'Export current view snapshot' },
+  { value: 'png', preview: true, icon: 'export', zh: '预览 PNG', en: 'Preview PNG', detailZh: '保存前查看截图', detailEn: 'Review the snapshot before saving' },
   { value: 'dicom', icon: 'export', zh: 'DICOM', en: 'DICOM', detailZh: '导出当前 DICOM 图像', detailEn: 'Export current DICOM image' },
   { value: 'dicom-sr', icon: 'export', zh: 'DICOM SR', en: 'DICOM SR', detailZh: '导出结构化测量报告', detailEn: 'Export structured measurement report' },
+  { value: 'measurement-csv', icon:'export', zh:'当前切片测量 CSV', en:'Current slice measurements (CSV)', detailZh:'导出测量值与单位', detailEn:'Export measurement values and units' },
   { value: 'dicom-gsps', icon: 'export', zh: 'DICOM GSPS', en: 'DICOM GSPS', detailZh: '导出标注和测量叠加', detailEn: 'Export annotation and measurement overlay' }
 ]
 
+const QaWaterResultPanelContent = defineAsyncComponent(() => import('../../components/workspace/results/QaWaterResultPanelContent.vue'))
 const MOBILE_QA_TOOLS = [
   { value: 'qa:mtf', icon: 'mtf', zh: 'MTF', en: 'MTF', detailZh: '绘制 ROI 后生成空间分辨率曲线', detailEn: 'Draw an ROI to generate a spatial resolution curve' },
-  { value: 'qa:water-phantom', icon: 'qa', zh: '水模 QA', en: 'Water QA', detailZh: '自动识别水模并显示质控指标', detailEn: 'Analyze the water phantom and show QA metrics' }
+  { value: 'qa:water-phantom', icon: 'qa', zh: '水模 QA', en: 'Water QA', detailZh: '自动识别水模并显示质控指标', detailEn: 'Analyze the water phantom and show QA metrics' },
+  { value: EXTERNAL_AIR_OPERATION, icon: 'qa', zh: '模体外空气', en: 'External air', detailZh: '测量有效空气区域的均值和标准差', detailEn: 'Measure external air mean and standard deviation' },
+  { value: RAMP_OPERATION, icon: 'qa', zh: '线斜坡层厚', en: 'Wire ramp thickness', detailZh: '测量单条线斜坡剖面', detailEn: 'Measure one wire-ramp profile' }
 ]
 
 const MOBILE_RESET_OPTIONS = [
@@ -343,14 +359,21 @@ const isLoadingLocal = ref(false)
 const isPacsBrowserOpen = ref(false)
 const isSettingsOpen = ref(false)
 const localAiPrepared = ref(false)
+const localAiDialog = ref<InstanceType<typeof MobileLocalAiDialog> | null>(null)
+const renalFiles = ref<InstanceType<typeof RenalReviewFileDialog> | null>(null)
 const isLocalAiOpen = ref(false)
+const batchMode = ref(false)
+provideSingleCtActivity()
 
-function openLocalAi(): void {
+function openLocalAi(batch = false): void {
+  if (!ctAiEnabled.value) return
+  batchMode.value = batch
   closeSheet()
   localAiPrepared.value = true
   isLocalAiOpen.value = true
 }
 
+watch(ctAiEnabled, enabled => { if (!enabled) isLocalAiOpen.value = false }, { flush:'sync' })
 watch(() => viewer.activeTab.value, (tab) => {
   if (!tab) {
     isLocalAiOpen.value = false
@@ -375,6 +398,7 @@ let activeSlicePlaybackTarget: MobileSlicePlaybackTarget | null = null
 const isZh = computed(() => locale.value === 'zh-CN')
 const isWebPlatform = computed(() => viewerRuntime.platform === 'web')
 const activeStackTab = computed(() => (viewer.activeTab.value?.viewType === 'Stack' ? viewer.activeTab.value : null))
+provideRampQa(activeStackTab,()=>viewer.viewerTabs?.value ?? [])
 const activePetTab = computed(() => (viewer.activeTab.value?.viewType === 'PET' ? viewer.activeTab.value : null))
 const activeStackLikeTab = computed(() => activeStackTab.value ?? activePetTab.value)
 const activeCompareTab = computed(() => (viewer.activeTab.value?.viewType === 'CompareStack' ? viewer.activeTab.value : null))
@@ -1300,10 +1324,7 @@ const activeSurfaceRenderConfig = computed(() => {
   return activeVolumeTab.value?.surfaceRenderConfig ?? createDefaultSurfaceRenderConfig()
 })
 const mobileExportOptions = computed(() =>
-  MOBILE_EXPORT_OPTIONS.filter((option) =>
-    !(option.value === 'dicom-sr' || option.value === 'dicom-gsps') ||
-    (activeImageTab.value?.viewType !== '3D' && activeImageTab.value?.viewType !== 'MPR')
-  )
+  MOBILE_EXPORT_OPTIONS.filter(option => supportsExportOption(option.value, activeImageTab.value, activeWorkspaceViewportKey.value))
 )
 const mobileExportSharedIcon = computed(() => {
   const icons = new Set(mobileExportOptions.value.map((option) => option.icon).filter(Boolean))
@@ -1357,10 +1378,25 @@ const {
   setActiveViewport: viewer.setActiveViewportKey
 })
 
-const { qaWaterAnalysis } = useWorkspaceQaWaterAnalysis({
+const { qaWaterAnalysis, airPlacement, waterGeometry, waterCircle } = useWorkspaceQaWaterAnalysis({
   activeOperation: viewer.activeOperation,
   activeTab: viewer.activeTab,
   qaWaterMetrics
+})
+provide(AIR_PLACEMENT, airPlacement)
+provide(WATER_CIRCLE, waterCircle)
+let returnToAirSource: string | undefined
+watch(airPlacement.armed, armed => {
+  if (armed) {
+    returnToAirSource = qaWaterAnalysis.value?.source
+    dismissSheet()
+  } else if (!airPlacement.busy.value) returnToAirSource = undefined
+})
+watch(airPlacement.busy, (busy, previous) => {
+  if (previous && !busy) {
+    if (returnToAirSource && returnToAirSource === qaWaterAnalysis.value?.source && airPlacement.available.value) openFocusedSheet('qa')
+    returnToAirSource = undefined
+  }
 })
 
 const isLocalAiEditing = computed(() =>
@@ -1373,7 +1409,7 @@ function getCommittedMeasurements(viewportKey: string): MeasurementOverlay[] {
   if (!tab) {
     return []
   }
-  if (tab.viewType === 'CompareStack' || tab.viewType === 'MPR' || tab.viewType === '4D') {
+  if (tab.viewType === 'CompareStack' || tab.viewType === 'MPR' || tab.viewType === '4D' || tab.viewType === 'PETCTFusion') {
     return tab.viewportMeasurements?.[viewportKey] ?? []
   }
   return tab.measurements ?? []
@@ -1383,18 +1419,11 @@ function getExportMeasurements(viewportKey: string): MeasurementOverlay[] {
   return getCommittedMeasurements(viewportKey).map((measurement) => filterMeasurementOverlayByPreferences(measurement, roiStatOptions.value))
 }
 
-function getCornerInfoForExport(tab: ViewerTabItem, viewportKey: string) {
-  if (tab.viewType === 'CompareStack') {
-    return tab.compareCornerInfos?.[viewportKey as CompareStackPaneKey] ?? tab.cornerInfo
-  }
-  if (tab.viewType === 'MPR' || tab.viewType === '4D') {
-    return tab.viewportCornerInfos?.[viewportKey as MprViewportKey] ?? tab.cornerInfo
-  }
-  return tab.cornerInfo
-}
-
 const {
   cancelExportNameDialog,
+  pngPreview,
+  cancelPngPreview,
+  confirmPngPreview,
   cleanupExportUi,
   confirmExportNameDialog,
   exportNameDialogFormat,
@@ -1410,7 +1439,6 @@ const {
   activeViewportKey: activeWorkspaceViewportKey,
   exportNameInputRef,
   getAnnotations,
-  getCornerInfoForExport,
   getExportMeasurements,
   workspaceExportCopy
 })
@@ -2572,17 +2600,23 @@ function applyResetOption(value: string, options: { keepSheetOpen?: boolean } = 
 
 function applyQaTool(value: string): void {
   viewer.setActiveOperation(`${STACK_OPERATION_PREFIX}${value}`)
+  if (isPhantomQaOperation(value)) {
+    openFocusedSheet('qa')
+    return
+  }
   dismissSheet()
 }
 
-function exportActiveView(format: ViewerExportFormat): void {
-  void handleExportCurrentView(format, activeWorkspaceViewportKey.value)
+function exportActiveView(format: ViewerExportFormat, preview?: boolean): void {
+  if (preview) void handleExportCurrentView(format, activeWorkspaceViewportKey.value, true)
+  else void handleExportCurrentView(format, activeWorkspaceViewportKey.value)
   dismissSheet()
 }
 
 function getViewportMtfItems(viewportKey: string): ViewerMtfItem[] {
   const draft = viewer.activeTab.value?.mtfState?.items ?? []
-  return draft.filter((item) => item.viewportKey === viewportKey)
+  const plane = viewer.activeTab.value?.mtfPlane
+  return draft.filter((item) => item.viewportKey === viewportKey && matchesMtfPlane(item, plane))
 }
 
 function handleSelectMtf(payload: { mtfId: string | null }): void {
@@ -2590,7 +2624,8 @@ function handleSelectMtf(payload: { mtfId: string | null }): void {
 }
 
 function handleOpenMtfCurve(): void {
-  if (selectedMtfItem.value?.status === 'ready') {
+  if (selectedMtfItem.value && selectedMtfItem.value.status !== 'calculating') {
+    dismissSheet()
     isMtfCurveDialogOpen.value = true
   }
 }
@@ -3719,6 +3754,7 @@ onBeforeUnmount(() => {
         @clear-mtf="handleDeleteSelectedMtf"
         @hover-viewport-change="viewer.handleHoverViewportChange"
         @measurement-create="viewer.handleMeasurementCreate"
+        @measurement-delete="viewer.handleMeasurementDelete"
         @mtf-commit="viewer.handleMtfCommit"
         @mpr-segmentation-config-change="handleMprSegmentationConfigChange"
         @mpr-segmentation-mode-change="handleMprSegmentationModeChange"
@@ -4886,7 +4922,16 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-else-if="activeSheetKind === 'segmentation'" class="mobile-shell__segmentation-panel">
+            <button v-if="activeMprTab" type="button" data-testid="mobile-batch" :disabled="!ctAiEnabled" @click="openLocalAi(true)">
+              <AppIcon name="segmentation" :size="18" />{{ isZh ? '病灶批量分析' : 'Batch lesion analysis' }}
+            </button>
+            <button v-if="localAiDialog?.reportAvailable" type="button" data-testid="mobile-renal-report" @click="closeSheet(); localAiDialog.openReport()">
+              {{ isZh ? '肾囊肿报告' : 'Renal cyst report' }}
+            </button>
             <OrganMaskPanel v-if="activeMprTab" />
+            <button v-if="renalFiles?.available" type="button" data-testid="mobile-renal-files" @click="closeSheet(); renalFiles.show()">
+              <AppIcon name="import" :size="18"/>{{ isZh ? '肾囊肿复核文件' : 'Renal review files' }}
+            </button>
             <MprSegmentationPanel
               v-if="activeMprTab"
               embedded
@@ -4898,7 +4943,7 @@ onBeforeUnmount(() => {
               @close="closeSheet"
               @config-change="handleMprSegmentationConfigChange"
               @mode-change="handleMprSegmentationModeChange"
-              @automatic="openLocalAi"
+              @automatic="openLocalAi()"
             />
             <div v-else class="mobile-shell__empty-inline">
               {{ isZh ? '请先打开 MPR 视图。' : 'Open an MPR view first.' }}
@@ -4988,17 +5033,24 @@ onBeforeUnmount(() => {
                 <small>{{ isZh ? tool.detailZh : tool.detailEn }}</small>
               </span>
             </button>
+            <QaWaterResultPanelContent v-if="qaWaterAnalysis" :analysis="qaWaterAnalysis" :geometry="waterGeometry" />
+            <RampQaPanel v-if="activeStackTab && viewer.activeOperation.value.endsWith(RAMP_OPERATION)" />
+            <button v-if="selectedMtfItem && selectedMtfItem.status !== 'calculating' && getViewportMtfItems('single').some(item => item.mtfId === selectedMtfId)"
+              type="button" class="mobile-shell__action-row" @click="handleOpenMtfCurve">
+              <AppIcon name="mtf" :size="20" />
+              {{ isZh ? '查看 MTF 曲线' : 'View MTF curve' }}
+            </button>
           </div>
 
           <div v-else-if="activeSheetKind === 'export'" class="mobile-shell__action-list">
             <button
               v-for="option in mobileExportOptions"
-              :key="option.value"
+              :key="option.preview ? 'preview:png' : option.value"
               type="button"
               class="mobile-shell__action-row"
               :class="{ 'mobile-shell__action-row--no-leading': shouldHideMobileExportRowIcons }"
-              data-testid="mobile-export-format"
-              @click="exportActiveView(option.value)"
+              :data-testid="option.preview ? 'mobile-export-preview-png' : 'mobile-export-format'"
+              @click="exportActiveView(option.value, option.preview)"
             >
               <AppIcon
                 v-if="!shouldHideMobileExportRowIcons"
@@ -5147,8 +5199,12 @@ onBeforeUnmount(() => {
     <MtfCurveDialog
       :is-open="isMtfCurveDialogOpen"
       :mtf-item="selectedMtfItem"
+      @reanalyze="viewer.handleMtfCommit"
       @close="handleCloseMtfCurve"
     />
+
+    <WorkspacePngPreviewDialog v-if="pngPreview" :blob="pngPreview" :zh="isZh"
+      @cancel="cancelPngPreview" @confirm="confirmPngPreview" />
 
     <WorkspaceExportNameDialog
       v-if="isExportNameDialogOpen"
@@ -5170,9 +5226,14 @@ onBeforeUnmount(() => {
       @open-location="handleOpenExportLocation"
     />
 
+    <RenalReviewFileDialog v-if="viewer.activeTab.value" ref="renalFiles" :runs="localAiDialog?.exportableRenalRuns"
+      :selected-id="localAiDialog?.selectedReportId" :editing="isLocalAiEditing"/>
     <MobileLocalAiDialog
+      ref="localAiDialog"
       v-if="localAiPrepared && viewer.activeTab.value"
       :is-open="isLocalAiOpen"
+      :batch-mode="batchMode"
+      @files="renalFiles?.show()" @single="openLocalAi()" @nodules="isLocalAiOpen = false; openFocusedSheet('segmentation')"
       :editing="isLocalAiEditing"
       @close="isLocalAiOpen = false"
     />

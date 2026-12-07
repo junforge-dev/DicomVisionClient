@@ -1,17 +1,22 @@
 import { onBeforeUnmount, onMounted, type Ref } from 'vue'
 import type { ViewerTabItem } from '../../../types/viewer'
 import type { ViewerExportFormat } from '../export/viewExport'
+import type { AirPlacementControls } from '../../qa/airPlacement'
+import type { OrganMasks } from '../../segmentation/useOrganMasks'
 import {
   resolveComparePaneKey,
   resolveMprViewportKey
 } from '../views/viewerViewportTargets'
 
 export interface WorkspaceHotkeyOptions {
+  organBrush?: Pick<OrganMasks, 'brushMaskId' | 'canUndo' | 'canRedo' | 'moveHistory'> | null
+  airPlacement?: Pick<AirPlacementControls, 'canUndo' | 'canRedo' | 'undo' | 'redo'>
   activeOperation: Ref<string>
   activeTab: Ref<ViewerTabItem | null>
   activeTabKey: Ref<string>
   activeViewportKey: Ref<string>
   closeActiveTab: () => void
+  cancelMeasurementDraft: () => boolean
   copySelectedAnnotation: () => boolean
   copySelectedMeasurement: () => boolean
   copySelectedMtf: () => boolean
@@ -143,16 +148,48 @@ export function useWorkspaceHotkeys(options: WorkspaceHotkeyOptions) {
 
   function handleWorkspaceKeydown(event: KeyboardEvent): void {
     const target = event.target
-    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
+    if (event.defaultPrevented || event.isComposing ||
+        target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement ||
+        (target instanceof HTMLElement && (target.isContentEditable || target.closest('[contenteditable="true"]'))) ||
+        document.querySelector('dialog[open]')) {
       return
     }
 
     const preferMtf = isMtfOperation(options.activeOperation.value)
     const preferAnnotation = options.activeOperation.value.startsWith('stack:annotate')
 
-    if (event.key === 'Escape') {
-      if (options.finishPointSequenceMeasurement()) {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && ['y', 'z'].includes(event.key.toLowerCase())) {
+      if (event.repeat || document.querySelector('[aria-modal="true"]:not([aria-hidden="true"])')) return
+      const redo = event.key.toLowerCase() === 'y' || event.shiftKey
+      const brush = options.organBrush
+      if (brush?.brushMaskId?.value) {
+        if ((redo ? brush.canRedo : brush.canUndo).value) {
+          event.preventDefault()
+          void brush.moveHistory(redo ? 'redo' : 'undo')
+        }
+        return
+      }
+      const editor = options.airPlacement
+      if (!editor) return
+      if ((redo ? editor.canRedo : editor.canUndo).value) {
         event.preventDefault()
+        void (redo ? editor.redo() : editor.undo())
+      }
+      return
+    }
+
+    if (event.key === 'Escape' || event.key === 'Enter') {
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+          document.querySelector('[aria-modal="true"]:not([aria-hidden="true"])')) return
+      if (event.key === 'Escape') {
+        if (options.cancelMeasurementDraft()) event.preventDefault()
+        return
+      }
+      if (target instanceof Element && target.closest('button, a[href], [role="button"], [role="menuitem"]')) return
+      if (options.finishPointSequenceMeasurement()) event.preventDefault()
+      else if (options.selectedSeriesId.value) {
+        event.preventDefault()
+        options.quickPreviewSelectedSeries()
       }
       return
     }
@@ -194,12 +231,6 @@ export function useWorkspaceHotkeys(options: WorkspaceHotkeyOptions) {
     if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault()
       options.toggleSidebar()
-      return
-    }
-
-    if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey && options.selectedSeriesId.value) {
-      event.preventDefault()
-      options.quickPreviewSelectedSeries()
       return
     }
 

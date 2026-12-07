@@ -22,6 +22,7 @@ let resizeObserver: ResizeObserver | null = null
 const displayCornerInfo = computed(() =>
   applyViewportCornerInfoPreference(props.cornerInfo, viewportCornerInfoPreference.value)
 )
+defineExpose({ displayCornerInfo })
 const cornerOverlayClass = computed(() => [
   `viewer-corner-overlay--${viewportCornerInfoPreference.value.typographyPreset}`,
   {

@@ -2,6 +2,10 @@ import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import ViewerCanvasStage from './ViewerCanvasStage.vue'
+import { getPresentedExportFrame, getPresentedNumericCorners } from '../../../rendering/presentedExportFrame'
+import { acceptSlice, applyLocalSliceOperation, releaseSliceViewport } from '../../../rendering/slice/runtime'
+import * as sliceRenderer from '../../../rendering/slice/renderer'
+import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import type { CornerInfo, OrientationInfo } from '../../../types/viewer'
 import { createRenderedImageUrlRegistry } from '../../../composables/workspace/views/renderedImageUrlRegistry'
 
@@ -57,7 +61,7 @@ const overlayStubs = {
   ViewportVoiOverlay: imageFrameOverlayStub
 }
 
-function mountStage(imageSrc = 'blob:frame-1', props: Record<string, unknown> = {}) {
+function mountStage(imageSrc = 'blob:frame-1', props: Record<string, unknown> = {}, realCorners = false, guides = false) {
   return mount(ViewerCanvasStage, {
     props: {
       alt: 'Stack',
@@ -69,7 +73,8 @@ function mountStage(imageSrc = 'blob:frame-1', props: Record<string, unknown> = 
       ...props
     },
     global: {
-      stubs: overlayStubs
+      stubs: { ...overlayStubs, ...(realCorners && { ViewportCornerOverlay: false }),
+        ...(guides && { ViewportOrientationOverlay: false, ViewportScaleBarOverlay: false }) }
     }
   })
 }
@@ -117,6 +122,224 @@ afterEach(() => {
 })
 
 describe('ViewerCanvasStage layout metrics', () => {
+  it('captures only requested and proven DOM guides in the decoded image coordinate system', async () => {
+    const raf = installQueuedRaf()
+    const urls = createRenderedImageUrlRegistry({ createObjectUrl: () => 'blob:guide', revokeObjectUrl: () => {} })
+    const src = urls.create(new Uint8Array([1]), 'image/png', { viewId: 'guide', exportFrameToken: 'A' })
+    const orientation = { ...emptyOrientation, top: 'LP' }
+    const opts = { exportViewId: 'guide', orientation, scaleBar: { lengthNorm: 0.25, label: '1 cm' } }
+    const get = (directions: boolean, scale: boolean) => getPresentedExportFrame('guide', 'single', { directions, scale })
+    const stage = mountStage(src, opts, true, true)
+    const box = (el: Element, x: number, y: number, w: number, h: number) =>
+      vi.spyOn(el, 'getBoundingClientRect').mockReturnValue(new DOMRect(x,y,w,h))
+    try {
+      const stageBox = box(stage.get('[data-active-render-surface]').element, 20, 10, 200, 120)
+      const img = stage.get('img')
+      Object.defineProperties(img.element, { naturalWidth: { value: 200 }, naturalHeight: { value: 100 } })
+      const imgBox = box(img.element, 20, 10, 200, 120) // Contained pixels begin at y=20, not y=10.
+      await img.trigger('load'); raf.flush(); await nextTick()
+      const label = stage.get<HTMLElement>('.viewer-orientation-label')
+      label.element.style.cssText = 'font-size:12px;color:rgb(17,34,51)'
+      const labelBox = box(label.element, 110, 25, 20, 10)
+      const bar = stage.get<HTMLElement>('[data-png-scale-label]')
+      bar.element.style.fontSize = '11px'
+      box(bar.element, 95, 77, 50, 12)
+      const marks = stage.findAll('[data-png-scale-mark]')
+      expect(marks).toHaveLength(12)
+      marks.forEach((mark,i) => box(mark.element, i ? 94 + (i-1)*5 : 95, i ? 94 : 104, i ? 2 : 50, i ? 12 : 2))
+      const proof = get(true,true)?.pngGuides
+      expect(proof?.directions).toEqual([{ text:'LP', x:0.5, y:0.1, fontSize:0.12, color:'#112233' }])
+      expect(proof?.scale?.label).toMatchObject({ text:'1 cm', x:0.5, y:0.63, fontSize:0.11 })
+      expect(proof?.scale?.marks[0]).toMatchObject({ x:0.375, y:0.84, width:0.25, height:0.02 })
+      expect(proof?.scale?.marks).toHaveLength(12)
+      expect(proof?.scale?.marks.slice(1)).toEqual(marks.slice(1).map((_, i) => ({
+        x: (74 + i * 5) / 200, y: 0.74, width: 0.01, height: 0.12,
+        color: proof!.scale!.label.color
+      })))
+      // Backend pixel dimensions are integers; the same pane can lay out at fractional CSS pixels.
+      stageBox.mockReturnValue(new DOMRect(20,10,200.375,100))
+      imgBox.mockReturnValue(new DOMRect(20,10,200.375,100))
+      window.dispatchEvent(new Event('resize')); raf.flush(); await nextTick()
+      await stage.setProps({ scaleBar: { lengthNorm: 0.2501, label: '1 cm' } })
+      expect(get(false,true)).toBeNull() // Same rounded DOM width, but different metadata for the frozen blob.
+      expect(get(true,false)?.pngGuides?.directions).toEqual([
+        { text:'LP', x:0.4990625, y:0.2, fontSize:0.12, color:'#112233' }
+      ])
+      await stage.setProps({ scaleBar: opts.scaleBar })
+      expect(get(false,true)?.pngGuides?.scale?.marks).toHaveLength(12)
+      stageBox.mockReturnValue(new DOMRect(20,10,210,100))
+      imgBox.mockReturnValue(new DOMRect(20,10,210,100))
+      window.dispatchEvent(new Event('resize')); raf.flush(); await nextTick()
+      expect(get(false,true)).toBeNull()
+      stageBox.mockReturnValue(new DOMRect(20,10,200,120))
+      imgBox.mockReturnValue(new DOMRect(20,10,200,120))
+      window.dispatchEvent(new Event('resize')); raf.flush(); await nextTick()
+      bar.element.textContent = 'untrusted'
+      expect(get(false,true)).toBeNull()
+      expect(get(true,false)?.pngGuides).toEqual({ directions:proof!.directions })
+      stageBox.mockClear(); labelBox.mockClear()
+      expect(get(false,false)?.pngGuides).toBeUndefined()
+      expect(stageBox).not.toHaveBeenCalled(); expect(labelBox).not.toHaveBeenCalled()
+      await stage.setProps({ orientation: { ...emptyOrientation, top:'R' } })
+      expect(get(true,false)).toBeNull()
+      await stage.setProps({ orientation })
+      labelBox.mockReturnValue(new DOMRect(110, 10, 20, 9))
+      expect(get(true,false)).toBeNull() // In the letterbox; never clamp it onto the pixels.
+    } finally { stage.unmount(); urls.revokeAll() }
+  })
+  it('does not bind guides from a remounted pane to the original cached bitmap', async () => {
+    const urls = createRenderedImageUrlRegistry({ createObjectUrl: () => 'blob:cached-guides', revokeObjectUrl: () => {} })
+    const source = urls.create(new Uint8Array([1]), 'image/png', { viewId: 'cached-guides', exportFrameToken: 'A' })
+    const opts = { exportViewId: 'cached-guides', showScaleBar: false }
+    const first = mountStage(source, { ...opts, orientation: { ...emptyOrientation, left: 'R' } }, true, true)
+    await first.get('img').trigger('load')
+    first.unmount()
+    const next = mountStage(source, { ...opts, orientation: { ...emptyOrientation, volumeQuaternion: [0,0,0,1] } }, true, true)
+    try {
+      const img = next.get('img')
+      Object.defineProperties(img.element, { naturalWidth: { value: 160 }, naturalHeight: { value: 90 } })
+      vi.spyOn(img.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(8,4,160,90))
+      await img.trigger('load')
+      expect(next.find('.volume-orientation-cube-stub').exists()).toBe(true)
+      expect(getPresentedExportFrame('cached-guides','single',{ directions:true,scale:false })).toBeNull()
+      expect(getPresentedExportFrame('cached-guides','single',{ directions:false,scale:true })?.pngGuides).toEqual({})
+    } finally { next.unmount(); urls.revokeAll() }
+  })
+  it('refuses numeric guides from an old transform, stale layout, or a queued paint', async () => {
+    const id = 'guide-paint'
+    const unit = [[1,0,0,0], [0,1,0,0], [0,0,1,0], [0,0,0,1]] as const
+    const view = acceptSlice({
+      protocol:'slice-v1', byteOrder:'little', viewId:id, requestId:'', generation:0, frameId:'one', dataVersion:'1',
+      geometry:{ width:1, height:1, spacing:null, pixelToPatient:unit, patientToPixel:unit, frameOfReferenceUid:null },
+      layers:[{ key:'image', dtype:'float32', channels:1, byteOffset:0, byteLength:4, unit:null, monochrome1:false }],
+      metadata:{}
+    }, new Float32Array([1]).buffer)!
+    const raf = installQueuedRaf()
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    vi.spyOn(sliceRenderer,'drawSlice').mockReturnValue('Canvas2D')
+    const stage = mountStage(view.source, { exportViewId:id, orientation:{ top:'A', bottom:'P', left:'R', right:'L' },
+      showCornerInfo:false }, true,true)
+    const get = (directions = true, scale = false) => getPresentedNumericCorners(id,'single','one','1',{ directions,scale })
+    try {
+      const rect = new DOMRect(2,4,200,100)
+      const canvasBox = vi.spyOn(stage.get('canvas').element,'getBoundingClientRect').mockReturnValue(rect)
+      vi.spyOn(stage.get('[data-active-render-surface]').element,'getBoundingClientRect').mockReturnValue(rect)
+      stage.findAll<HTMLElement>('.viewer-orientation-label').forEach(el=>{
+        el.element.style.cssText='color:#778899;font-size:10px'
+        vi.spyOn(el.element,'getBoundingClientRect').mockReturnValue(new DOMRect(95,80,10,10))
+      })
+      expect(get()).toBeNull()
+      raf.flush(); await nextTick()
+      expect(get()?.pngGuides?.directions?.map(d=>d.text)).toEqual(['A','L','P','R'])
+      expect(get(false,true)?.pngGuides).toEqual({}) // No spacing, no fabricated ruler.
+      canvasBox.mockReturnValue(new DOMRect(2,4,180,100))
+      expect(get()).toBeNull()
+      canvasBox.mockReturnValue(rect)
+      applyLocalSliceOperation({ viewId:id, opType:'transform2d', hor_flip:true })
+      expect(get()).toBeNull()
+      raf.flush(); await nextTick()
+      expect(get()).toBeNull() // Painted flip, but the old left/right labels are still in the DOM.
+      await stage.setProps({ orientation:{ top:'A',bottom:'P',left:'L',right:'R' } })
+      expect(get()?.pngGuides?.directions?.map(d=>d.text)).toEqual(['A','R','P','L'])
+    } finally { stage.unmount(); releaseSliceViewport(id) }
+  })
+  it('exports the painted numeric pane’s visible corner lines and positions, never a pending paint', async () => {
+    const id = 'numeric-export'
+    const install = (frameId: string) => acceptSlice({
+      protocol: 'slice-v1', byteOrder: 'little', viewId: id, requestId: '', generation: 0, frameId, dataVersion: '1',
+      geometry: { width: 1, height: 1, spacing: null, pixelToPatient: null, patientToPixel: null, frameOfReferenceUid: null },
+      layers: [{ key: 'image', dtype: 'float32', channels: 1, byteOffset: 0, byteLength: 4, unit: null, monochrome1: false }],
+      metadata: {}
+    }, new Float32Array([42]).buffer)!.source
+    const raf = installQueuedRaf()
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    vi.spyOn(sliceRenderer, 'drawSlice').mockReturnValue('Canvas2D')
+    const prefs = useUiPreferences(), original = prefs.viewportCornerInfoPreference.value
+    prefs.setViewportCornerInfoPreference({ ...original, topLeft: [], topRight: ['transform2dState', 'viewportLocation'],
+      bottomLeft: [], bottomRight: [] })
+    const lines = ['Rot: 90° / Flip: H', 'Axial 3 mm']
+    const stage = mountStage(install('A'), { exportViewId: id, cornerInfo: { ...emptyCornerInfo,
+      tags: { transform2dState: [lines[0]], viewportLocation: [lines[1]] } } }, true)
+    const read = (frame = 'A') => getPresentedNumericCorners(id, 'single', frame, '1')
+    try {
+      vi.spyOn(stage.get('canvas.viewer-numeric-slice').element, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 80, 60))
+      expect(read()).toBeNull()
+      raf.flush()
+      await nextTick()
+      expect(stage.findAll('.viewer-corner-block--topRight .viewer-corner-line').map(line => line.text())).toEqual(lines)
+      expect(read()?.cornerInfo).toEqual({ ...emptyCornerInfo, topRight: lines })
+      applyLocalSliceOperation({ viewId: id, opType: 'transform2d', rotationDegrees: 90, hor_flip: true })
+      expect(read()).toBeNull()
+      raf.flush()
+      expect(read()?.cornerInfo?.topRight).toEqual(lines)
+      await stage.setProps({ showCornerInfo: false })
+      expect(read()).toEqual({ cornerInfo: null })
+      const next = install('B')
+      expect(read()).toBeNull()
+      const nextLine = 'Rot: 180° / Flip: V'
+      await stage.setProps({ imageSrc: next, showCornerInfo: true,
+        cornerInfo: { ...emptyCornerInfo, tags: { transform2dState: [nextLine] } } })
+      expect(read('B')).toBeNull()
+      raf.flush()
+      expect(read('B')).toBeNull() // Vue has not committed the new text to the overlay yet.
+      await nextTick()
+      expect(read()).toBeNull()
+      expect(read('B')?.cornerInfo?.topRight).toEqual([nextLine])
+    } finally { stage.unmount(); releaseSliceViewport(id); prefs.setViewportCornerInfoPreference(original) }
+    expect(read('B')).toBeNull()
+  })
+  it('does not rebind cached phase pixels to new corner text after a pane remount', async () => {
+    const urls = createRenderedImageUrlRegistry({ createObjectUrl: () => 'blob:cached-phase', revokeObjectUrl: () => {} })
+    const source = urls.create(new Uint8Array([1]), 'image/png', { viewId: 'phase-a', exportFrameToken: 'A' })
+    const props = { exportViewId: 'phase-a', viewportKey: 'mpr-ax', cornerInfo: { ...emptyCornerInfo, topRight: ['phase A'] } }
+    const get = () => getPresentedExportFrame('phase-a', 'mpr-ax')
+    const first = mountStage(source, props)
+    await first.get('img').trigger('load')
+    expect(get()?.cornerInfo?.topRight).toEqual(['phase A'])
+    first.unmount()
+    expect(get()).toBeNull()
+    const next = mountStage(source, { ...props, cornerInfo: { ...emptyCornerInfo, topRight: ['later'] } })
+    try {
+      expect(get()).toBeNull()
+      await next.get('img').trigger('load')
+      expect(get()?.cornerInfo?.topRight).toEqual(['phase A'])
+    } finally { next.unmount(); urls.revokeAll() }
+  })
+  it('requires matching loaded pixels, wire identity and pane overlays for legacy export', async () => {
+    let serial = 0
+    const urls = createRenderedImageUrlRegistry({ createObjectUrl: () => 'blob:proof' + ++serial, revokeObjectUrl: () => {} })
+    const source = (token?: string) => urls.create(new Uint8Array([1]), 'image/png', { viewId: 'v', exportFrameToken: token })
+    const a = source('A'), b = source('B')
+    const measurement = (id: string) => ({ measurementId: id, toolType: 'line' as const, points: [], labelLines: [id] })
+    const corners = (id: string) => ({ ...emptyCornerInfo, topRight: [id], tags: { patientName: [id] } })
+    const stage = mountStage(a, { exportViewId: 'v', measurements: [measurement('A')], cornerInfo: corners('显示 A') })
+    const get = () => getPresentedExportFrame('v', 'single')
+    try {
+      expect(get()).toBeNull()
+      await stage.get('img').trigger('load')
+      expect(get()).toMatchObject({ exportFrameToken: 'A', measurements: [measurement('A')] })
+      expect(get()).toMatchObject({ cornerInfoFrameToken: 'A', cornerInfo: { topRight: ['显示 A'] } })
+      await stage.setProps({ cornerInfo: corners('later metadata'), measurements: [measurement('late')] })
+      expect(get()).toMatchObject({ cornerInfoFrameToken: 'A', cornerInfo: { topRight: ['显示 A'] }, measurements: [measurement('A')] })
+      expect(getPresentedExportFrame('v', 'mpr-ax')).toBeNull()
+      await stage.setProps({ imageSrc: b, measurements: [measurement('B')], cornerInfo: corners('显示 B') })
+      expect(get()).toBeNull()
+      await stage.get('img.viewer-image-preload').trigger('load')
+      const proof = get()!
+      expect(proof).toMatchObject({ exportFrameToken: 'B', measurements: [measurement('B')] })
+      expect(proof).toMatchObject({ cornerInfoFrameToken: 'B', cornerInfo: { topRight: ['显示 B'] } })
+      await stage.setProps({ showCornerInfo: false })
+      expect(get()).toMatchObject({ cornerInfoFrameToken: null, cornerInfo: null })
+      proof.measurements[0]!.labelLines[0] = 'changed'
+      expect(get()?.measurements[0]?.labelLines).toEqual(['B'])
+      await stage.setProps({ exportViewId: 'other' })
+      expect(get()).toBeNull()
+      expect(getPresentedExportFrame('other', 'single')).toBeNull()
+      await stage.setProps({ exportViewId: 'v', imageSrc: source() })
+      expect(get()).toBeNull()
+    } finally { stage.unmount(); urls.revokeAll() }
+    expect(get()).toBeNull()
+  })
   it('preserves trackpad wheel metadata for server-side gesture routing', () => {
     const wrapper = mountStage()
     const viewport = wrapper.get('.viewer-viewport')

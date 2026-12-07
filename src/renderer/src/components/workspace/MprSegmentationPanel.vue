@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ctAiEnabled } from '../../composables/ui/ctAiPreference'
 defineOptions({
   inheritAttrs: false
 })
@@ -6,6 +7,7 @@ defineOptions({
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from '../AppIcon.vue'
 import { useUiPreferences } from '../../composables/ui/useUiPreferences'
+import { formatMeasurementNumber } from '../../rendering/slice/measurementPrecision'
 import {
   MPR_SEGMENTATION_SIDECAR_EXTENSION,
   buildMprSegmentationSidecar,
@@ -89,7 +91,7 @@ const panelPosition = ref<PanelPosition | null>(null)
 const panelDragState = ref<{ pointerId: number; offsetX: number; offsetY: number } | null>(null)
 const pendingExportConfirmation = ref<PendingExportConfirmation | null>(null)
 const openMetricHelpKey = ref<string | null>(null)
-const { exportPreference, locale } = useUiPreferences()
+const { exportPreference, locale, measurementDecimalPlaces } = useUiPreferences()
 const petIntensityContext = computed<MprIntensityContext | null>(() => {
   if (!props.petInfo) {
     return null
@@ -1051,8 +1053,10 @@ function retryRegionStats(): void {
   emitConfig(displayedConfig.value, 'end')
 }
 
-function formatMetric(value: number | null | undefined, digits = 2): string {
-  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '--'
+function formatMetric(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '--'
+  const places = measurementDecimalPlaces.value
+  return places === 'auto' ? value.toFixed(2) : formatMeasurementNumber(value, places)
 }
 
 function formatStatsSummary(region: MprThresholdRegion): string {
@@ -1431,7 +1435,7 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
         </div>
       </div>
       <div class="mpr-segmentation-panel__top-actions flex shrink-0 items-center gap-2">
-        <button type="button" data-testid="mpr-automatic" :title="isZh ? '自动分割' : 'Automatic'" :aria-label="isZh ? '自动分割' : 'Automatic'" class="inline-flex h-8 w-8 items-center justify-center text-[var(--theme-text-primary)]" @click="emit('automatic')">
+        <button type="button" data-testid="mpr-automatic" :disabled="!ctAiEnabled" :title="isZh ? '自动分割' : 'Automatic'" :aria-label="isZh ? '自动分割' : 'Automatic'" class="inline-flex h-8 w-8 items-center justify-center text-[var(--theme-text-primary)] disabled:opacity-50" @click="emit('automatic')">
           <AppIcon name="segmentation" :size="18" />
         </button>
         <input

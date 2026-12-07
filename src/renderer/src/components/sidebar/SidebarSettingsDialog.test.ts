@@ -73,6 +73,21 @@ it('routes the AI environment section through settings navigation', () => {
   wrapper.unmount()
 })
 
+it.each(['zh-CN', 'en-US'] as const)('explains the limits of field selection beside its controls (%s)', locale => {
+  const prefs = useUiPreferences()
+  prefs.setLocale(locale)
+  const wrapper = mount(SidebarSettingsDialog, { props: { isOpen: true, initialSection: 'deidentifyExport' },
+    global: { stubs: { Teleport: true } } })
+  try {
+    const text = wrapper.text()
+    expect(text).toContain(locale === 'en-US' ? 'Only selected metadata fields' : '仅处理选中的元数据字段')
+    expect(text).toContain(locale === 'en-US' ? 'including embedded text' : '包括嵌入的文字')
+    expect(text).toContain(locale === 'en-US' ? 'not an anonymous sharing mode' : '不是匿名分享模式')
+    expect(wrapper.get<HTMLInputElement>('input[placeholder="ANON"]').element.value).toBe(prefs.dicomDeidentifyPreference.value.replacementPrefix)
+    expect(wrapper.findAll('[aria-checked]').length).toBeGreaterThanOrEqual(9)
+  } finally { wrapper.unmount() }
+})
+
 async function openViewportLayoutSection(
   wrapper: ReturnType<typeof mountSettingsDialog>,
   labels = { display: '显示', viewportLayout: '视口布局' }
@@ -98,12 +113,12 @@ async function openCornerInfoSection(wrapper: ReturnType<typeof mountSettingsDia
   await nextTick()
 }
 
-async function openMeasurementStyleSection(wrapper: ReturnType<typeof mountSettingsDialog>): Promise<void> {
-  const displayGroupButton = wrapper.findAll('.settings-nav-item').find((button) => button.text().includes('Display'))
+async function openMeasurementStyleSection(wrapper: ReturnType<typeof mountSettingsDialog>, zh = false): Promise<void> {
+  const displayGroupButton = wrapper.findAll('.settings-nav-item').find((button) => button.text().includes(zh ? '显示' : 'Display'))
   expect(displayGroupButton).toBeTruthy()
   await displayGroupButton!.trigger('click')
 
-  const measurementButton = wrapper.findAll('.settings-nav-subitem').find((button) => button.text().includes('Measurement & Annotation'))
+  const measurementButton = wrapper.findAll('.settings-nav-subitem').find((button) => button.text().includes(zh ? '测量及标注' : 'Measurement & Annotation'))
   expect(measurementButton).toBeTruthy()
   await measurementButton!.trigger('click')
   await nextTick()
@@ -250,6 +265,21 @@ describe('SidebarSettingsDialog image transport settings', () => {
 })
 
 describe('SidebarSettingsDialog measurement and annotation settings', () => {
+  it.each([false, true])('offers freeform perimeter in ROI Statistics and restores the default (zh=%s)', async zh => {
+    const prefs = useUiPreferences()
+    prefs.setLocale(zh ? 'zh-CN' : 'en-US')
+    const wrapper = mount(SidebarSettingsDialog, { props: { isOpen: true, initialSection: 'displayRoi' },
+      global: { stubs: { Teleport: true } } })
+    try {
+      const input = () => wrapper.get<HTMLInputElement>('[data-testid="settings-roi-stat-perimeter"]')
+      expect(input().element.labels?.[0]?.textContent).toContain(zh ? '周长（自由手绘 ROI）' : 'Perimeter (freeform ROI)')
+      expect(input().element.checked).toBe(true)
+      await input().setValue(false)
+      expect(prefs.roiStatOptions.value.find(item => item.key === 'perimeter')?.enabled).toBe(false)
+      await wrapper.findAll('button').find(button => button.text().trim() === (zh ? '恢复默认' : 'Reset'))!.trigger('click')
+      expect(input().element.checked).toBe(true)
+    } finally { wrapper.unmount() }
+  })
   beforeEach(() => {
     preferenceStorage.value = null
     const preferences = useUiPreferences()
@@ -284,5 +314,45 @@ describe('SidebarSettingsDialog measurement and annotation settings', () => {
     })
 
     wrapper.unmount()
+  })
+
+  it.each([false, true])('labels and resets the numeric Stack/PET checkbox (zh=%s)', async zh => {
+    const prefs = useUiPreferences()
+    prefs.setLocale(zh ? 'zh-CN' : 'en-US')
+    const wrapper = mountSettingsDialog()
+    try {
+      await openMeasurementStyleSection(wrapper, zh)
+      const checkbox = () => wrapper.get<HTMLInputElement>('input[type="checkbox"][data-testid="settings-link-measurement-label"]')
+      expect(checkbox().element.checked).toBe(false)
+      expect(checkbox().element.labels?.[0]?.textContent).toContain(zh
+        ? '将测量标签与图形联动（仅限数值 Stack/PET）' : 'Link measurement labels to their shapes (numeric Stack/PET only)')
+      await checkbox().setValue(true)
+      expect(prefs.linkMeasurementLabelToShape.value).toBe(true)
+
+      const reset = wrapper.findAll('button').find(button => button.text().trim() === (zh ? '恢复默认' : 'Reset'))
+      await reset!.trigger('click')
+      expect(prefs.linkMeasurementLabelToShape.value).toBe(false)
+      expect(checkbox().element.checked).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('selects numeric measurement decimal places and resets to automatic (zh=%s)', async zh => {
+    const prefs = useUiPreferences()
+    prefs.setLocale(zh ? 'zh-CN' : 'en-US')
+    const wrapper = mountSettingsDialog()
+    try {
+      await openMeasurementStyleSection(wrapper, zh)
+      const select = () => wrapper.get<HTMLSelectElement>('select[data-testid="settings-measurement-decimals"]')
+      expect(select().element.labels?.[0]?.textContent).toContain(zh ? '数值测量和质控结果的小数位数' : 'Decimal places for numeric measurements and QA results')
+      expect(Array.from(select().element.options, option => option.value)).toEqual(['auto', '0', '1', '2', '3'])
+      expect(select().element.options[0].text).toBe(zh ? '自动' : 'Auto')
+      await select().setValue('0')
+      expect(prefs.measurementDecimalPlaces.value).toBe(0)
+      await select().setValue('3')
+      expect(prefs.measurementDecimalPlaces.value).toBe(3)
+      await wrapper.findAll('button').find(button => button.text().trim() === (zh ? '恢复默认' : 'Reset'))!.trigger('click')
+      expect(prefs.measurementDecimalPlaces.value).toBe('auto')
+      expect(select().element.value).toBe('auto')
+    } finally { wrapper.unmount() }
   })
 })

@@ -1,4 +1,5 @@
 import { mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import type { QaWaterAnalysis } from '../../../types/viewer'
@@ -21,6 +22,9 @@ const readyAnalysis: QaWaterAnalysis = {
     uniformity: {
       centerMean: 1.2,
       maxDeviation: 2.4,
+      consistencyRange: 4.24,
+      horizontalDifference: 1.17,
+      verticalDifference: 0,
       peripheralMeans: [2.1],
       roiStats: [
         {
@@ -74,6 +78,24 @@ describe('QaWaterResultPanelContent', () => {
     wrapper.unmount()
   })
 
+  it('reformats the same water result without rounding the source measurement', async () => {
+    const places = useUiPreferences().measurementDecimalPlaces
+    const wrapper = mount(QaWaterResultPanelContent, {props:{analysis:readyAnalysis}})
+    try {
+      places.value = 0
+      await nextTick()
+      expect(wrapper.text()).toContain('Center mean 1 HU')
+      places.value = 3
+      await nextTick()
+      expect(wrapper.text()).toContain('Center mean 1.200 HU')
+      expect(wrapper.text()).toContain('4.240 HU')
+      expect(readyAnalysis.metrics?.uniformity?.consistencyRange).toBe(4.24)
+    } finally {
+      wrapper.unmount()
+      places.value = 'auto'
+    }
+  })
+
   it('renders ready metrics and ROI details as a report table', () => {
     const wrapper = mount(QaWaterResultPanelContent, {
       props: { analysis: readyAnalysis }
@@ -86,11 +108,25 @@ describe('QaWaterResultPanelContent', () => {
     expect(wrapper.text()).toContain('Accuracy')
     expect(wrapper.text()).toContain('1.20 HU')
     expect(wrapper.text()).toContain('Uniformity')
+    for (const [label, value] of [['Five-ROI range','4.24 HU'],['Left–right difference','1.17 HU'],['Top–bottom difference','0.00 HU']]) {
+      expect(wrapper.findAll('tr').find(row => row.text().includes(label))?.text()).toContain(value)
+    }
     expect(wrapper.text()).toContain('ROI Size')
     expect(wrapper.text()).toContain('ROI Details')
     expect(wrapper.text()).toContain('C')
     expect(wrapper.findAll('table').length).toBeGreaterThanOrEqual(3)
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not present the first diameter and area as common after a single ROI is resized', () => {
+    const u = readyAnalysis.metrics!.uniformity!
+    const source = {...readyAnalysis,metrics:{uniformity:{...u,roiStats:[u.roiStats[0],
+      {...u.roiStats[0],id:'top',width:9,height:9,area:63.62}]}}}
+    const wrapper = mount(QaWaterResultPanelContent,{props:{analysis:source}})
+    expect(wrapper.get('.qa-water-result-panel-content__table--compact').text()).toContain('Mixed')
+    const row = wrapper.get('.qa-water-result-panel-content__table--roi').findAll('tbody tr')[1]
+    expect(row.text()).toContain('9.0 mm')
     wrapper.unmount()
   })
 
@@ -114,6 +150,17 @@ describe('QaWaterResultPanelContent', () => {
     wrapper.unmount()
   })
 
+  it('shows missing uniformity separately from valid water measurements', () => {
+    useUiPreferences().setLocale('zh-CN')
+    const wrapper=mount(QaWaterResultPanelContent,{props:{analysis:{...readyAnalysis,
+      metrics:{accuracy:readyAnalysis.metrics!.accuracy,noise:readyAnalysis.metrics!.noise},
+      message:'Uniformity requires valid samples in the center and all four peripheral ROIs.'}}})
+    expect(wrapper.text()).toContain('均匀性未测得')
+    expect(wrapper.text()).toContain('1.20 HU')
+    expect(wrapper.text()).not.toContain('2.40 HU')
+    wrapper.unmount()
+  })
+
   it('localizes generic automatic QA failure messages', () => {
     useUiPreferences().setLocale('zh-CN')
     const wrapper = mount(QaWaterResultPanelContent, {
@@ -130,6 +177,26 @@ describe('QaWaterResultPanelContent', () => {
 
     expect(wrapper.text()).toContain('水模 QA 分析失败')
     expect(wrapper.text()).not.toContain('Water phantom QA analysis failed.')
+    wrapper.unmount()
+  })
+
+  it('distinguishes measured external air from unavailable air without hiding valid metrics', async () => {
+    useUiPreferences().setLocale('zh-CN')
+    const wrapper = mount(QaWaterResultPanelContent, { props: { analysis: {
+      ...readyAnalysis, metrics: { ...readyAnalysis.metrics, air: {
+        mean: -999.43, stdDev: 1.02, diameterMm: 20, sampleCount: 1313, unit: 'HU'
+      } }
+    } } })
+    expect(wrapper.text()).toContain('外部空气均值')
+    expect(wrapper.text()).toContain('-999.43 HU')
+    expect(wrapper.text()).toContain('SD 1.02 HU')
+    expect(wrapper.text()).toContain('n=1313')
+    await wrapper.setProps({ analysis: {
+      ...readyAnalysis, message: 'No reliable external air ROI was found on this source slice.'
+    } })
+    expect(wrapper.text()).toContain('未找到可靠的水模外部空气区域')
+    expect(wrapper.text()).not.toContain('-999.43')
+    expect(wrapper.text()).toContain('1.20 HU')
     wrapper.unmount()
   })
 

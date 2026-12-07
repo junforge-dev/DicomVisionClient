@@ -21,6 +21,7 @@ export function getRectRoiBounds(points: MeasurementDraftPoint[]): {
 }
 
 export function getRectRoiHandlePoints(points: MeasurementDraftPoint[]): MeasurementDraftPoint[] {
+  if (points.length === 4) return points
   const bounds = getRectRoiBounds(points)
   if (!bounds) {
     return points
@@ -70,6 +71,17 @@ export function isPointInsideRectRoi(points: MeasurementDraftPoint[], point: Mea
   return point.x >= bounds.left && point.x <= bounds.right && point.y >= bounds.top && point.y <= bounds.bottom
 }
 
+/** Express the pointer in the two stored edge directions, also on mirrored views. */
+export function roiBasisCoordinates(origin: MeasurementDraftPoint, uEnd: MeasurementDraftPoint,
+  vEnd: MeasurementDraftPoint, point: MeasurementDraftPoint): [number, number] | null {
+  const ux = uEnd.x - origin.x, uy = uEnd.y - origin.y
+  const vx = vEnd.x - origin.x, vy = vEnd.y - origin.y
+  const determinant = ux * vy - uy * vx
+  if (Math.abs(determinant) < 1e-14) return null
+  const dx = point.x - origin.x, dy = point.y - origin.y
+  return [(dx * vy - dy * vx) / determinant, (ux * dy - uy * dx) / determinant]
+}
+
 export function updateEditedRectRoiPoints(
   points: MeasurementDraftPoint[],
   selectedHandleIndex: number,
@@ -82,6 +94,20 @@ export function updateEditedRectRoiPoints(
   const handles = getRectRoiHandlePoints(points)
   const oppositeIndex = (selectedHandleIndex + 2) % 4
   const opposite = handles[oppositeIndex]
+  if (points.length === 4) {
+    const next = (oppositeIndex + 1) % 4, previous = (oppositeIndex + 3) % 4
+    const u = points[next], v = points[previous]
+    const basis = roiBasisCoordinates(opposite, u, v, nextPoint)
+    if (!basis) return points
+    const stretch = (p: MeasurementDraftPoint, scale: number) => ({
+      x: opposite.x + (p.x - opposite.x) * scale, y: opposite.y + (p.y - opposite.y) * scale
+    })
+    const result = [...points]
+    result[next] = stretch(u, basis[0])
+    result[previous] = stretch(v, basis[1])
+    result[selectedHandleIndex] = nextPoint
+    return result
+  }
   return [
     { x: Math.min(nextPoint.x, opposite.x), y: Math.min(nextPoint.y, opposite.y) },
     { x: Math.max(nextPoint.x, opposite.x), y: Math.max(nextPoint.y, opposite.y) }

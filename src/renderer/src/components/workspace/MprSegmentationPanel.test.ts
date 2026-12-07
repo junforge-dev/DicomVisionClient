@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import MprSegmentationPanel from './MprSegmentationPanel.vue'
+import { setCtAiEnabled } from '../../composables/ui/ctAiPreference'
 import type { MprPlaneInfo, MprSegmentationConfig, MprThresholdRegion, MprVoiSphere } from '../../types/viewer'
 import {
   MPR_SEGMENTATION_MAX_THRESHOLD_REGIONS,
@@ -78,11 +79,15 @@ function createConfig(region: MprThresholdRegion = createRegion()): MprSegmentat
 }
 
 it('opens Automatic separately without mutating threshold or VOI mode', async () => {
+  setCtAiEnabled(false)
   const wrapper = mount(MprSegmentationPanel, { props: { config: createConfig() } })
+  expect(wrapper.get('[data-testid=mpr-automatic]').attributes('disabled')).toBeDefined()
+  setCtAiEnabled(true); await flushPromises()
   await wrapper.get('[data-testid=mpr-automatic]').trigger('click')
   expect(wrapper.emitted('automatic')).toHaveLength(1)
   expect(wrapper.emitted('modeChange')).toBeUndefined()
   expect(wrapper.emitted('configChange')).toBeUndefined()
+  setCtAiEnabled(false)
   wrapper.unmount()
 })
 
@@ -176,6 +181,35 @@ describe('MprSegmentationPanel', () => {
     })
 
     expect(wrapper.find('[data-testid="mpr-threshold-status-r1"]').exists()).toBe(false)
+  })
+
+  it('reformats existing segmentation statistics without editing the region or its voxel count', async () => {
+    const pref = useUiPreferences().measurementDecimalPlaces
+    const previous = pref.value
+    pref.value = 'auto'
+    const region = createRegion()
+    region.stats!.valueMean = 0.0042
+    const sphere = { ...createVoiSphere(), stats: { ...region.stats!, valueMean: -1.2346, sampleCount: 9 } }
+    const config = { ...createConfig(region), voiSpheres: [sphere], voiSphere: sphere }
+    const wrapper = mount(MprSegmentationPanel, { props: { config } })
+    const values = (id: string) => wrapper.get(`[data-testid="${id}"]`).findAll('.mpr-segmentation-panel__metric-value').map(cell => cell.text())
+    const threshold = () => values('mpr-threshold-select-r1')
+    const voi = () => values('mpr-voi-metrics-v1')
+    try {
+      expect(threshold()).toContain('0.00')
+      expect(voi()).toContain('-1.23')
+      pref.value = 3
+      await flushPromises()
+      expect(threshold()).toContain('0.004')
+      expect(threshold()).toContain('42')
+      expect(voi()).toContain('-1.235')
+      expect(voi()).toContain('9')
+      expect(region.stats!.valueMean).toBe(0.0042)
+      expect(wrapper.emitted('configChange')).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+      pref.value = previous
+    }
   })
 
   it('does not render a threshold stats status slot while metrics are calculating', () => {

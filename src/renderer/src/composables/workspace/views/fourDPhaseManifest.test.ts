@@ -40,8 +40,8 @@ describe('fourDPhaseManifest', () => {
         {
           isFourDSeries: true,
           fourDPhases: [
-            { phaseIndex: 3, label: 'Late', seriesId: 'late' },
-            { phaseIndex: 1, label: 'Early', seriesId: 'early' }
+            { phaseIndex: 3, label: 'Late', seriesId: 'late', stablePhaseKey:'a'.repeat(64) },
+            { phaseIndex: 1, label: 'Early', seriesId: 'early', stablePhaseKey:'invalid' }
           ]
         },
         'fallback'
@@ -52,7 +52,7 @@ describe('fourDPhaseManifest', () => {
       fourDPhaseCount: 2,
       fourDPhases: [
         { phaseIndex: 0, label: 'Early', seriesId: 'early', imageSrc: '', viewportImages: {}, status: 'pending' },
-        { phaseIndex: 1, label: 'Late', seriesId: 'late', imageSrc: '', viewportImages: {}, status: 'pending' }
+        { phaseIndex: 1, label: 'Late', seriesId: 'late', imageSrc: '', viewportImages: {}, status: 'pending', stablePhaseKey:'a'.repeat(64) }
       ]
     })
   })

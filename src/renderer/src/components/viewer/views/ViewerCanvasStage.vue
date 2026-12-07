@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { AIR_PLACEMENT } from '../../../composables/qa/airPlacement'
+import QaAirPlacementLayer from '../overlays/QaAirPlacementLayer.vue'
 import { ORGAN_MASKS } from '../../../composables/segmentation/useOrganMasks'
 import { legacyMaskMatrix, maskGeometryIdentity, type NumericMaskPresentation, type PresentedMaskPlane } from '../../../rendering/segmentation/maskFrames'
 import type { OrganMaskBase } from '../../../types/viewer'
 import ViewportOrganMaskOverlay from '../overlays/ViewportOrganMaskOverlay.vue'
+import ViewportOrganBrush from '../overlays/ViewportOrganBrush.vue'
+import ViewportNoduleOverlay from '../overlays/ViewportNoduleOverlay.vue'
 import type {
   AnnotationDraft,
   AnnotationOverlay,
@@ -33,16 +37,26 @@ import ViewportAnnotationOverlay from '../overlays/ViewportAnnotationOverlay.vue
 import ViewportCornerOverlay from '../overlays/ViewportCornerOverlay.vue'
 import ViewportCrosshairOverlay from '../overlays/ViewportCrosshairOverlay.vue'
 import ViewportMtfOverlay from '../overlays/ViewportMtfOverlay.vue'
+import { mtfEdgeMatrix } from '../../../composables/workspace/core/mtfAnalysisState'
+import type { MtfPlane } from '@shared/generated/backendApi'
 import ViewportMeasurementOverlay from '../overlays/ViewportMeasurementOverlay.vue'
 import ViewportOrientationOverlay from '../overlays/ViewportOrientationOverlay.vue'
 import ViewportPseudocolorBarOverlay from '../overlays/ViewportPseudocolorBarOverlay.vue'
 import ViewportQaWaterOverlay from '../overlays/ViewportQaWaterOverlay.vue'
 import ViewportScaleBarOverlay from '../overlays/ViewportScaleBarOverlay.vue'
 import ViewportVoiOverlay from '../overlays/ViewportVoiOverlay.vue'
+import ViewportRampOverlay from '../overlays/ViewportRampOverlay.vue'
 import ViewerPresentedImage from './ViewerPresentedImage.vue'
 import ViewerNumericSlice from './ViewerNumericSlice.vue'
 import type { OverlayImageFrame } from '../overlays/overlayGeometry'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
+import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
+import { applyViewportCornerInfoPreference } from '../../../composables/ui/viewportCornerInfo'
+import { bindRenderedExportOverlays, renderedExportToken } from '../../../composables/workspace/views/renderedImageUrlRegistry'
+import { registerPresentedExportPane, type PngGuideSelection, type PresentedExportFrame, type PresentedPngGuides } from '../../../rendering/presentedExportFrame'
+import { bindGuideSource, calibratedWidth, frozenGuideSource, readDirections, readScale, sameExtent, sameScale } from '../../../rendering/presentedPngGuides'
+import { getSliceViewport } from '../../../rendering/slice/runtime'
+import { localOrientation, localScaleBar } from '../../../rendering/slice/overlays'
 import {
   acknowledgeThreeDVideoFrame,
   acquireThreeDWebRtcTransport,
@@ -72,9 +86,12 @@ const props = withDefaults(
     mtfDraftMode?: DraftMeasurementMode | null
     mtfDraft?: { mtfId?: string; points: { x: number; y: number }[] } | null
     mtfItems?: ViewerMtfItem[]
+    mtfPlane?: MtfPlane | null
     qaWaterAnalysis?: QaWaterAnalysis | null
     selectedMtfId?: string | null
     measurements?: MeasurementOverlay[]
+    labelViewId?: string
+    exportViewId?: string | null
     imageClass?: string
     imageSrc: string
     organMaskBase?: OrganMaskBase | null
@@ -219,6 +236,8 @@ const stageSize = ref({
 })
 
 interface RenderedFrameState {
+  exportFrame?: PresentedExportFrame
+  mtfPlane: MtfPlane | null
   organMaskBase: OrganMaskBase | null
   source: string
   receivedAtMs: number
@@ -241,6 +260,7 @@ interface RenderedFrameState {
 
 function captureRenderedFrame(): RenderedFrameState {
   return {
+    mtfPlane:props.mtfPlane ?? null,
     organMaskBase: props.organMaskBase?.source === props.imageSrc ? props.organMaskBase : null,
     source: props.imageSrc,
     receivedAtMs: typeof performance === 'undefined' ? Date.now() : performance.now(),
@@ -265,12 +285,28 @@ function captureRenderedFrame(): RenderedFrameState {
 const pendingRenderedFrames = new Map<string, RenderedFrameState>()
 const presentedSource = ref(props.imageSrc)
 const presentedFrame = shallowRef<RenderedFrameState>(captureRenderedFrame())
+const presentedMtfPlane = shallowRef<MtfPlane | null>(null)
+const mtfTransformPending = computed(() => {
+  if (!(props.activeOperation?.endsWith('mtf') || props.activeOperation?.endsWith('qa:ramp')) || !props.mtfPlane) return false
+  const displayed = presentedMtfPlane.value, current = props.mtfPlane
+  return displayed?.sopInstanceUid !== current.sopInstanceUid || displayed.sliceIndex !== current.sliceIndex ||
+    current.matrix.some((v,i)=>Math.abs(v-displayed.matrix[i]) > 1e-9)
+})
 
 watch(
   captureRenderedFrame,
   (frame) => {
     if (frame.source) {
       const previous = pendingRenderedFrames.get(frame.source)
+      // Capture the pane's resolved strings before decode. Metadata-only prop changes
+      // must never attach different annotations or localized corner text to these pixels.
+      if (previous) frame.exportFrame = previous.exportFrame
+      else if (props.exportViewId) {
+        frame.exportFrame = bindRenderedExportOverlays(frame.source, props.exportViewId, props.viewportKey, {
+          cornerInfo: frame.cornerInfo, annotations: frame.annotations, measurements: frame.measurements
+        })
+        if (frame.exportFrame) bindGuideSource(frame.exportFrame, frame)
+      }
       pendingRenderedFrames.set(frame.source, previous ? { ...frame, organMaskBase: previous.organMaskBase } : frame)
       while (pendingRenderedFrames.size > 4) pendingRenderedFrames.delete(pendingRenderedFrames.keys().next().value!)
     }
@@ -292,6 +328,13 @@ function createEmptyImageFrame(): OverlayImageFrame {
 }
 
 const imageFrame = ref<OverlayImageFrame>(createEmptyImageFrame())
+const airPlacement = inject(AIR_PLACEMENT, null)
+const numericQaMatrix = shallowRef<NumericMaskPresentation['matrix'] | null>(null)
+const presentedLabelViewId = computed(() => {
+  const id = props.labelViewId
+  return id && props.isActive && props.renderSurfaceActive && !props.isLoading && numericQaMatrix.value &&
+    props.imageSrc === presentedSource.value && props.imageSrc.startsWith(`slice:${id}:`) ? id : undefined
+})
 const organMasks = inject(ORGAN_MASKS, null)
 const organPresentation = shallowRef<{ source: string; plane: PresentedMaskPlane; geometryIdentity: string; legacy: OrganMaskBase | null; numeric: NumericMaskPresentation | null } | null>(null)
 const organMatrix = computed(() => {
@@ -299,6 +342,11 @@ const organMatrix = computed(() => {
   return p?.numeric?.matrix ?? (p?.legacy?.matrix ? legacyMaskMatrix(p.legacy.matrix, imageFrame.value) : null)
 })
 const organFrame = computed(() => organMasks && props.organMasksEnabled && props.organViewId ? organMasks.frameFor(props.organViewId) : null)
+const brushOwnsGestures = computed(() => props.isActive && props.organMasksEnabled && !!props.organViewId && !!organMasks?.brushMaskId?.value)
+const brushState = computed(() => {
+  return brushOwnsGestures.value && !props.isLoading && organFrame.value?.pixelToLps?.length === 4 &&
+    organMatrix.value && organPresentation.value?.source === props.imageSrc ? organMasks : null
+})
 function captureOrganPresentation(source: string, base: OrganMaskBase | null, geometryIdentity: string, numeric: NumericMaskPresentation | null = null): void {
   const reference = numeric?.reference ?? base?.reference
   organPresentation.value = reference && props.organViewId && props.organSeriesId ? {
@@ -401,7 +449,7 @@ const showWebRtcVideoPixels = computed(() =>
 watch(() => [organPresentation.value, props.imageSrc, props.organViewId, props.organSeriesId, props.organMasksEnabled, maskGeometryIdentity(props.mprPlane), webRtcStream.value] as const, () => {
   const p = organPresentation.value
   if (props.organMasksEnabled && p && p.source === props.imageSrc && p.plane.viewId === props.organViewId && p.plane.seriesId === props.organSeriesId &&
-    p.geometryIdentity === maskGeometryIdentity(props.mprPlane) && !webRtcStream.value) organMasks?.present(p.plane)
+    p.geometryIdentity === maskGeometryIdentity(props.mprPlane) && !webRtcStream.value) organMasks?.present({...p.plane, imageSrc:p.source})
   else if (props.organViewId) organMasks?.present(null, props.organViewId)
 }, { flush: 'sync' })
 watch(() => props.organViewId, (id, previous) => { if (previous && previous !== id) organMasks?.present(null, previous) }, { flush: 'sync' })
@@ -430,6 +478,46 @@ const resolvedLoadingLabel = computed(() => {
 
 const shouldShowImageOverlays = computed(() => hasImageContent.value)
 const shouldShowCornerInfo = computed(() => props.showCornerInfo && hasImageContent.value)
+
+const { viewportCornerInfoPreference } = useUiPreferences()
+const numericCanvas = ref<InstanceType<typeof ViewerNumericSlice> | null>(null)
+const scaleOverlay = ref<InstanceType<typeof ViewportScaleBarOverlay> | null>(null)
+let paintedNumeric: NumericMaskPresentation | undefined
+const cornerOverlay = ref<InstanceType<typeof ViewportCornerOverlay> | null>(null)
+let loadedExportSource: string | null = null
+watch(() => [props.imageSrc, webRtcStream.value] as const, ([src, stream]) => {
+  if (!src || stream || src.startsWith('slice:')) loadedExportSource = null
+}, { flush: 'sync' })
+const unregisterExportPane = registerPresentedExportPane({
+  matches: (viewId, key) => props.exportViewId === viewId && props.viewportKey === key,
+  readNumericCorners(frameId, dataVersion, selection) {
+    if (!props.exportViewId || props.isLoading || webRtcStream.value ||
+        props.imageSrc !== presentedFrame.value.source || !numericCanvas.value?.isPresenting(props.exportViewId, frameId, dataVersion)) return null
+    const overlay = cornerOverlay.value
+    // The canvas may already have painted while Vue is still displaying the previous frame's text.
+    if (shouldShowCornerInfo.value ? !overlay || overlay.$props.cornerInfo !== presentedFrame.value.cornerInfo : !!overlay) return null
+    const guides = readStageGuides(selection)
+    return guides && { ...guides, cornerInfo: overlay?.displayCornerInfo ?? null }
+  },
+  read(selection) {
+    const frame = presentedFrame.value
+    if (!props.exportViewId || props.isLoading || webRtcStream.value || !loadedExportSource ||
+        loadedExportSource !== props.imageSrc || frame.source !== loadedExportSource) return null
+    const exportFrameToken = renderedExportToken(frame.source, props.exportViewId)
+    const captured = frame.exportFrame
+    if (!captured || captured.exportFrameToken !== exportFrameToken) return null
+    const guides = readStageGuides(selection, captured)
+    if (!guides) return null
+    return {
+      ...captured,
+      ...guides,
+      cornerInfoFrameToken: shouldShowCornerInfo.value ? captured.cornerInfoFrameToken : null,
+      cornerInfo: shouldShowCornerInfo.value && captured.cornerInfo
+        ? applyViewportCornerInfoPreference(captured.cornerInfo, viewportCornerInfoPreference.value) : null
+    }
+  }
+})
+onBeforeUnmount(unregisterExportPane)
 const shouldShowCrosshair = computed(() => props.showCrosshair && hasImageContent.value)
 const shouldShowScaleBar = computed(() => props.showScaleBar && hasImageContent.value)
 const shouldShowPseudocolorBar = computed(() =>
@@ -441,6 +529,61 @@ const isLightSurface = computed(() =>
   (Boolean(presentedFrame.value.pseudocolorPreset) && isPseudocolorBackgroundLight(presentedFrame.value.pseudocolorPreset))
 )
 const scaleBarColorOverride = computed(() => (isLightSurface.value ? LIGHT_SURFACE_SCALE_BAR_COLOR : null))
+
+function readStageGuides(selection?: PngGuideSelection, legacy?: PresentedExportFrame): { pngGuides?: PresentedPngGuides } | null {
+  if (!selection?.directions && !selection?.scale) return {}
+  const stage = stageRef.value
+  if (!stage) return null
+  let rect: DOMRect
+  let bitmap: { width: number; height: number } | null = null
+  let orientation: OrientationInfo | undefined
+  let scale: ScaleBarInfo | null = null
+  if (legacy) {
+    const source = frozenGuideSource(legacy)
+    const img = imageRef.value
+    if (!source || !img || !stage.contains(img) || !img.classList.contains('viewer-image-buffer--active') ||
+        img.getAttribute('src') !== loadedExportSource || !img.naturalWidth || !img.naturalHeight) return null
+    rect = getRenderedImageRect(img)
+    bitmap = { width: img.naturalWidth, height: img.naturalHeight }
+    orientation = source.orientation
+    scale = source.scaleBar
+  } else {
+    const canvas = numericCanvas.value?.$el
+    const paint = paintedNumeric
+    const geometry = props.exportViewId && getSliceViewport(props.exportViewId)?.frame.header.geometry
+    if (!(canvas instanceof HTMLCanvasElement) || !paint || !geometry) return null
+    rect = canvas.getBoundingClientRect()
+    if (!sameExtent(rect.width, paint.width) || !sameExtent(rect.height, paint.height)) return null
+    if (selection.directions) orientation = localOrientation(geometry, paint.matrix)
+    if (selection.scale) scale = localScaleBar(geometry, paint.matrix, paint.width)
+  }
+  if (!(rect.width > 0 && rect.height > 0)) return null
+  const pngGuides: PresentedPngGuides = {}
+  if (selection.directions && orientation) {
+    const labels = readDirections(stage, rect, orientation)
+    if (!labels) return null
+    if (labels.length) pngGuides.directions = labels
+  }
+  if (selection.scale) {
+    const root = stage.querySelector<HTMLElement>('[data-png-scale]')
+    const overlay = scaleOverlay.value
+    if (!shouldShowScaleBar.value) return root || overlay ? null : { pngGuides }
+    if (!overlay) return null
+    const stageRect = stage.getBoundingClientRect()
+    if (!sameExtent(overlay.$props.stageWidth, stageRect.width) || !sameExtent(overlay.$props.stageHeight, stageRect.height) ||
+        !sameScale(scale, overlay.$props.scaleBar ?? null, rect.width, !!legacy)) return null
+    const metrics = overlay.metrics
+    if (!metrics) return root ? null : { pngGuides }
+    // The scale component multiplies lengthNorm by the stage width. A side
+    // letterbox makes that calibration wrong for a contained legacy bitmap.
+    if (!root || !scale || metrics.label !== scale.label ||
+        !calibratedWidth(metrics.lengthPx, scale.lengthNorm, rect.width, stageRect, bitmap)) return null
+    const bar = readScale(root, rect, scale.label, metrics.lengthPx)
+    if (!bar) return null
+    pngGuides.scale = bar
+  }
+  return { pngGuides }
+}
 const lightSurfaceStyle = computed(() =>
   presentedFrame.value.pseudocolorPreset
     ? {
@@ -562,11 +705,21 @@ function emitHoverViewportPoint(event: PointerEvent | MouseEvent | null): void {
 }
 
 function handlePointerDown(event: PointerEvent): void {
+  if (brushOwnsGestures.value || mtfTransformPending.value) return
+  if (event.button === 0 && event.currentTarget instanceof HTMLElement &&
+      !(event.target instanceof Element && event.target.closest('button, a[href], input, textarea, select, [contenteditable="true"], [role="button"]'))) {
+    event.currentTarget.focus({ preventScroll: true })
+  }
   emit('hoverViewportChange', { viewportKey: props.viewportKey, x: null, y: null })
   emit('pointerDown', event, props.viewportKey)
 }
 
 function handlePointerMove(event: PointerEvent): void {
+  const label = event.target instanceof Element ? event.target.closest('[data-measurement-label]') : null
+  if (label?.hasPointerCapture?.(event.pointerId)) return
+  if (brushOwnsGestures.value) return
+  if (mtfTransformPending.value) return
+  if (airPlacement?.dragging.value) return
   if (event.buttons === 0) {
     emitHoverViewportPoint(event)
   }
@@ -574,6 +727,7 @@ function handlePointerMove(event: PointerEvent): void {
 }
 
 function handlePointerLeave(): void {
+  if (brushOwnsGestures.value) return
   emit('hoverViewportChange', { viewportKey: props.viewportKey, x: null, y: null })
   emit('pointerLeave', props.viewportKey)
 }
@@ -592,6 +746,11 @@ function handleWheel(event: WheelEvent): void {
     canvasWidth: rect?.width ?? 0,
     canvasHeight: rect?.height ?? 0
   })
+}
+
+function brushFrameReady(): boolean {
+  // Read the scroll gate at pointer-event time, before Vue patches or unmounts the surface.
+  return !!brushState.value && !!organMasks?.canEdit.value
 }
 
 function handleMprSegmentationConfigChange(config: MprSegmentationConfig, actionType?: MprSegmentationConfigActionType): void {
@@ -737,6 +896,8 @@ onBeforeUnmount(() => {
 function handlePresentedImage(image: HTMLImageElement, source: string): void {
   presentedSource.value = source
   const frame = pendingRenderedFrames.get(source)
+  loadedExportSource = frame && !webRtcStream.value ? source : null
+  presentedMtfPlane.value = frame?.mtfPlane ?? null
   if (frame) {
     presentedFrame.value = frame
     if (isViewerPerfDebugEnabled()) {
@@ -766,8 +927,13 @@ function handlePresentedImage(image: HTMLImageElement, source: string): void {
 }
 
 function handlePresentedSlice(source: string, presentation?: NumericMaskPresentation): void {
+  paintedNumeric = presentation
   presentedSource.value = source
+  numericQaMatrix.value = presentation?.matrix ?? null
   const frame = pendingRenderedFrames.get(source)
+  const plane = frame?.mtfPlane ?? (source === props.imageSrc ? props.mtfPlane : null)
+  presentedMtfPlane.value = plane && presentation ? {...plane, matrix: mtfEdgeMatrix(
+    presentation.matrix,plane.width,plane.height,presentation.width,presentation.height)} : null
   if (frame) presentedFrame.value = frame
   if (presentation) captureOrganPresentation(source, null, presentation.geometryIdentity, presentation)
   else organPresentation.value = null
@@ -913,6 +1079,7 @@ watch(
 <template>
   <div
     class="viewer-viewport relative h-full w-full overflow-hidden rounded-2xl border border-[color:var(--theme-border-soft)] bg-black text-[var(--theme-overlay-text)]"
+    tabindex="-1"
     :class="[
       viewportClass,
       stageSurfaceClass,
@@ -925,14 +1092,14 @@ watch(
     :data-light-surface="isLightSurface ? 'true' : 'false'"
     :data-active-viewport="isActive ? 'true' : 'false'"
     :data-viewport-key="viewportKey"
-    @click="emit('clickViewport', viewportKey)"
+    @click="!brushOwnsGestures && emit('clickViewport', viewportKey)"
     @contextmenu.prevent
-    @dblclick.stop="emit('doubleClickViewport', viewportKey)"
+    @dblclick.stop="!brushOwnsGestures && emit('doubleClickViewport', viewportKey)"
     @wheel.prevent="handleWheel"
     @pointerdown="handlePointerDown"
     @pointermove.capture="handlePointerMove"
-    @pointerup="emit('pointerUp', $event)"
-    @pointercancel="emit('pointerCancel', $event)"
+    @pointerup="!brushOwnsGestures && (mtfTransformPending ? emit('pointerCancel', $event) : emit('pointerUp', $event))"
+    @pointercancel="!brushOwnsGestures && emit('pointerCancel', $event)"
     @pointerleave="handlePointerLeave"
   >
     <div
@@ -942,6 +1109,8 @@ watch(
       :style="lightSurfaceStyle"
       :data-active-render-surface="renderSurfaceActive ? 'true' : 'false'"
       :data-viewport-key="viewportKey"
+      :data-qa-presented-source="qaWaterAnalysis?.source === presentedSource ? presentedSource : undefined"
+      :data-qa-presented-index="qaWaterAnalysis ? presentedFrame.sourceSliceIndex : undefined"
     >
       <ViewerPresentedImage
         v-if="!webRtcStream && !imageSrc.startsWith('slice:')"
@@ -955,7 +1124,7 @@ watch(
         @error="handlePresentedImageError"
         @presented="handlePresentedImage"
       />
-      <ViewerNumericSlice v-if="imageSrc.startsWith('slice:')" :source="imageSrc" :alt="alt" @presented="handlePresentedSlice" />
+      <ViewerNumericSlice v-if="imageSrc.startsWith('slice:')" ref="numericCanvas" :source="imageSrc" :alt="alt" @presented="handlePresentedSlice" />
       <video
         v-if="webRtcStream"
         ref="videoRef"
@@ -986,6 +1155,11 @@ watch(
         :frame="organFrame" :masks="organMasks.masks.value" :matrix="organMatrix"
         :width="organPresentation?.numeric?.width ?? stageSize.width" :height="organPresentation?.numeric?.height ?? stageSize.height"
         :mode="organMasks.mode.value" :opacity="organMasks.opacity.value" :base-renderer="organPresentation?.numeric?.renderer ?? 'legacy'" />
+      <ViewportOrganBrush v-if="brushState && organFrame && organMatrix && organViewId"
+        :state="brushState" :view-id="organViewId" :frame="organFrame" :matrix="organMatrix" :frame-ready="brushFrameReady"
+        :width="organPresentation?.numeric?.width ?? stageSize.width" :height="organPresentation?.numeric?.height ?? stageSize.height" />
+      <ViewportNoduleOverlay v-if="organFrame && organMatrix && organMasksEnabled" :frame="organFrame" :matrix="organMatrix"
+        :width="organPresentation?.numeric?.width ?? stageSize.width" :height="organPresentation?.numeric?.height ?? stageSize.height"/>
       <ViewportCrosshairOverlay
         v-if="shouldShowCrosshair"
         :corner-info="presentedFrame.cornerInfo"
@@ -1018,6 +1192,7 @@ watch(
       />
       <ViewportScaleBarOverlay
         v-if="shouldShowScaleBar"
+        ref="scaleOverlay"
         :stage-width="stageSize.width"
         :stage-height="stageSize.height"
         :scale-bar="presentedFrame.scaleBar"
@@ -1034,6 +1209,7 @@ watch(
       />
       <ViewportMeasurementOverlay
         v-if="shouldShowImageOverlays"
+        :label-view-id="presentedLabelViewId"
         :focus-state="getOverlayFocusState('measurement')"
         :draft-measurement-mode="draftMeasurementMode"
         :draft-measurement="draftMeasurement"
@@ -1057,9 +1233,12 @@ watch(
         @update-annotation-size="emit('updateAnnotationSize', { viewportKey: props.viewportKey, ...$event })"
         @update-annotation-text="emit('updateAnnotationText', { viewportKey: props.viewportKey, ...$event })"
       />
+      <ViewportRampOverlay v-if="props.activeOperation?.endsWith('qa:ramp') && presentedMtfPlane"
+        :plane="presentedMtfPlane" :frame="imageFrame" :pending="mtfTransformPending || !props.mtfPlane" />
       <ViewportMtfOverlay
         v-if="shouldShowImageOverlays"
         :focus-state="getOverlayFocusState('mtf')"
+        :mtf-plane="presentedMtfPlane"
         :image-frame="imageFrame"
         :mtf-draft-mode="mtfDraftMode ?? null"
         :mtf-draft="mtfDraft ?? null"
@@ -1070,12 +1249,22 @@ watch(
         @open-curve="emit('openMtfCurve')"
       />
       <ViewportQaWaterOverlay
-        v-if="shouldShowImageOverlays"
+        :water-editable="qaWaterAnalysis?.source === imageSrc && imageSrc === presentedSource &&
+          qaWaterAnalysis?.sample?.index === presentedFrame.sourceSliceIndex"
+        :air-editable="!!airPlacement?.available.value && !airPlacement.armed.value && qaWaterAnalysis?.source === imageSrc &&
+          imageSrc === presentedSource && qaWaterAnalysis?.sample?.index === presentedFrame.sourceSliceIndex"
+        v-if="shouldShowImageOverlays && (!imageSrc?.startsWith('slice:') || (qaWaterAnalysis?.source === presentedSource && numericQaMatrix))"
+        :numeric-matrix="imageSrc?.startsWith('slice:') ? numericQaMatrix : null"
         :analysis="qaWaterAnalysis ?? null"
         :image-frame="imageFrame"
       />
+      <QaAirPlacementLayer v-if="airPlacement?.armed.value && qaWaterAnalysis?.source && qaWaterAnalysis.sample &&
+        qaWaterAnalysis.source === imageSrc && imageSrc === presentedSource &&
+        qaWaterAnalysis.sample.index === presentedFrame.sourceSliceIndex"
+        :analysis="qaWaterAnalysis" :matrix="numericQaMatrix" :frame="imageFrame" />
       <ViewportCornerOverlay
         v-if="shouldShowCornerInfo"
+        ref="cornerOverlay"
         :corner-info="presentedFrame.cornerInfo"
         :pet="petCornerInfo"
         :pseudocolor-preset="presentedFrame.pseudocolorPreset"

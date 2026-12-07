@@ -11,7 +11,6 @@ import type {
   AnnotationOverlay,
   CornerInfo,
   DraftMeasurementMode,
-  FourDPhaseCacheItem,
   FourDPhaseItem,
   MeasurementDraft,
   MeasurementOverlay,
@@ -22,6 +21,7 @@ import type {
   ViewerTabItem
 } from '../../../types/viewer'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
+import { isFourDPhaseDisplayed } from '../../../composables/workspace/views/fourDPhaseState'
 import { buildViewportFrameStyle } from '../../../composables/workspace/layout/viewportSizing'
 
 const props = defineProps<{
@@ -100,7 +100,7 @@ const FPS_MIN = 1
 const FPS_MAX = 30
 
 const fps = ref(props.activeTab.fourDPlaybackFps ?? 2)
-const { viewerCopy } = useUiLocale()
+const { locale, viewerCopy } = useUiLocale()
 const copy = computed(() => viewerCopy.value)
 const viewportFrameAutoFit = computed(() => props.viewportAutoFitEnabled !== false)
 const viewportFrameStyle = computed(() =>
@@ -131,7 +131,28 @@ const normalizedPhaseIndex = computed(() => {
   const maxIndex = Math.max(0, phaseItems.value.length - 1)
   return Math.min(Math.max(rawPhaseIndex.value, 0), maxIndex)
 })
-const activePhaseNumber = computed(() => normalizedPhaseIndex.value + 1)
+const requestedPhaseUnavailable = computed(() => {
+  const status = props.activeTab.fourDPhaseCache?.[normalizedPhaseIndex.value]?.status
+  return status === 'loading' || status === 'pending' || status === 'error'
+})
+const displayedPhaseIndex = computed(() => {
+  const tab = props.activeTab
+  // Manifest-only previews have no live view IDs. Once bound, all three planes must agree.
+  if (!Object.values(tab.viewportViewIds ?? {}).some(Boolean) && !Object.keys(tab.fourDPhaseViewIds ?? {}).length) {
+    return requestedPhaseUnavailable.value ? -1 : normalizedPhaseIndex.value
+  }
+  return phaseItems.value.findIndex(phase => isFourDPhaseDisplayed(tab, String(phase.phaseIndex)))
+})
+const phaseActionsLocked = computed(() => requestedPhaseUnavailable.value || displayedPhaseIndex.value !== normalizedPhaseIndex.value)
+const phaseTransitionLabel = computed(() => {
+  const requested = normalizedPhaseIndex.value + 1
+  const displayed = displayedPhaseIndex.value + 1
+  if (locale.value === 'zh-CN') {
+    return displayed ? `当前显示相位 ${displayed}，已请求相位 ${requested}` : `已请求相位 ${requested}，尚未确认显示相位`
+  }
+  return displayed ? `Showing phase ${displayed}; requested phase ${requested}` : `Requested phase ${requested}; displayed phase unconfirmed`
+})
+const activePhaseNumber = computed(() => displayedPhaseIndex.value + 1)
 const phaseCount = computed(() => Math.max(1, phaseItems.value.length))
 const playbackProgress = computed(() => `${(activePhaseNumber.value / phaseCount.value) * 100}%`)
 const canPlay = computed(() => phaseCount.value > 1)
@@ -141,9 +162,10 @@ const isPreloading = computed(() => Boolean(props.activeTab.fourDIsPreloading))
 const isSlicePlaybackPlaying = computed(() => props.isSlicePlaybackPlaying === true)
 const isSlicePlaybackPaused = computed(() => props.isSlicePlaybackPaused === true)
 const isSlicePlaybackActive = computed(() => isSlicePlaybackPlaying.value || isSlicePlaybackPaused.value)
-const interactionLocked = computed(() => isPlaying.value || isPreloading.value || isSlicePlaybackActive.value)
+const phaseSelectionLocked = computed(() => isPlaying.value || isPreloading.value || isSlicePlaybackActive.value)
+const interactionLocked = computed(() => phaseSelectionLocked.value || phaseActionsLocked.value)
 const toolbarLocked = computed(() => interactionLocked.value || props.areToolbarActionsDisabled)
-const playbackButtonDisabled = computed(() => !canPlay.value || isPreloading.value || isSlicePlaybackActive.value)
+const playbackButtonDisabled = computed(() => !canPlay.value || isPreloading.value || isSlicePlaybackActive.value || (!isPlaying.value && phaseActionsLocked.value))
 const playbackButtonLabel = computed(() => (isPreloading.value ? copy.value.loading4dPlayback : isPlaying.value ? copy.value.pause4dPlayback : copy.value.play4dPlayback))
 const playbackButtonTitle = computed(() => (isPreloading.value ? copy.value.loading4dPlayback : isPlaying.value ? copy.value.pause4dPlayback : copy.value.play4dPlayback))
 const interactionLockLabel = computed(() => (isPreloading.value ? copy.value.loading4dPhases : copy.value.playingMprToolsDisabled))
@@ -163,15 +185,15 @@ type FourDPhaseRuntimeKind = 'idle' | 'ready' | 'loading' | 'playing' | 'error'
 
 function resolvePhaseVisualState(phase: FourDPhaseItem, phaseIndex: number): FourDPhaseVisualState {
   const phaseKey = String(phase.phaseIndex ?? phaseIndex)
-  const cache: FourDPhaseCacheItem | undefined = props.activeTab.fourDPhaseCache?.[phaseKey]
+  const status = props.activeTab.fourDPhaseCache?.[phaseKey]?.status ?? phase.status
 
-  if (cache?.status === 'error' || phase.status === 'error') {
+  if (status === 'error') {
     return 'error'
   }
-  if (cache?.status === 'ready' || phase.status === 'ready') {
+  if (status === 'ready') {
     return 'loaded'
   }
-  if (cache?.status === 'loading') {
+  if (status === 'loading') {
     return 'loading'
   }
   return 'unloaded'
@@ -215,7 +237,10 @@ const phaseRuntimeKind = computed<FourDPhaseRuntimeKind>(() => {
   return counts.unloaded ? 'idle' : 'ready'
 })
 const phaseRuntimeStateLabel = computed(() => {
-  if (isPreloading.value) {
+  if (phaseRuntimeKind.value === 'error') {
+    return locale.value === 'zh-CN' ? '相位加载失败' : 'Phase loading failed'
+  }
+  if (phaseRuntimeKind.value === 'loading') {
     return copy.value.loading4dPhases
   }
   if (isPlaying.value) {
@@ -256,7 +281,7 @@ function normalizeFpsValue(value: number): number {
 }
 
 function togglePlayback(): void {
-  if (isPreloading.value) {
+  if (playbackButtonDisabled.value) {
     return
   }
   if (isPlaying.value) {
@@ -357,6 +382,7 @@ watch(
           data-imaging-stage="true"
         >
         <MprView
+          :inert="phaseActionsLocked"
           :active-tab="activeTab"
           :organ-masks-enabled="!interactionLocked"
           :active-operation="interactionLocked ? '' : activeOperation"
@@ -422,15 +448,15 @@ watch(
         :is-playback-paused="isSlicePlaybackPaused"
         :is-tool-selected="isToolSelected"
         :menu-icon-size="menuIconSize"
-        :open-menu-key="openMenuKey"
+        :open-menu-key="phaseActionsLocked ? null : openMenuKey"
         :result-panel-icon="resultPanelIcon"
-        :result-panel-open="Boolean(resultPanelOpen)"
+        :result-panel-open="Boolean(resultPanelOpen && !phaseActionsLocked)"
         :result-panel-title="resultPanelTitle"
         :result-panel-tool-key="resultPanelToolKey ?? null"
         :stack-tool-selections="stackToolSelections"
         :toolbar-icon-size="toolbarIconSize"
         utility-panel-icon="mip"
-        :utility-panel-open="Boolean(isMprMipPanelOpen && activeMprMipConfig)"
+        :utility-panel-open="Boolean(isMprMipPanelOpen && activeMprMipConfig && !phaseActionsLocked)"
         utility-panel-title="MIP Params"
         utility-panel-tool-key="mprMip"
         @apply-tool="(tool, behavior) => emitWhenIdle(() => emit('applyTool', tool, behavior))"
@@ -451,17 +477,17 @@ watch(
             v-if="isMprMipPanelOpen && activeMprMipConfig"
             class="four-d-dock-panel"
             :config="activeMprMipConfig"
-            @config-change="(config, actionType) => emit('mprMipConfigChange', config, actionType)"
+            @config-change="(config, actionType) => !phaseActionsLocked && emit('mprMipConfigChange', config, actionType)"
           />
         </template>
         <template #status>
           <FourDStatusControls
             layout="dock"
-            :interaction-locked="interactionLocked"
+            :interaction-locked="phaseSelectionLocked"
             :external-playback-locked="isSlicePlaybackActive"
             :is-playing="isPlaying"
             :normalized-fps="normalizedFps"
-            :normalized-phase-index="normalizedPhaseIndex"
+            :normalized-phase-index="displayedPhaseIndex"
             :phase-items="phaseItems"
             :phase-load-progress-label="phaseLoadProgressLabel"
             :phase-runtime-kind="phaseRuntimeKind"
@@ -480,6 +506,9 @@ watch(
             @playback-toggle="togglePlayback"
             @toggle-tab-strip="emit('toggleTabStrip')"
           />
+          <div v-if="displayedPhaseIndex !== normalizedPhaseIndex" role="status" class="mt-1 text-xs text-[var(--theme-text-secondary)]">
+            {{ phaseTransitionLabel }}
+          </div>
         </template>
       </ViewerToolbarDock>
     </div>

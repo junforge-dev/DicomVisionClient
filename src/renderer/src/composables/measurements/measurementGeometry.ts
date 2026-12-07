@@ -4,9 +4,12 @@ import {
   getRectRoiBounds,
   getRectRoiHandlePoints,
   isPointInsideRectRoi,
+  roiBasisCoordinates,
   updateEditedRectRoiPoints
 } from './rectRoiGeometry'
 import { hasRequiredMeasurementPoints, isTwoPointLineMeasurement } from './measurementToolRules'
+import { isSimplePath, simpleContour } from '../../rendering/slice/simpleContour'
+import { invertDisplay, project2 } from '../../rendering/slice/geometry'
 
 const DISTINCT_POINT_EPSILON = 0.001
 const MEASUREMENT_HIT_RADIUS_PX = 14
@@ -55,14 +58,18 @@ export function getMeasurementHandlePoints(
 }
 
 export function isValidMeasurement(toolType: MeasurementToolType, points: MeasurementDraftPoint[]): boolean {
+  if ((toolType === 'rect' || toolType === 'ellipse') && points.length === 4) {
+    return roiBasisCoordinates(points[0], points[1], points[3], points[2]) !== null
+  }
   if (!hasRequiredMeasurementPoints(toolType, points.length)) {
     return false
   }
   if (toolType === 'curve') {
-    return getPolylineLengthSquared(points) > DISTINCT_POINT_EPSILON ** 2
+    return getPolylineLengthSquared(points) > DISTINCT_POINT_EPSILON ** 2 && openCurvePlan(points).samples.length > 1
   }
   if (toolType === 'freeform') {
-    return Math.abs(getPolygonSignedArea(points)) > DISTINCT_POINT_EPSILON ** 2
+    return Math.abs(getPolygonSignedArea(points)) > DISTINCT_POINT_EPSILON ** 2 &&
+      simpleContour(points.map(({ x, y }) => [x, y])) != null
   }
   if (toolType === 'angle') {
     return isDistinctPoint(points[1], points[0]) && isDistinctPoint(points[1], points[2])
@@ -71,6 +78,10 @@ export function isValidMeasurement(toolType: MeasurementToolType, points: Measur
 }
 
 export function getSmoothCurveSegments(points: MeasurementDraftPoint[], closePath = false): SmoothCurveSegment[] {
+  return closePath ? cubicSegments(points, true, 1) : openCurvePlan(points).segments
+}
+
+function cubicSegments(points: MeasurementDraftPoint[], closePath: boolean, tension: number): SmoothCurveSegment[] {
   if (points.length < 2) {
     return []
   }
@@ -81,20 +92,20 @@ export function getSmoothCurveSegments(points: MeasurementDraftPoint[], closePat
     const end = points[(index + 1) % points.length]
     const previous = closePath && points.length > 2
       ? points[(index - 1 + points.length) % points.length]
-      : points[Math.max(0, index - 1)]
+      : points[index - 1] ?? { x:2*start.x-end.x, y:2*start.y-end.y }
     const next = closePath && points.length > 2
       ? points[(index + 2) % points.length]
-      : points[Math.min(points.length - 1, index + 2)]
+      : points[index+2] ?? { x:2*end.x-start.x, y:2*end.y-start.y }
 
     return {
       start,
       controlPoint1: {
-        x: start.x + (end.x - previous.x) / 6,
-        y: start.y + (end.y - previous.y) / 6
+        x: start.x + tension*(end.x - previous.x) / 6,
+        y: start.y + tension*(end.y - previous.y) / 6
       },
       controlPoint2: {
-        x: end.x - (next.x - start.x) / 6,
-        y: end.y - (next.y - start.y) / 6
+        x: end.x - tension*(next.x - start.x) / 6,
+        y: end.y - tension*(next.y - start.y) / 6
       },
       end
     }
@@ -112,15 +123,91 @@ export function sampleSmoothCurvePoints(
 
   const sampleCount = Math.max(1, Math.trunc(samplesPerSegment))
   const segments = getSmoothCurveSegments(points, closePath)
-  const sampledPoints: MeasurementDraftPoint[] = [points[0]]
+  return sampleSegments(segments, sampleCount)
+}
+
+function sampleSegments(segments: SmoothCurveSegment[], sampleCount: number): MeasurementDraftPoint[] {
+  if (!segments.length) return []
+  const sampledPoints = [segments[0].start]
 
   for (const segment of segments) {
-    for (let step = 1; step <= sampleCount; step += 1) {
+    for (let step = 1; step < sampleCount; step += 1) {
       sampledPoints.push(getCubicBezierPoint(segment, step / sampleCount))
     }
+    sampledPoints.push(segment.end)
   }
 
   return sampledPoints
+}
+
+function openCurvePlan(points: MeasurementDraftPoint[]) {
+  const simple = (p: MeasurementDraftPoint[]) => isSimplePath(p.map(v=>[v.x,v.y]),false)
+  if (points.length > 4096 || !simple(points)) return {segments:[],samples:[]}
+  if (points.length === 2) return {segments:cubicSegments(points,false,1),samples:points}
+  // Stay within the DICOM graphic payload even for three-dimensional coordinates.
+  const steps = Math.min(128,Math.floor(4096/(points.length-1)))
+  for (const tension of [1,.5,.25,.125,.0625,.03125,.015625]) {
+    const segments = cubicSegments(points,false,tension)
+    const samples = sampleSegments(segments,steps)
+    if (simple(samples)) return {segments,samples}
+  }
+  return {segments:cubicSegments(points,false,0),samples:points}
+}
+
+/** Source-pixel samples shared by quantitative measurements and DICOM graphics. */
+export function openCurvePixelPath(points: readonly (readonly [number, number])[]): [number, number][] {
+  return openCurvePlan(points.map(([x,y])=>({x,y}))).samples.map(p=>[p.x,p.y])
+}
+
+type PixelPoint = readonly [number, number]
+export type FreeformMode = 'smooth' | 'polygon'
+
+export function editedFreeformOutline(draft: Pick<MeasurementDraft, 'points' | 'freeformMode' | 'pixelToViewport'>) {
+  if (draft.freeformMode === 'polygon') return draft.points
+  const matrix = draft.pixelToViewport
+  if (!matrix) return undefined
+  if (!matrix.every(Number.isFinite)) return []
+  let inverse: typeof matrix
+  try { inverse = invertDisplay(matrix) } catch { return [] }
+  const pixels = draft.points.map(({x,y}) => project2(inverse,[x,y]))
+  return (freeformBoundary(pixels,'smooth') ?? []).map(p => {
+    const [x,y] = project2(matrix,p)
+    return {x,y}
+  })
+}
+
+/** Sample in source pixels, independent of zoom and physical pixel aspect ratio. */
+export function freeformBoundary(points: PixelPoint[], mode: FreeformMode = 'polygon'): PixelPoint[] | null {
+  if (mode === 'smooth' && points.length > 4096) return null
+  const polygon = simpleContour(points)
+  if (!polygon || mode === 'polygon') return polygon
+  const controls = polygon.map(([x,y]) => ({x,y}))
+  if (Math.abs(getPolygonSignedArea(controls)) <= 1e-6) return null
+  const midpoint = (a: MeasurementDraftPoint, b: MeasurementDraftPoint) => ({x:(a.x+b.x)/2, y:(a.y+b.y)/2})
+  function chordError(p: MeasurementDraftPoint, a: MeasurementDraftPoint, d: MeasurementDraftPoint) {
+    const dx = d.x-a.x, dy = d.y-a.y, length2 = dx*dx+dy*dy
+    const t = length2 ? Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/length2)) : 0
+    return (p.x-a.x-t*dx)**2 + (p.y-a.y-t*dy)**2
+  }
+  for (const tension of [1,.5,.25,.125,.0625,.03125,.015625]) {
+    const sampled: PixelPoint[] = []
+    function flatten(a: MeasurementDraftPoint, b: MeasurementDraftPoint, c: MeasurementDraftPoint, d: MeasurementDraftPoint, depth: number): boolean {
+      if (Math.max(chordError(b,a,d),chordError(c,a,d)) <= 1e-6) {
+        if (sampled.length >= 4096) return false
+        sampled.push([a.x,a.y])
+        return true
+      }
+      if (depth >= 16) return false
+      const ab=midpoint(a,b), bc=midpoint(b,c), cd=midpoint(c,d)
+      const abc=midpoint(ab,bc), bcd=midpoint(bc,cd), mid=midpoint(abc,bcd)
+      return flatten(a,ab,abc,mid,depth+1) && flatten(mid,bcd,cd,d,depth+1)
+    }
+    for (const s of cubicSegments(controls,true,tension)) {
+      if (!flatten(s.start,s.controlPoint1,s.controlPoint2,s.end,0)) return null
+    }
+    if (isSimplePath(sampled,true)) return sampled
+  }
+  return polygon
 }
 
 function getCubicBezierPoint(segment: SmoothCurveSegment, t: number): MeasurementDraftPoint {
@@ -268,6 +355,7 @@ export function isMeasurementHit(
   point: MeasurementDraftPoint,
   rect: DOMRect
 ): MeasurementHitResult {
+  if (measurement.toolType === 'polyline') return { hit: false, handleIndex: null, score: Infinity }
   const handleIndex = findHandleIndexAtPoint(measurement.toolType, measurement.points, point, rect)
   if (handleIndex != null) {
     return { hit: true, handleIndex, score: 0 }
@@ -288,8 +376,9 @@ export function isMeasurementHit(
   }
 
   if (measurement.toolType === 'freeform' && measurement.points.length >= 3) {
-    const sampledFreeformPoints = sampleSmoothCurvePoints(measurement.points, true)
-    const edgeHit = getPolylineHitResult(sampledFreeformPoints, point, rect)
+    const sampledFreeformPoints = measurement.outlinePoints ?? editedFreeformOutline(measurement) ??
+      sampleSmoothCurvePoints(measurement.points, true)
+    const edgeHit = getPolylineHitResult(sampledFreeformPoints, point, rect, true)
     if (edgeHit.hit) {
       return edgeHit
     }
@@ -302,6 +391,18 @@ export function isMeasurementHit(
   }
 
   if ((measurement.toolType === 'rect' || measurement.toolType === 'ellipse') && measurement.points.length >= 2) {
+    if (measurement.points.length === 4) {
+      const [a,b,,d] = measurement.points
+      const uv = roiBasisCoordinates(a,b,d,point)
+      if (!uv) return { hit:false, handleIndex:null, score:Infinity }
+      const [u,v] = uv
+      const ellipse = measurement.toolType === 'ellipse'
+      const radius = (2*u-1)**2 + (2*v-1)**2
+      const hit = ellipse ? radius <= 1 + 1e-12 : Math.min(u,v,1-u,1-v) >= -1e-12
+      const area = Math.abs((b.x-a.x)*(d.y-a.y)-(b.y-a.y)*(d.x-a.x)) * rect.width * rect.height
+      const edgeScore = ellipse ? Math.abs(radius-1)*100 : Math.min(u,1-u,v,1-v)*Math.sqrt(area)
+      return { hit, handleIndex:null, score:hit ? edgeScore + area * .0001 : Infinity }
+    }
     const bounds = getRectRoiBounds(measurement.points)
     if (!bounds) {
       return { hit: false, handleIndex: null, score: Number.POSITIVE_INFINITY }
@@ -397,6 +498,8 @@ export function resolveMeasurementPointerDownIntent(params: {
         measurementId: existingDraft.measurementId,
         toolType: existingDraft.toolType,
         points: existingDraft.points,
+        freeformMode: existingDraft.freeformMode,
+        pixelToViewport: existingDraft.pixelToViewport,
         labelLines: existingDraft.labelLines ?? []
       },
       point,
@@ -451,14 +554,17 @@ export function translateMeasurementPoints(
     return points
   }
 
-  const clampedDeltaX = Math.max(
-    Math.max(...points.map((currentPoint) => -currentPoint.x)),
-    Math.min(deltaX, Math.min(...points.map((currentPoint) => 1 - currentPoint.x)))
-  )
-  const clampedDeltaY = Math.max(
-    Math.max(...points.map((currentPoint) => -currentPoint.y)),
-    Math.min(deltaY, Math.min(...points.map((currentPoint) => 1 - currentPoint.y)))
-  )
+  function allowedDelta(axis: 'x' | 'y', requested: number): number {
+    let min = Infinity, max = -Infinity
+    for (const point of points) {
+      min = Math.min(min, point[axis])
+      max = Math.max(max, point[axis])
+    }
+    // Zoom or pan can already put handles outside. Include zero so starting
+    // an edit never moves the ROI; oversized shapes can slide between edges.
+    return Math.max(Math.min(0, -min, 1-max), Math.min(requested, Math.max(0, -min, 1-max)))
+  }
+  const clampedDeltaX = allowedDelta('x', deltaX), clampedDeltaY = allowedDelta('y', deltaY)
 
   return points.map((currentPoint) => ({
     x: currentPoint.x + clampedDeltaX,

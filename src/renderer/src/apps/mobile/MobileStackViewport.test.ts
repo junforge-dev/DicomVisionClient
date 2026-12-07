@@ -246,6 +246,12 @@ describe('MobileStackViewport', () => {
     await dispatchPointerEvent(stage.element, 'pointerup', { clientX: 50, clientY: 50, pointerId: 2, timeStamp: 510 })
     await dispatchPointerEvent(stage.element, 'pointerdown', { clientX: 50, clientY: 50, pointerId: 3, timeStamp: 700 })
     await dispatchPointerEvent(stage.element, 'pointerup', { clientX: 50, clientY: 50, pointerId: 3, timeStamp: 710 })
+    expect(wrapper.emitted('measurementCreate')).toBeUndefined()
+
+    for (const [pointerId, clientX, clientY, timeStamp] of [[4,10,10,1200],[5,50,50,1600],[6,70,20,2000],[7,70,20,2100]]) {
+      await dispatchPointerEvent(stage.element, 'pointerdown', {clientX,clientY,pointerId,timeStamp})
+      await dispatchPointerEvent(stage.element, 'pointerup', {clientX,clientY,pointerId,timeStamp:timeStamp+10})
+    }
 
     const payload = wrapper.emitted('measurementCreate')?.[0]?.[0] as {
       points: Array<{ x: number; y: number }>
@@ -254,7 +260,8 @@ describe('MobileStackViewport', () => {
     expect(payload.toolType).toBe('curve')
     expect(payload.points).toEqual([
       { x: 0.1, y: 0.1 },
-      { x: 0.5, y: 0.5 }
+      { x: 0.5, y: 0.5 },
+      { x: 0.7, y: 0.2 }
     ])
   })
 })

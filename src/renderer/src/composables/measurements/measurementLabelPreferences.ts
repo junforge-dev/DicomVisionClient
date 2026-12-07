@@ -3,6 +3,16 @@ import type { MeasurementDraft, MeasurementOverlay, MeasurementToolType } from '
 
 const ROI_TOOL_TYPES = new Set<MeasurementToolType>(['rect', 'ellipse', 'freeform'])
 
+export function roiStatOptionLabel(option: RoiStatPreference, zh: boolean): string {
+  return option.key === 'perimeter' ? (zh ? '周长（自由手绘 ROI）' : 'Perimeter (freeform ROI)') : option.label
+}
+
+// Both producers supply the distance. Never infer it from rounded Area/Size text.
+export function allowPerimeterLabel(line: string, tool: MeasurementToolType, enabled: boolean): boolean {
+  if (!/^\s*(?:(?:CT|PET)\s+)?Perimeter\b/i.test(line)) return true
+  return tool === 'freeform' && enabled && /^Perimeter\s+(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?\s+(?:mm|px)$/i.test(line.trim())
+}
+
 interface ParsedLabelLine {
   key: string | null
   value: string
@@ -14,7 +24,7 @@ interface ParsedSizeLine {
 }
 
 function parseLabelLine(line: string): ParsedLabelLine {
-  const normalized = line.trim()
+  const normalized = line.trim().replace(/^(?:CT|PET)\s+/i, '')
   const match = normalized.match(/^([A-Za-z][A-Za-z/-]*)\s+(.+)$/)
   if (!match) {
     return {
@@ -30,16 +40,11 @@ function parseLabelLine(line: string): ParsedLabelLine {
 }
 
 function appendSharedUnit(primary: string, secondary: string): string {
-  if (/[A-Za-z%]/.test(primary)) {
-    return primary
-  }
-
-  const unitMatch = secondary.match(/([A-Za-z%][A-Za-z0-9^/%.-]*)\s*$/)
-  if (!unitMatch) {
-    return primary
-  }
-
-  return `${primary} ${unitMatch[1]}`
+  // Copy only the unit token. The two numbers are already formatted for display.
+  const numberPrefix = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/i
+  if (primary.match(numberPrefix)?.[0] !== primary) return primary
+  const unit = secondary.replace(numberPrefix, '').trim()
+  return /^[A-Za-z%][A-Za-z0-9^/%.-]*$/.test(unit) ? `${primary} ${unit}` : primary
 }
 
 function parseSizeLine(line: string): ParsedSizeLine | null {
@@ -60,7 +65,8 @@ function buildEnabledStatKeySet(roiStatOptions: RoiStatPreference[]): Set<string
 }
 
 function normalizeLabelKey(key: string): string {
-  return key.trim().toLowerCase()
+  const normalized = key.trim().toLowerCase()
+  return normalized === 'sd' ? 'stddev' : normalized
 }
 
 export function filterMeasurementLabelLines(
@@ -75,6 +81,7 @@ export function filterMeasurementLabelLines(
   const enabledStatKeys = buildEnabledStatKeySet(roiStatOptions)
 
   return labelLines.flatMap((line) => {
+    if (!allowPerimeterLabel(line, toolType, enabledStatKeys.has('perimeter'))) return []
     const sizeLine = parseSizeLine(line)
     if (sizeLine) {
       const nextLines: string[] = []
@@ -100,6 +107,7 @@ export function filterMeasurementOverlayByPreferences(
   measurement: MeasurementOverlay,
   roiStatOptions: RoiStatPreference[]
 ): MeasurementOverlay {
+  if (measurement.toolType === 'polyline') return measurement
   return {
     ...measurement,
     labelLines: filterMeasurementLabelLines(measurement.toolType, measurement.labelLines ?? [], roiStatOptions)

@@ -281,7 +281,7 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.wrapper.unmount()
   })
 
-  it('hides DICOM SR and GSPS export options for 3D and MPR views', async () => {
+  it('offers MPR SR only on an eligible target plane, never MPR GSPS', async () => {
     const harness = mountToolbarHarness({
       ...create3dTab(),
       render3dMode: 'volume'
@@ -291,7 +291,7 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     const getExportValues = () =>
       harness.toolbar.activeTools.value.find((tool) => tool.key === 'export')?.options?.map((option) => option.value) ?? []
 
-    expect(getExportValues()).toEqual(['png', 'dicom'])
+    expect(getExportValues()).toEqual(['png', 'preview:png', 'dicom'])
 
     harness.activeTab.value = {
       ...create3dTab(),
@@ -300,7 +300,19 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
       viewType: 'MPR'
     }
     await nextTick()
-    expect(getExportValues()).toEqual(['png', 'dicom'])
+    const csv = import.meta.env.VITE_CLIENT_SLICE_RENDERING === '1' ? ['measurement-csv'] : []
+    expect(getExportValues()).toEqual(['png', 'preview:png', 'dicom', ...csv])
+
+    harness.activeTab.value.viewportMeasurements = {
+      'mpr-cor': [{measurementId:'r',toolType:'freeform',points:[],outlinePoints:[{x:.2,y:.3},{x:.6,y:.5},{x:.3,y:.7}],labelLines:[]}],
+      'mpr-ax': [{measurementId:'l',toolType:'line',points:[],labelLines:[]}]
+    }
+    harness.activeViewportKey.value = 'mpr-cor'
+    expect(getExportValues()).toEqual(['png', 'preview:png', 'dicom', 'dicom-sr', ...csv])
+    harness.activeViewportKey.value = 'mpr-ax'
+    expect(getExportValues()).not.toContain('dicom-sr')
+    harness.activeTab.value.viewportImages = {'mpr-ax':'slice:ax'}
+    expect(getExportValues()).toContain('dicom-sr')
 
     harness.activeTab.value = {
       ...create3dTab(),
@@ -309,7 +321,7 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
       viewType: 'Stack'
     }
     await nextTick()
-    expect(getExportValues()).toEqual(['png', 'dicom', 'dicom-sr', 'dicom-gsps'])
+    expect(getExportValues()).toEqual(['png', 'preview:png', 'dicom', 'dicom-sr', ...csv, 'dicom-gsps'])
 
     harness.wrapper.unmount()
   })
@@ -1143,8 +1155,10 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
       'exportTarget:fusion-overlay-ax',
       'exportTarget:fusion-pet-cor-mip',
       'png',
+      'preview:png',
       'dicom',
       'dicom-sr',
+      ...(import.meta.env.VITE_CLIENT_SLICE_RENDERING === '1' ? ['measurement-csv'] : []),
       'dicom-gsps'
     ])
     expect(exportTool.options?.find((option) => option.value === 'exportTarget:fusion-overlay-ax')?.checked).toBe(true)
@@ -1506,7 +1520,35 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     await nextTick()
     harness.toolbar.selectToolOption(exportTool, 'dicom')
     expect(harness.exportCurrentView).toHaveBeenCalledWith('dicom', 'compare-a')
+    harness.toolbar.selectToolOption(exportTool, 'preview:png')
+    expect(harness.exportCurrentView).toHaveBeenLastCalledWith('png', 'compare-a', true)
+    expect(harness.toolbar.stackToolSelections.value.export).toBe('dicom')
+    harness.activeTab.value = create3dTab()
+    await nextTick()
+    harness.toolbar.applyTool(harness.toolbar.activeTools.value.find(tool => tool.key === 'export')!)
+    expect(harness.exportCurrentView).toHaveBeenLastCalledWith('dicom', undefined)
     harness.wrapper.unmount()
+  })
+
+  it('never dispatches the preview command as a format or from a stale unsupported menu', async () => {
+    const harness = mountToolbarHarness(create3dTab())
+    try {
+      const tool = harness.toolbar.activeTools.value.find(item => item.key === 'export')!
+      harness.toolbar.stackToolSelections.value.export = 'preview:png'
+      harness.toolbar.applyTool(tool)
+      expect(harness.exportCurrentView).toHaveBeenCalledExactlyOnceWith('png', undefined)
+
+      harness.activeTab.value = create3dTab({
+        viewType: '4D',
+        petInfo: { seriesId: 'pet', petUnit: 'source', petUnitLabel: 'BQML', petWindowMin: 0, petWindowMax: 12000, pseudocolorPreset: 'pet' }
+      })
+      await nextTick()
+      expect(harness.toolbar.activeTools.value.some(item => item.key === 'export')).toBe(false)
+      harness.toolbar.selectToolOption(tool, 'preview:png')
+      expect(harness.exportCurrentView).toHaveBeenCalledTimes(1)
+    } finally {
+      harness.wrapper.unmount()
+    }
   })
 
   it('selects MPR segmentation threshold and VOI operations', async () => {

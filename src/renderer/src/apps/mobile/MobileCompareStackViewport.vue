@@ -531,6 +531,7 @@ watch(
         compact-loading
         :render-surface-active="true"
         :image-src="pane.imageSrc"
+        :export-view-id="compareTab?.compareViewIds?.[pane.key]"
         :is-loading="Boolean(compareTab?.compareViewIds?.[pane.key]) && (!pane.imageSrc || isViewLoading)"
         loading-label="Loading compare view..."
         :alt="pane.title"

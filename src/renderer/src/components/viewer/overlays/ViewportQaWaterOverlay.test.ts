@@ -22,6 +22,20 @@ const readyAnalysis: QaWaterAnalysis = {
 }
 
 describe('ViewportQaWaterOverlay', () => {
+  it('uses both signed axes of the projected sampling disk', () => {
+    const wrapper = mount(ViewportQaWaterOverlay, {
+      props: {
+        analysis: { ...readyAnalysis, rois: [{ ...readyAnalysis.rois[0],
+          axisX: [0, 0.2], axisY: [-0.04, 0], kind: 'noise' }] },
+        imageFrame: { left: 10, top: 20, width: 200, height: 100 }
+      }
+    })
+    const circle = wrapper.get('circle')
+    expect(circle.attributes('transform')).toBe('matrix(0 20 -8 0 110 70)')
+    expect(circle.attributes('r')).toBe('1')
+    expect(circle.attributes('vector-effect')).toBe('non-scaling-stroke')
+  })
+
   it('renders only ROI markers for ready QA analysis', () => {
     const wrapper = mount(ViewportQaWaterOverlay, {
       props: {

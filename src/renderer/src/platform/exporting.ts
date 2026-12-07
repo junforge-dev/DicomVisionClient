@@ -1,4 +1,5 @@
 import { viewerRuntime } from './runtime'
+import { asFileBlob } from './filePayload'
 import type { ExportPreference } from '../composables/ui/useUiPreferences'
 
 const WEB_EXPORT_DB_NAME = 'dicomvision-export-storage'
@@ -16,6 +17,7 @@ type PermissionedFileSystemDirectoryHandle = FileSystemDirectoryHandle & {
 }
 
 export interface ExportedFileResult {
+  revealFailed?: boolean
   directoryPath?: string | null
   filePath?: string | null
   locationDescription: string | null
@@ -83,6 +85,12 @@ async function writeStoredWebExportDirectory(handle: FileSystemDirectoryHandle):
   })
 }
 
+export async function captureExportDirectory(preference: SaveFilePreference): Promise<FileSystemDirectoryHandle | null> {
+  return preference.locationMode === 'custom' && viewerRuntime.platform !== 'desktop'
+    ? readStoredWebExportDirectory()
+    : null
+}
+
 export async function clearStoredWebExportDirectory(): Promise<void> {
   if (typeof window === 'undefined' || !window.indexedDB) {
     return
@@ -136,8 +144,8 @@ export async function chooseCustomExportDirectory(): Promise<{ desktopDirectory?
   return { webDirectoryName: handle.name }
 }
 
-function triggerBrowserDownload(fileName: string, data: Uint8Array, mimeType: string): void {
-  const blob = new Blob([new Uint8Array(data)], { type: mimeType })
+function triggerBrowserDownload(fileName: string, data: Blob | Uint8Array, mimeType: string): void {
+  const blob = asFileBlob(data, mimeType)
   const objectUrl = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = objectUrl
@@ -146,9 +154,10 @@ function triggerBrowserDownload(fileName: string, data: Uint8Array, mimeType: st
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
 }
 
-async function ensureWebExportDirectoryPermission(handle: FileSystemDirectoryHandle): Promise<boolean> {
+async function ensureWebExportDirectoryPermission(handle: FileSystemDirectoryHandle, signal?: AbortSignal): Promise<boolean> {
   const permissionedHandle = handle as PermissionedFileSystemDirectoryHandle
   const currentPermission = await permissionedHandle.queryPermission({ mode: 'readwrite' })
+  signal?.throwIfAborted()
   if (currentPermission === 'granted') {
     return true
   }
@@ -157,7 +166,7 @@ async function ensureWebExportDirectoryPermission(handle: FileSystemDirectoryHan
   return requestedPermission === 'granted'
 }
 
-async function resolveUniqueWebFileName(directoryHandle: FileSystemDirectoryHandle, fileName: string): Promise<string> {
+async function createUniqueWebFile(directoryHandle: FileSystemDirectoryHandle, fileName: string, signal?: AbortSignal): Promise<FileSystemFileHandle> {
   const dotIndex = fileName.lastIndexOf('.')
   const stem = dotIndex > 0 ? fileName.slice(0, dotIndex) : fileName
   const extension = dotIndex > 0 ? fileName.slice(dotIndex) : ''
@@ -165,29 +174,56 @@ async function resolveUniqueWebFileName(directoryHandle: FileSystemDirectoryHand
   let suffix = 1
 
   while (true) {
+    signal?.throwIfAborted()
     try {
       await directoryHandle.getFileHandle(candidateName, { create: false })
-      candidateName = `${stem}-${suffix}${extension}`
-      suffix += 1
-    } catch {
-      return candidateName
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error
+      if (error.name === 'NotFoundError') {
+        signal?.throwIfAborted()
+        return directoryHandle.getFileHandle(candidateName, { create: true })
+      }
+      if (error.name !== 'TypeMismatchError') throw error
     }
+    candidateName = `${stem}-${suffix++}${extension}`
   }
 }
 
-export async function saveBinaryFile(params: {
-  data: Uint8Array
+let localReservation: Promise<unknown> = Promise.resolve()
+
+async function reserveWebExportFile(directory: FileSystemDirectoryHandle, fileName: string, signal?: AbortSignal): Promise<FileSystemFileHandle> {
+  const reserve = () => createUniqueWebFile(directory, fileName, signal)
+  // Suffixes can collide even for different requested names. Lock only until the file exists.
+  if (navigator.locks) return await navigator.locks.request('dicomvision-export-filename', { signal }, reserve)
+  const result = localReservation.then(reserve)
+  localReservation = result.then(() => undefined, () => undefined)
+  return result
+}
+
+interface SaveFileParams<T extends Uint8Array | Blob> {
+  data: T
   fileName: string
   mimeType: string
   preference: SaveFilePreference
-}): Promise<ExportedFileResult> {
+  directory?: FileSystemDirectoryHandle | null
+  signal?: AbortSignal
+}
+
+export function saveBinaryFile(params: SaveFileParams<Uint8Array>): Promise<ExportedFileResult> {
+  return saveFilePayload(params)
+}
+
+export async function saveFilePayload(params: SaveFileParams<Blob | Uint8Array>): Promise<ExportedFileResult> {
+  params.signal?.throwIfAborted()
   if (viewerRuntime.platform === 'desktop') {
+    const data = params.data instanceof Blob ? new Uint8Array(await params.data.arrayBuffer()) : params.data
+    params.signal?.throwIfAborted()
     const directoryPath = params.preference.locationMode === 'custom' ? params.preference.desktopDirectory?.trim() : null
     const savedPath =
       (await window.viewerApi?.saveExportFile?.({
         fileName: params.fileName,
         directoryPath: directoryPath || null,
-        data: params.data
+        data
       })) ?? null
     if (!savedPath?.filePath) {
       throw new Error('Desktop export did not return a saved file path.')
@@ -201,22 +237,34 @@ export async function saveBinaryFile(params: {
   }
 
   if (params.preference.locationMode === 'custom') {
-    const directoryHandle = await readStoredWebExportDirectory()
-    if (directoryHandle && (await ensureWebExportDirectoryPermission(directoryHandle))) {
-      const fileName = await resolveUniqueWebFileName(directoryHandle, params.fileName)
-      const fileHandle = await directoryHandle.getFileHandle(fileName, { create: true })
+    const directoryHandle = params.directory === undefined ? await captureExportDirectory(params.preference) : params.directory
+    params.signal?.throwIfAborted()
+    if (directoryHandle && (await ensureWebExportDirectoryPermission(directoryHandle, params.signal))) {
+      const fileHandle = await reserveWebExportFile(directoryHandle, params.fileName, params.signal)
+      params.signal?.throwIfAborted()
       const writable = await fileHandle.createWritable()
-      await writable.write(new Uint8Array(params.data))
-      await writable.close()
+      try {
+        params.signal?.throwIfAborted()
+        await writable.write(asFileBlob(params.data, params.mimeType))
+        // close() commits the staged bytes. A cancellation after that point cannot undo the save.
+        params.signal?.throwIfAborted()
+        await writable.close()
+      } catch (error) {
+        // Abort our stream, not the directory entry: the chosen name may have been reused.
+        await writable.abort().catch(() => undefined)
+        throw error
+      }
+      const filePath = `${directoryHandle.name}/${fileHandle.name}`
       return {
         directoryPath: directoryHandle.name,
-        filePath: `${directoryHandle.name}/${fileName}`,
-        locationDescription: `${directoryHandle.name}/${fileName}`,
+        filePath,
+        locationDescription: filePath,
         mode: 'filesystem'
       }
     }
   }
 
+  params.signal?.throwIfAborted()
   triggerBrowserDownload(params.fileName, params.data, params.mimeType)
   return {
     locationDescription: null,
@@ -227,14 +275,18 @@ export async function saveBinaryFile(params: {
 export async function saveExportedFile(params: {
   data: Uint8Array
   exportPreference: ExportPreference
+  directory?: FileSystemDirectoryHandle | null
   fileName: string
   mimeType: string
+  signal?: AbortSignal
 }): Promise<ExportedFileResult> {
   return saveBinaryFile({
     data: params.data,
     fileName: params.fileName,
     mimeType: params.mimeType,
-    preference: params.exportPreference
+    preference: params.exportPreference,
+    directory: params.directory,
+    signal: params.signal
   })
 }
 

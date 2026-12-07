@@ -1,5 +1,6 @@
 import { computed, reactive, watch } from 'vue'
 import { PSEUDOCOLOR_PRESET_OPTIONS } from '../../constants/pseudocolor'
+import { DEFAULT_CUSTOM_PNG_LONG_EDGE, isPngLongEdge, normalizePngSizePreset, type PngSizePreset } from '../../constants/pngExportSize'
 import { loadUiPreferencesFromStorage, saveUiPreferencesToStorage } from '../../platform/preferencesStorage'
 import {
   DEFAULT_MPR_LAYOUT_KEY,
@@ -74,6 +75,7 @@ export interface ScaleBarPreference {
 }
 
 export type MeasurementLineStyle = 'solid' | 'dash'
+export type MeasurementDecimalPlaces = 'auto' | 0 | 1 | 2 | 3
 
 export interface MeasurementStylePreference {
   editingColor: string
@@ -114,6 +116,11 @@ export interface ExportPreference {
   includePngAnnotations: boolean
   includePngCornerInfo: boolean
   includePngMeasurements: boolean
+  includePngDirections?: boolean
+  includePngScale?: boolean
+  revealPngAfterSave?: boolean
+  pngSizePreset?: PngSizePreset
+  pngCustomLongEdge?: number
   useDefaultFileName: boolean
   webDirectoryName: string | null
 }
@@ -177,7 +184,8 @@ export interface RoiStatPreference {
   enabled: boolean
 }
 
-export type QaWaterMetricKey = 'accuracy' | 'uniformity' | 'noise'
+export type { QaWaterMetricKey } from '../../types/viewer'
+import type { QaWaterMetricKey } from '../../types/viewer'
 export interface QaWaterMetricPreference {
   key: QaWaterMetricKey
   label: string
@@ -209,6 +217,8 @@ interface UiPreferencesState {
   scaleBarPreference: ScaleBarPreference
   viewportCornerInfoPreference: ViewportCornerInfoPreference
   measurementStylePreference: MeasurementStylePreference
+  linkMeasurementLabelToShape: boolean
+  measurementDecimalPlaces: MeasurementDecimalPlaces
   drawingScopePreference: DrawingScopePreference
   workspaceDockPreference: WorkspaceDockPreference
   mprSegmentationStylePreference: MprSegmentationStylePreference
@@ -218,6 +228,8 @@ interface UiPreferencesState {
   pacsPreference: PacsPreference
   exportPreference: ExportPreference
   qaWaterMetrics: QaWaterMetricPreference[]
+  mtfFrequencyUnit: 'lp/mm' | 'lp/cm'
+  mtfSensitivityPercent: number
   roiStatOptions: RoiStatPreference[]
   customWindowPresets: StoredCustomWindowPreset[]
 }
@@ -441,6 +453,11 @@ function createDefaultExportPreference(): ExportPreference {
     includePngAnnotations: true,
     includePngCornerInfo: true,
     includePngMeasurements: true,
+    includePngDirections: true,
+    includePngScale: true,
+    revealPngAfterSave: false,
+    pngSizePreset: 'current',
+    pngCustomLongEdge: DEFAULT_CUSTOM_PNG_LONG_EDGE,
     useDefaultFileName: true,
     webDirectoryName: null
   }
@@ -494,7 +511,7 @@ function createDefaultPacsPreference(): PacsPreference {
   }
 }
 
-function createDefaultRoiStatOptions(): RoiStatPreference[] {
+export function createDefaultRoiStatOptions(): RoiStatPreference[] {
   return [
     { key: 'mean', label: 'Mean', enabled: true },
     { key: 'max', label: 'Max', enabled: true },
@@ -502,7 +519,8 @@ function createDefaultRoiStatOptions(): RoiStatPreference[] {
     { key: 'area', label: 'Area', enabled: true },
     { key: 'stddev', label: 'StdDev', enabled: true },
     { key: 'width', label: 'Width', enabled: true },
-    { key: 'height', label: 'Height', enabled: true }
+    { key: 'height', label: 'Height', enabled: true },
+    { key: 'perimeter', label: 'Perimeter', enabled: true }
   ]
 }
 
@@ -510,7 +528,8 @@ function createDefaultQaWaterMetrics(): QaWaterMetricPreference[] {
   return [
     { key: 'accuracy', label: 'Accuracy', enabled: true },
     { key: 'uniformity', label: 'Uniformity', enabled: true },
-    { key: 'noise', label: 'Noise', enabled: true }
+    { key: 'noise', label: 'Noise', enabled: true },
+    { key: 'air', label: 'External air', enabled: false }
   ]
 }
 
@@ -532,6 +551,8 @@ function createDefaultState(): UiPreferencesState {
     scaleBarPreference: createDefaultScaleBarPreference(),
     viewportCornerInfoPreference: createDefaultViewportCornerInfoPreference(),
     measurementStylePreference: createDefaultMeasurementStylePreference(),
+    linkMeasurementLabelToShape: false,
+    measurementDecimalPlaces: 'auto',
     drawingScopePreference: createDefaultDrawingScopePreference(),
     workspaceDockPreference: createDefaultWorkspaceDockPreference(),
     mprSegmentationStylePreference: createDefaultMprSegmentationStylePreference(),
@@ -541,6 +562,8 @@ function createDefaultState(): UiPreferencesState {
     pacsPreference: createDefaultPacsPreference(),
     exportPreference: createDefaultExportPreference(),
     qaWaterMetrics: createDefaultQaWaterMetrics(),
+    mtfFrequencyUnit: 'lp/mm',
+    mtfSensitivityPercent: 20,
     roiStatOptions: createDefaultRoiStatOptions(),
     customWindowPresets: []
   }
@@ -910,6 +933,11 @@ function normalizeExportPreference(value: unknown): ExportPreference {
       typeof record?.includePngCornerInfo === 'boolean' ? record.includePngCornerInfo : defaults.includePngCornerInfo,
     includePngMeasurements:
       typeof record?.includePngMeasurements === 'boolean' ? record.includePngMeasurements : legacyPngOverlays,
+    includePngDirections: typeof record?.includePngDirections === 'boolean' ? record.includePngDirections : defaults.includePngDirections,
+    includePngScale: typeof record?.includePngScale === 'boolean' ? record.includePngScale : defaults.includePngScale,
+    revealPngAfterSave: record?.revealPngAfterSave === true,
+    pngSizePreset: normalizePngSizePreset(record?.pngSizePreset, record?.pngCustomLongEdge),
+    pngCustomLongEdge: isPngLongEdge(record?.pngCustomLongEdge) ? record.pngCustomLongEdge : DEFAULT_CUSTOM_PNG_LONG_EDGE,
     useDefaultFileName:
       typeof record?.useDefaultFileName === 'boolean' ? record.useDefaultFileName : defaults.useDefaultFileName,
     webDirectoryName:
@@ -1051,6 +1079,8 @@ function applyState(nextState: UiPreferencesState): void {
   state.scaleBarPreference = nextState.scaleBarPreference
   state.viewportCornerInfoPreference = nextState.viewportCornerInfoPreference
   state.measurementStylePreference = nextState.measurementStylePreference
+  state.linkMeasurementLabelToShape = nextState.linkMeasurementLabelToShape
+  state.measurementDecimalPlaces = nextState.measurementDecimalPlaces
   state.drawingScopePreference = nextState.drawingScopePreference
   state.workspaceDockPreference = nextState.workspaceDockPreference
   state.mprSegmentationStylePreference = nextState.mprSegmentationStylePreference
@@ -1060,6 +1090,8 @@ function applyState(nextState: UiPreferencesState): void {
   state.pacsPreference = nextState.pacsPreference
   state.exportPreference = nextState.exportPreference
   state.qaWaterMetrics = nextState.qaWaterMetrics
+  state.mtfFrequencyUnit = nextState.mtfFrequencyUnit
+  state.mtfSensitivityPercent = nextState.mtfSensitivityPercent
   state.roiStatOptions = nextState.roiStatOptions
   state.customWindowPresets = nextState.customWindowPresets
   syncDocumentTheme(nextState.themeId)
@@ -1094,6 +1126,8 @@ function serializeState(): UiPreferencesState {
       customDarkColor: state.viewportCornerInfoPreference.customDarkColor,
       customLightColor: state.viewportCornerInfoPreference.customLightColor
     },
+    linkMeasurementLabelToShape: state.linkMeasurementLabelToShape,
+    measurementDecimalPlaces: state.measurementDecimalPlaces,
     measurementStylePreference: {
       editingColor: state.measurementStylePreference.editingColor,
       completedColor: state.measurementStylePreference.completedColor,
@@ -1144,10 +1178,17 @@ function serializeState(): UiPreferencesState {
       includePngAnnotations: state.exportPreference.includePngAnnotations,
       includePngCornerInfo: state.exportPreference.includePngCornerInfo,
       includePngMeasurements: state.exportPreference.includePngMeasurements,
+      includePngDirections: state.exportPreference.includePngDirections,
+      includePngScale: state.exportPreference.includePngScale,
+      revealPngAfterSave: state.exportPreference.revealPngAfterSave,
+      pngSizePreset: state.exportPreference.pngSizePreset,
+      pngCustomLongEdge: state.exportPreference.pngCustomLongEdge,
       useDefaultFileName: state.exportPreference.useDefaultFileName,
       webDirectoryName: state.exportPreference.webDirectoryName
     },
     qaWaterMetrics: state.qaWaterMetrics.map((item) => ({ ...item })),
+    mtfFrequencyUnit: state.mtfFrequencyUnit,
+    mtfSensitivityPercent: state.mtfSensitivityPercent,
     roiStatOptions: state.roiStatOptions.map((item) => ({ ...item })),
     customWindowPresets: state.customWindowPresets.map((item) => ({
       id: item.id,
@@ -1231,6 +1272,8 @@ async function hydrateState(): Promise<void> {
           normalizeViewportCornerInfoPreference(parsed.viewportCornerInfoPreference)
         ),
         measurementStylePreference: normalizeMeasurementStylePreference(parsed.measurementStylePreference),
+        linkMeasurementLabelToShape: parsed.linkMeasurementLabelToShape === true,
+        measurementDecimalPlaces: normalizeMeasurementDecimalPlaces(parsed.measurementDecimalPlaces),
         drawingScopePreference: normalizeDrawingScopePreference(parsed.drawingScopePreference),
         workspaceDockPreference,
         mprSegmentationStylePreference: normalizeMprSegmentationStylePreference(parsed.mprSegmentationStylePreference),
@@ -1240,6 +1283,8 @@ async function hydrateState(): Promise<void> {
         pacsPreference: normalizePacsPreference(parsed.pacsPreference),
         exportPreference: normalizeExportPreference(parsed.exportPreference),
         qaWaterMetrics: normalizeQaWaterMetrics(parsed.qaWaterMetrics),
+        mtfFrequencyUnit: parsed.mtfFrequencyUnit === 'lp/cm' ? 'lp/cm' : 'lp/mm',
+        mtfSensitivityPercent: validSensitivity(parsed.mtfSensitivityPercent) ? parsed.mtfSensitivityPercent : 20,
         roiStatOptions: normalizeRoiStatOptions(parsed.roiStatOptions),
         customWindowPresets
       })
@@ -1273,6 +1318,14 @@ watch(
   { immediate: true }
 )
 
+function validSensitivity(value:unknown):value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100
+}
+
+function normalizeMeasurementDecimalPlaces(value: unknown): MeasurementDecimalPlaces {
+  return value === 0 || value === 1 || value === 2 || value === 3 ? value : 'auto'
+}
+
 export function useUiPreferences() {
   const windowPresets = computed<WindowTemplatePreset[]>(() => [
     ...systemWindowPresets,
@@ -1295,6 +1348,20 @@ export function useUiPreferences() {
     get: () => state.viewportAutoFitEnabled,
     set: (value: boolean) => {
       state.viewportAutoFitEnabled = value !== false
+      void persistState()
+    }
+  })
+  const linkMeasurementLabelToShape = computed({
+    get: () => state.linkMeasurementLabelToShape,
+    set: (value: boolean) => {
+      state.linkMeasurementLabelToShape = value === true
+      void persistState()
+    }
+  })
+  const measurementDecimalPlaces = computed({
+    get: () => state.measurementDecimalPlaces,
+    set: (value: MeasurementDecimalPlaces) => {
+      state.measurementDecimalPlaces = normalizeMeasurementDecimalPlaces(value)
       void persistState()
     }
   })
@@ -1541,10 +1608,18 @@ export function useUiPreferences() {
     hangingProtocolRules: computed(() => state.hangingProtocolRules),
     drawingScopePreference: computed(() => state.drawingScopePreference),
     measurementStylePreference: computed(() => state.measurementStylePreference),
+    linkMeasurementLabelToShape,
+    measurementDecimalPlaces,
     mprSegmentationStylePreference: computed(() => state.mprSegmentationStylePreference),
     mprDefaultLayoutKey,
     pacsPreference: computed(() => state.pacsPreference),
     qaWaterMetrics: computed(() => state.qaWaterMetrics),
+    mtfFrequencyUnit: computed(()=>state.mtfFrequencyUnit),
+    mtfSensitivityPercent: computed(()=>state.mtfSensitivityPercent),
+    setMtfSensitivityPercent(value:number) {
+      if (validSensitivity(value)) { state.mtfSensitivityPercent=value; void persistState() }
+    },
+    setMtfFrequencyUnit(unit:'lp/mm'|'lp/cm'){state.mtfFrequencyUnit=unit;void persistState()},
     roiStatOptions: computed(() => state.roiStatOptions),
     scaleBarPreference: computed(() => state.scaleBarPreference),
     viewportCornerInfoPreference: computed(() => state.viewportCornerInfoPreference),

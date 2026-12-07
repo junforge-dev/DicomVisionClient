@@ -1,6 +1,11 @@
 import { api } from '../../../services/api'
-import { captureNumericExport } from '../../../rendering/slice/export'
-import { saveExportedFile, type ExportedFileResult } from '../../../platform/exporting'
+import { pngExportLongEdge } from '../../../constants/pngExportSize'
+import { asFileBlob } from '../../../platform/filePayload'
+import { captureMeasurementCsv, captureNumericExport } from '../../../rendering/slice/export'
+import { getPresentedExportFrame, getPresentedNumericCorners, type PresentedPngGuides } from '../../../rendering/presentedExportFrame'
+import type { ViewExportRequest } from '@shared/generated/backendApi'
+import { captureExportDirectory, openExportLocation, saveFilePayload, type ExportedFileResult } from '../../../platform/exporting'
+import { viewerRuntime } from '../../../platform/runtime'
 import type { ExportPreference } from '../../ui/useUiPreferences'
 import type { AnnotationOverlay, CornerInfo, FusionPaneKey, MeasurementOverlay, MprViewportKey, ViewerTabItem } from '../../../types/viewer'
 import { getViewerExportFileExtension, getViewerExportFormatLabel, type ViewerExportFormat } from './viewExportFormat'
@@ -35,11 +40,17 @@ function cloneCornerInfo(cornerInfo: CornerInfo | null): CornerInfo | null {
   }
 }
 
-function cloneMeasurements(measurements: MeasurementOverlay[]): MeasurementOverlay[] {
+function cloneMeasurements(measurements: MeasurementOverlay[], numericBitmap = false): MeasurementOverlay[] {
   return measurements.map((measurement) => ({
     measurementId: measurement.measurementId,
     toolType: measurement.toolType,
-    points: measurement.points.map((point) => ({ x: point.x, y: point.y })),
+    // Projected numeric ROIs can extend beyond [0,1]. Their full source
+    // contour already travels in the snapshot; the overlay selects its ID.
+    points: (numericBitmap && measurement.toolType === 'polyline') ||
+      (measurement.toolType === 'freeform' && (numericBitmap || measurement.outlinePoints != null)) ? [] :
+      numericBitmap && (measurement.toolType === 'rect' || measurement.toolType === 'ellipse') && measurement.points.length === 4
+      && measurement.points.some(p => p.x < 0 || p.y < 0 || p.x > 1 || p.y > 1)
+      ? [] : measurement.points.map((point) => ({ x: point.x, y: point.y })),
     labelLines: [...measurement.labelLines]
   }))
 }
@@ -94,34 +105,14 @@ export function buildExportFileStem(activeTab: ViewerTabItem, activeViewportKey:
     return `${safeTitle}-${activeTab.viewType.toLowerCase()}`
   }
 
+  if (activeTab.viewType === 'MPR' && activeViewportKey === 'volume') return `${safeTitle}-mpr-volume`
   const viewportKey = resolveExportViewportKey(activeViewportKey)
   const viewportLabel =
     viewportKey === 'mpr-cor' ? 'cor' : viewportKey === 'mpr-sag' ? 'sag' : MPR_PRIMARY_VIEWPORT_KEY.replace('mpr-', '')
   return `${safeTitle}-mpr-${viewportLabel}`
 }
 
-function resolveExportViewId(activeTab: ViewerTabItem, activeViewportKey: string): string | null {
-  if (activeTab.viewType === 'CompareStack') {
-    return activeTab.compareViewIds?.[resolveComparePaneKey(activeViewportKey)] ?? null
-  }
-
-  if (activeTab.viewType === 'Layout') {
-    return resolveViewIdForTabViewport(activeTab, activeViewportKey) || null
-  }
-
-  if (activeTab.viewType === 'PETCTFusion') {
-    return activeTab.fusionViewIds?.[resolveFusionPaneKey(activeViewportKey)] ?? null
-  }
-
-  if (!isMprLikeViewType(activeTab.viewType)) {
-    return activeTab.viewId || null
-  }
-
-  const viewportKey = resolveExportViewportKey(activeViewportKey)
-  return activeTab.viewportViewIds?.[viewportKey] ?? null
-}
-
-export async function exportCurrentView(params: {
+export interface ViewExportParams {
   activeTab: ViewerTabItem | null
   activeViewportKey: string
   data?: Uint8Array | null
@@ -129,56 +120,143 @@ export async function exportCurrentView(params: {
   exportPreference: ExportPreference
   fileNameStem?: string | null
   overlays?: ViewerExportOverlays
-}): Promise<ExportedFileResult | null> {
-  const { activeTab, activeViewportKey, data, exportFormat, exportPreference, fileNameStem, overlays } = params
-  if (!activeTab || activeTab.viewType === 'Tag') {
-    return null
-  }
+  signal?: AbortSignal
+}
 
-  const viewId = resolveExportViewId(activeTab, activeViewportKey)
-  if (!viewId) {
-    return null
-  }
-  const clientSnapshot = data ? undefined : captureNumericExport(viewId, exportFormat, overlays?.annotations)
+export interface PreparedViewExport {
+  pngBlob(): Blob
+  save(fileNameStem?: string | null): Promise<ExportedFileResult | null>
+}
+
+function freezePngGuides(shown: PresentedPngGuides | undefined, selection: { directions: boolean; scale: boolean }, frameToken?: string) {
+  const directions = selection.directions && shown?.directions?.length ? shown.directions.map(label => ({ ...label })) : undefined
+  const scale = selection.scale && shown?.scale ? {
+    label: { ...shown.scale.label }, marks: shown.scale.marks.map(mark => ({ ...mark }))
+  } : undefined
+  if (!directions && !scale) return undefined
+  return { ...(frameToken && { frameToken }), ...(directions && { directions }), ...(scale && { scale }) }
+}
+
+async function captureExportBytes(viewId: string, params: ViewExportParams, pngLongEdge?: number): Promise<Uint8Array> {
+  const { activeViewportKey, data, exportFormat, overlays, exportPreference, signal } = params
+  if (exportFormat === 'measurement-csv') return captureMeasurementCsv(viewId)
+  if (data) return Uint8Array.from(data)
+  const captured = captureNumericExport(viewId, exportFormat, overlays?.annotations)
+  const clientSnapshot = captured && { ...captured, measurements: captured.measurements.map(item => ({
+    ...item, pixelPoints: item.pixelPoints.map(([x, y]): [number, number] => [x, y]), labelLines: [...item.labelLines]
+  })) }
   const structuredNumeric = clientSnapshot && (exportFormat === 'dicom-sr' || exportFormat === 'dicom-gsps')
+  let selectedOverlays = overlays
+  let exportFrameToken: string | undefined
+  let cornerInfoFrameToken: string | undefined
+  let pngGuides: ReturnType<typeof freezePngGuides>
+  const guideSelection = { directions: exportPreference.includePngDirections !== false, scale: exportPreference.includePngScale !== false }
+  if (clientSnapshot && exportFormat === 'png') {
+    const shown = getPresentedNumericCorners(viewId, activeViewportKey, clientSnapshot.frameId, clientSnapshot.dataVersion, guideSelection)
+    if (!shown) throw new Error('export-frame-unavailable')
+    pngGuides = freezePngGuides(shown.pngGuides, guideSelection)
+    selectedOverlays = {
+      annotations: overlays?.annotations ?? [], measurements: overlays?.measurements ?? [],
+      cornerInfo: exportPreference.includePngCornerInfo ? shown.cornerInfo : null
+    }
+  }
+  if (!clientSnapshot && exportFormat === 'png') {
+    const stageKey = params.activeTab?.viewType === '3D' ? 'volume' : activeViewportKey
+    const shown = getPresentedExportFrame(viewId, stageKey, guideSelection)
+    if (!shown?.exportFrameToken) throw new Error('export-frame-unavailable')
+    exportFrameToken = shown.exportFrameToken
+    pngGuides = freezePngGuides(shown.pngGuides, guideSelection, exportFrameToken)
+    const cornerInfo = exportPreference.includePngCornerInfo ? shown.cornerInfo : null
+    if (cornerInfo) {
+      if (shown.cornerInfoFrameToken !== exportFrameToken) throw new Error('export-frame-unavailable')
+      cornerInfoFrameToken = shown.cornerInfoFrameToken
+    }
+    selectedOverlays = {
+      annotations: exportPreference.includePngAnnotations ? shown.annotations : [],
+      cornerInfo,
+      measurements: exportPreference.includePngMeasurements ? shown.measurements : []
+    }
+  }
+  const response = await api.post<ArrayBuffer>('/view/export', {
+    viewId,
+    exportFormat,
+    ...(pngLongEdge !== undefined && { pngLongEdge }),
+    ...(pngGuides && { pngGuides }),
+    clientSnapshot,
+    ...(exportFrameToken && { exportFrameToken }),
+    overlayMode: exportFormat === 'dicom-sr' ? 'structured-report' : exportFormat === 'dicom-gsps' ? 'presentation-state' : 'burned-in',
+    overlays: {
+      annotations: structuredNumeric ? [] : cloneAnnotations(selectedOverlays?.annotations ?? []),
+      cornerInfo: cloneCornerInfo(selectedOverlays?.cornerInfo ?? null),
+      ...(cornerInfoFrameToken && { cornerInfoFrameToken }),
+      measurements: structuredNumeric ? [] : cloneMeasurements(selectedOverlays?.measurements ?? [], Boolean(clientSnapshot))
+    },
+    preserveSourceDicom: true
+  } satisfies ViewExportRequest, { responseType: 'arraybuffer', ...(signal && { signal }) })
+  if (pngGuides && String(response.headers?.['x-dicomvision-png-guides']) !== '1') {
+    throw new Error('The server did not confirm PNG guides. Update the server or disable directions and scale for export.')
+  }
+  return new Uint8Array(response.data)
+}
 
-  const bytes =
-    data ??
-    new Uint8Array(
-      (
-        await api.post<ArrayBuffer>(
-          '/view/export',
-          {
-            viewId,
-            exportFormat,
-            clientSnapshot,
-            overlayMode:
-              exportFormat === 'dicom-sr'
-                ? 'structured-report'
-                : exportFormat === 'dicom-gsps'
-                  ? 'presentation-state'
-                  : 'burned-in',
-            overlays: {
-              annotations: structuredNumeric ? [] : cloneAnnotations(overlays?.annotations ?? []),
-              cornerInfo: cloneCornerInfo(overlays?.cornerInfo ?? null),
-              measurements: structuredNumeric ? [] : cloneMeasurements(overlays?.measurements ?? [])
-            },
-            preserveSourceDicom: true
-          },
-          {
-            responseType: 'arraybuffer'
-          }
-        )
-      ).data
-    )
+// Older servers may ignore unknown request fields. Never present a native-size
+// response as a successful sized export; checking IHDR avoids a second decode.
+function matchesPngLongEdge(bytes: Uint8Array, edge: number): boolean {
+  if (bytes.length < 33) return false
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (header.getUint32(0) !== 0x89504e47 || header.getUint32(4) !== 0x0d0a1a0a ||
+      header.getUint32(8) !== 13 || header.getUint32(12) !== 0x49484452) return false
+  const width = header.getUint32(16), height = header.getUint32(20)
+  return width > 0 && height > 0 && Math.max(width, height) === edge
+}
 
-  const fileStem = fileNameStem?.trim() || buildExportFileStem(activeTab, activeViewportKey)
-  return await saveExportedFile({
-    data: bytes,
-    exportPreference,
-    fileName: `${fileStem}.${getViewerExportFileExtension(exportFormat)}`,
-    mimeType: exportFormat === 'png' ? 'image/png' : 'application/dicom'
-  })
+/** Bind the destination and capture the frame before yielding to UI. */
+export async function prepareCurrentView(params: ViewExportParams): Promise<PreparedViewExport | null> {
+  const { activeTab, activeViewportKey, exportFormat, fileNameStem, signal } = params
+  if (!activeTab || activeTab.viewType === 'Tag' || signal?.aborted) return null
+  if (activeTab.viewType === '4D' && activeViewportKey === 'volume') return null
+  const viewId = resolveViewIdForTabViewport(activeTab, activeViewportKey)
+  if (!viewId) return null
+  const exportPreference = { ...params.exportPreference }
+  const edge = exportFormat === 'png' ? pngExportLongEdge(exportPreference.pngSizePreset, exportPreference.pngCustomLongEdge) : undefined
+  const isCsv = exportFormat === 'measurement-csv'
+  const stem = fileNameStem?.trim() || (isCsv ? 'slice-measurements' : buildExportFileStem(activeTab, activeViewportKey))
+  const extension = getViewerExportFileExtension(exportFormat)
+  const mimeType = isCsv ? 'text/csv;charset=utf-8' : exportFormat === 'png' ? 'image/png' : 'application/dicom'
+  const [directory, bytes] = await Promise.all([
+    captureExportDirectory(exportPreference),
+    captureExportBytes(viewId, params, edge)
+  ])
+  if (signal?.aborted) return null
+  if (edge !== undefined && !matchesPngLongEdge(bytes, edge)) {
+    throw new Error('The image does not match the requested PNG size. Update the server or select Current size.')
+  }
+  let payload: Uint8Array | Blob = bytes
+  return {
+    pngBlob() {
+      if (exportFormat !== 'png') throw new Error('Only a PNG export can be previewed.')
+      payload = asFileBlob(payload, mimeType)
+      return payload
+    },
+    async save(customStem) {
+      if (signal?.aborted) return null
+      const saved = await saveFilePayload({
+        data: payload, directory, preference: exportPreference, fileName: `${customStem?.trim() || stem}.${extension}`, mimeType,
+        ...(signal && { signal })
+      })
+      if (exportFormat === 'png' && exportPreference.revealPngAfterSave === true && viewerRuntime.platform === 'desktop'
+          && !signal?.aborted && saved.mode === 'filesystem' && saved.filePath) {
+        const opened = await openExportLocation({ filePath: saved.filePath, directoryPath: saved.directoryPath }).catch(() => false)
+        if (!opened) return { ...saved, revealFailed: true }
+      }
+      return saved
+    }
+  }
+}
+
+export async function exportCurrentView(params: ViewExportParams): Promise<ExportedFileResult | null> {
+  const prepared = await prepareCurrentView(params)
+  return prepared ? prepared.save() : null
 }
 
 export async function exportCurrentViewFromBackend(params: {

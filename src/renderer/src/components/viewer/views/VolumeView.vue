@@ -95,6 +95,7 @@ function getLoadingLabel(): string {
       :image-src="activeTab.imageSrc"
       :render-revision="activeTab.viewId ? activeTab.imageUpdateRevisions?.[activeTab.viewId] ?? null : null"
       :media-view-id="activeTab.viewId"
+      :export-view-id="activeTab.viewId"
       :active-operation="activeOperation"
       :is-loading="Boolean(activeTab.viewId) && (!activeTab.imageSrc || isVolumeProcessing)"
       :loading-label="getLoadingLabel()"

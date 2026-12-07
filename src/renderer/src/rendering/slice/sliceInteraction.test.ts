@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../services/api'
-import { acceptSlice, applyLocalSliceOperation, clearSliceViewports, getSliceViewport, prepareSliceOperation, resizeSliceViewport, slicePresentation } from './runtime'
+import { acceptSlice, applyLocalSliceOperation, clearSliceViewports, getSliceViewport, prepareSliceOperation, resizeSliceViewport, slicePresentation, subscribeSliceErrors } from './runtime'
 import { displayMatrix, patientToScreen, project2, screenToPatient } from './geometry'
 import type { SliceHeader } from './protocol'
 import { measureNumericSlice, type NumericMeasurementInput, type NumericMeasurementMetrics } from './measurementMetrics'
@@ -25,6 +25,36 @@ beforeEach(() => { clearSliceViewports(); vi.clearAllMocks(); vi.stubGlobal('Wor
 afterEach(() => { clearSliceViewports(); vi.unstubAllGlobals() })
 
 describe('navigation and business snapshots', () => {
+  it.each(['index','requestId','generation','series','version','viewId'])('rejects an unrelated HTTP %s before caching or presenting a navigated frame', async mismatch=>{
+    install(0)
+    let bad=true
+    vi.mocked(api.post).mockImplementation(async(_url,body)=>{
+      const request=body as {requestId:string;generation:number;sliceIndex:number}
+      const h=header(request.sliceIndex)
+      h.requestId=request.requestId; h.generation=request.generation
+      if(bad) {
+        if(mismatch==='index') h.metadata.slice_info!.current=2
+        else if(mismatch==='series') h.metadata.seriesId='wrong-series'
+        else if(mismatch==='version') h.dataVersion='changed'
+        else if(mismatch==='viewId') h.viewId='other'
+        else if(mismatch==='requestId') h.requestId='stale'
+        else h.generation++
+      }
+      const json=new TextEncoder().encode(JSON.stringify(h)), packet=new Uint8Array(4+json.length+40000)
+      new DataView(packet.buffer).setUint32(0,json.length,true);packet.set(json,4)
+      return {data:packet.buffer}
+    })
+    const error=vi.fn(), stop=subscribeSliceErrors(error)
+    try {
+      applyLocalSliceOperation({viewId:'v',opType:'scroll',delta:1})
+      await vi.waitFor(()=>expect(error).toHaveBeenCalledOnce(),{timeout:500,interval:5})
+      expect(getSliceViewport('v')!.frame.header.frameId).toBe('frame-0')
+      bad=false
+      applyLocalSliceOperation({viewId:'v',opType:'scroll',delta:1})
+      await vi.waitFor(()=>expect(getSliceViewport('v')!.frame.header.frameId).toBe('frame-1'))
+      expect(api.post).toHaveBeenCalledTimes(2)
+    } finally {stop()}
+  })
   it('keeps cached navigation separate from cached transport generations and rejects old socket redraws', () => {
     install(3); install(0)
     applyLocalSliceOperation({ viewId: 'v', opType: 'scroll', delta: 3 })
@@ -151,7 +181,7 @@ describe('whole-series numeric measurements', () => {
     const view = getSliceViewport('v')!, overlay = slicePresentation(view).measurements![0]
     expect(overlay.scope).toBe('series')
     expect(overlay.labelLines).toContain('Mean 25 HU')
-    expect(overlay.points).toEqual(screenPoints([[20,20],[40,40]]))
+    expect(overlay.points).toEqual(screenPoints([[20,20],[40,20],[40,40],[20,40]]))
     install(0, 5)
     expect(slicePresentation(getSliceViewport('v')!).measurements?.[0].labelLines).toContain('Mean 5 HU')
     applyLocalSliceOperation({ viewId: 'v', opType: 'measurement', actionType: 'delete', measurementId: 'roi' })

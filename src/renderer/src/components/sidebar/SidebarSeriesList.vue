@@ -26,6 +26,7 @@ import {
   resolveBackendErrorDetail
 } from '../../composables/workspace/tasks/workspaceStatus'
 import { SERIES_DRAG_PAYLOAD_TYPE, SERIES_DRAG_TYPE, type SeriesDragPayload } from '../../constants/dragDrop'
+import { DICOM_METADATA_COPY_ROOT, dicomMetadataCopyLabels } from '../../constants/dicomMetadataCopy'
 import { buildSeriesTreeGroups, formatPatientName, type SeriesTreePatientGroup, type SeriesTreeStudyGroup } from './seriesGrouping'
 import { getSeriesMetaLabel, getSeriesValueMetaLabel } from './seriesMetadata'
 import {
@@ -50,8 +51,6 @@ const emit = defineEmits<{
   removeSeries: [seriesId: string]
   selectSeries: [seriesId: string]
 }>()
-
-const DEIDENTIFY_EXPORT_ROOT = 'DicomVisionDeidentified'
 
 type SeriesContextAction =
   | 'Stack'
@@ -187,22 +186,22 @@ const allKeySliceDialogCopy = computed(() => ({
   button: (count: number) => (isZh.value ? `查看关键切片 ${count}` : `View key slices ${count}`)
 }))
 const deidentifyCopy = computed(() => ({
-  actionTitle: isZh.value ? '脱敏导出' : 'De-identify Export',
+  actionTitle: dicomMetadataCopyLabels[locale.value].title,
   actionSubtitle:
     selectedDeidentifyFieldCount.value > 0
-      ? (isZh.value ? '生成脱敏 DICOM 副本' : 'Create de-identified DICOM copies')
-      : (isZh.value ? '请先在设置中选择脱敏项' : 'Select de-identification fields in settings first'),
+      ? dicomMetadataCopyLabels[locale.value].note
+      : (isZh.value ? '请先在设置中选择元数据字段。' : 'Select metadata fields in settings first.'),
   downloadStarted: (fileName: string) => (isZh.value ? `已交给浏览器下载：${fileName}` : `Browser download started: ${fileName}`),
-  exportFailed: isZh.value ? 'DICOM 脱敏导出失败。' : 'Failed to export de-identified DICOM.',
+  exportFailed: isZh.value ? '未能导出 DICOM 元数据副本。' : 'Could not export the DICOM metadata copy.',
   exportJobCompleted: (count: number) =>
-    isZh.value ? `DICOM 脱敏导出已完成，已生成 ${count} 个 DICOM 文件。` : `DICOM de-identify export completed. Created ${count} DICOM file(s).`,
+    isZh.value ? `DICOM 元数据副本已导出，共 ${count} 个文件。` : `DICOM metadata copy exported. Files: ${count}.`,
   exportJobPackaging: isZh.value ? 'DICOM 已处理完成，正在打包结果...' : 'DICOM processing complete. Packaging result...',
-  exportJobPreparing: isZh.value ? '正在准备脱敏导出任务...' : 'Preparing de-identify export...',
+  exportJobPreparing: isZh.value ? '正在准备 DICOM 元数据副本…' : 'Preparing DICOM metadata copy...',
   exportJobProgress: (processed: number, total: number, percent: number) =>
     isZh.value ? `已处理 ${processed}/${total}（${percent}%）` : `Processed ${processed}/${total} (${percent}%)`,
-  exportJobSaving: isZh.value ? '正在保存脱敏导出结果...' : 'Saving de-identify export result...',
-  exportJobStarted: isZh.value ? 'DICOM 脱敏导出任务已开始，可继续浏览图像。' : 'DICOM de-identify export started. You can keep browsing images.',
-  exportJobTimeout: isZh.value ? 'DICOM 脱敏导出任务仍在执行，请稍后再查看。' : 'DICOM de-identify export is still running. Check again later.',
+  exportJobSaving: isZh.value ? '正在保存 DICOM 元数据副本…' : 'Saving DICOM metadata copy...',
+  exportJobStarted: isZh.value ? '正在生成 DICOM 元数据副本，可继续浏览图像。' : 'Creating DICOM metadata copy. You can keep browsing images.',
+  exportJobTimeout: isZh.value ? '仍在生成 DICOM 元数据副本，请稍后再查看。' : 'The DICOM metadata copy is still being prepared. Check again later.',
   savedDirectory: (directory: string) => (isZh.value ? `保存位置：${directory}` : `Saved to: ${directory}`)
 }))
 
@@ -429,7 +428,7 @@ const contextMenuActions = computed<SeriesContextMenuActionItem[]>(() => [
     key: 'deidentify' as const,
     title: deidentifyCopy.value.actionTitle,
     subtitle: deidentifyCopy.value.actionSubtitle,
-    badge: 'DEID',
+    badge: 'COPY',
     disabled: selectedDeidentifyFieldCount.value === 0 || Boolean(isDeidentifyingSeriesId.value)
   },
   {
@@ -773,10 +772,6 @@ async function openCompatibilityCheck(series: FolderSeriesItem): Promise<void> {
   }
 }
 
-function getSafeDeidentifyFolderName(value: string): string {
-  return value.replace(/[\\/:*?"<>|\s]+/g, '-').replace(/^[._ -]+|[._ -]+$/g, '').slice(0, 24) || 'series'
-}
-
 function appendDesktopPath(baseDirectory: string, ...segments: string[]): string {
   const separator = baseDirectory.includes('\\') ? '\\' : '/'
   const base = baseDirectory.replace(/[\\/]+$/g, '')
@@ -784,7 +779,7 @@ function appendDesktopPath(baseDirectory: string, ...segments: string[]): string
   return [base, ...cleanSegments].join(separator)
 }
 
-async function resolveDeidentifySavePreference(seriesFolder: string, fallbackSeriesId: string): Promise<SaveFilePreference> {
+async function resolveDeidentifySavePreference(): Promise<SaveFilePreference> {
   if (!window.viewerApi?.saveExportFile) {
     return exportPreference.value
   }
@@ -801,11 +796,7 @@ async function resolveDeidentifySavePreference(seriesFolder: string, fallbackSer
   return {
     ...exportPreference.value,
     locationMode: 'custom',
-    desktopDirectory: appendDesktopPath(
-      configuredDirectory,
-      DEIDENTIFY_EXPORT_ROOT,
-      getSafeDeidentifyFolderName(seriesFolder || fallbackSeriesId)
-    )
+    desktopDirectory: appendDesktopPath(configuredDirectory, DICOM_METADATA_COPY_ROOT)
   }
 }
 
@@ -827,7 +818,7 @@ async function exportDeidentifiedSeries(series: FolderSeriesItem): Promise<void>
       replacementPrefix: dicomDeidentifyPreference.value.replacementPrefix
     })
     showDeidentifyJobProgress(job)
-    void finishDeidentifyExportJob(job, series)
+    void finishDeidentifyExportJob(job)
   } catch (error) {
     const detail = resolveBackendErrorDetail(error)
     isDeidentifyingSeriesId.value = ''
@@ -849,7 +840,7 @@ function confirmCompareSeries(targetSeries: FolderSeriesItem): void {
   isCompareDialogOpen.value = false
 }
 
-async function finishDeidentifyExportJob(initialJob: DicomTagModifyJob, series: FolderSeriesItem): Promise<void> {
+async function finishDeidentifyExportJob(initialJob: DicomTagModifyJob): Promise<void> {
   try {
     const completedJob = await waitForDicomDeidentifyJob(initialJob)
     if (completedJob.status === 'failed') {
@@ -869,7 +860,7 @@ async function finishDeidentifyExportJob(initialJob: DicomTagModifyJob, series: 
       data: artifact.data,
       fileName: artifact.fileName,
       mimeType: artifact.mediaType,
-      preference: await resolveDeidentifySavePreference(artifact.seriesFolder, series.seriesId)
+      preference: await resolveDeidentifySavePreference()
     })
     dispatchWorkspaceStatusToast(deidentifyCopy.value.exportJobCompleted(artifact.modifiedCount), 'success', {
       detail: savedFile.locationDescription
@@ -1072,7 +1063,7 @@ function handleSeriesDragEnd(): void {
                   <div class="series-context-menu__badge" :class="{ 'series-context-menu__badge--danger': action.danger, 'series-context-menu__badge--disabled': action.disabled }">{{ action.badge }}</div>
                   <div class="min-w-0 flex-1 text-left">
                     <div class="truncate text-[12px] font-medium" :class="action.disabled ? 'text-[var(--theme-text-muted)]' : action.danger ? 'text-rose-300' : 'text-[var(--theme-text-primary)]'">{{ action.title }}</div>
-                    <div v-if="action.subtitle" class="truncate text-[11px]" :class="action.disabled ? 'text-[var(--theme-text-muted)]' : action.danger ? 'text-rose-300/70' : 'text-[var(--theme-text-secondary)]'">{{ action.subtitle }}</div>
+                    <div v-if="action.subtitle" class="text-[11px]" :class="[action.key === 'deidentify' ? 'whitespace-normal' : 'truncate', action.disabled ? 'text-[var(--theme-text-muted)]' : action.danger ? 'text-rose-300/70' : 'text-[var(--theme-text-secondary)]']">{{ action.subtitle }}</div>
                   </div>
                 </div>
               </VBtn>

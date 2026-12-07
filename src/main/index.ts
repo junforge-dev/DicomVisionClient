@@ -2,15 +2,19 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
-import { dirname, extname, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron'
 import type { IpcMainInvokeEvent, OpenDialogOptions } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
 import { APP_BACKEND_CONFIG, DESKTOP_DEV_BACKEND_ORIGIN, buildHttpOrigin } from '../shared/appConfig'
-import { LOCAL_AI_IPC } from '../shared/localAi'
-import { LocalAiHost, assertNotLocalAiSettingsExport, loadLocalAiSettings, saveLocalAiSettings, stopOwnedBackend } from './localAi'
+import { LOCAL_AI_IPC, type ManagedTool } from '../shared/localAi'
+import { LocalAiHost, loadLocalAiSettings, noduleEnvironment, saveLocalAiSettings, stopOwnedBackend } from './localAi'
+import { saveExportFile, type ExportFilePayload } from './saveExportFile'
+import { installManagedTool, matchesInstallCancellation, noduleBundleFor } from './managedRadiomics'
+import { installProgressRequest, progressForFrame } from './managedInstallProgress'
+import { registerWorkspaceDirectoryPicker } from './workspaceDirectoryPicker'
 
 const DEFAULT_BACKEND_HOST = APP_BACKEND_CONFIG.desktop.devHost
 const DEFAULT_BACKEND_PORT = APP_BACKEND_CONFIG.desktop.devPort
@@ -44,6 +48,11 @@ let backendReady = false
 let backendStarting = false
 let backendStartupError: string | null = null
 const localAiHost = new LocalAiHost()
+let runningPython: string | undefined
+let runningWeights: string | undefined
+let runningRadiomicsPython: string | undefined
+let runningNodulePython: string | undefined, runningNoduleBundle: string | undefined
+let managedInstall: { tool: ManagedTool; owner: Electron.WebContents; controller: AbortController } | null = null
 let shuttingDown = false
 let shutdownComplete = false
 
@@ -154,20 +163,6 @@ function resolveDefaultExportDirectory(): string {
   } catch {
     return app.getPath('documents')
   }
-}
-
-function resolveUniqueExportPath(directoryPath: string, fileName: string): string {
-  const extension = extname(fileName)
-  const stem = extension ? fileName.slice(0, -extension.length) : fileName
-  let candidatePath = join(directoryPath, fileName)
-  let suffix = 1
-
-  while (existsSync(candidatePath)) {
-    candidatePath = join(directoryPath, `${stem}-${suffix}${extension}`)
-    suffix += 1
-  }
-
-  return candidatePath
 }
 
 function resolveBackendStartupFailureMessage(error: unknown): string {
@@ -494,10 +489,17 @@ async function ensureBackendRunning(forceOwned = false): Promise<void> {
 
     const aiAccess = localAiHost.beginOwned(nextBackendOrigin)
     const aiSettings = loadLocalAiSettings(app.getPath('userData'))
+    runningPython = aiSettings.pythonPath ?? process.env.LOCAL_AI_PYTHON_PATH
+    runningWeights = aiSettings.weightsPath ?? process.env.LOCAL_AI_WEIGHTS_PATH
+    runningRadiomicsPython = aiSettings.radiomicsPythonPath ?? process.env.DICOMVISION_RADIOMICS_PYTHON
+    const noduleEnv = noduleEnvironment(aiSettings)
+    runningNodulePython = noduleEnv.DICOMVISION_NODULE_PYTHON ?? process.env.DICOMVISION_NODULE_PYTHON
+    runningNoduleBundle = noduleEnv.DICOMVISION_NODULE_BUNDLE ?? process.env.DICOMVISION_NODULE_BUNDLE
     backendProcess = spawn(launchConfig.command, launchConfig.args, {
       cwd: launchConfig.cwd,
       env: {
         ...process.env,
+        ...noduleEnv,
         APP_ENV: 'production',
         APP_HOST: DEFAULT_BACKEND_HOST,
         APP_PORT: String(backendPort),
@@ -505,6 +507,7 @@ async function ensureBackendRunning(forceOwned = false): Promise<void> {
         LOCAL_AI_ALLOWED_ORIGINS: '[]',
         LOCAL_AI_ALLOW_NULL_ORIGIN: 'true',
         ...(aiSettings.pythonPath ? { LOCAL_AI_PYTHON_PATH: aiSettings.pythonPath } : {}),
+        ...(aiSettings.radiomicsPythonPath ? { DICOMVISION_RADIOMICS_PYTHON: aiSettings.radiomicsPythonPath } : {}),
         ...(aiSettings.weightsPath ? { LOCAL_AI_WEIGHTS_PATH: aiSettings.weightsPath } : {})
       },
       stdio: 'pipe',
@@ -591,7 +594,10 @@ function createWindow(): BrowserWindow {
     : pathToFileURL(join(__dirname, '../renderer/index.html')).href
   localAiHost.registerRenderer(win.webContents, rendererDocument)
   win.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
-    if (mainFrame && !inPlace) localAiHost.rendererNavigated(win.webContents)
+    if (mainFrame && !inPlace) {
+      localAiHost.rendererNavigated(win.webContents)
+      if (managedInstall?.owner === win.webContents) managedInstall.controller.abort()
+    }
   })
 
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
@@ -620,6 +626,15 @@ app.on('open-file', (event, path) => {
 if (hasSingleInstanceLock) {
 app.whenReady().then(() => {
   electronApp.setAppUserModelId('com.dicomvision.app')
+  if (app.isPackaged) {
+    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://127.0.0.1/*'] }, (details, done) => {
+      const headers = details.requestHeaders
+      if (details.resourceType !== 'xhr' || !details.webContents || !details.frame ||
+          !['GET', 'POST'].includes(details.method)) return done({requestHeaders: headers})
+      return done({requestHeaders: localAiHost.nativeRequestHeaders(
+        {sender:details.webContents, senderFrame:details.frame}, details.url, headers)})
+    })
+  }
 
   const appIconPath = resolveAppIconPath()
   if (process.platform === 'darwin' && appIconPath) {
@@ -668,6 +683,8 @@ app.whenReady().then(() => {
     return normalizeDroppedDicomPaths(result.filePaths)
   })
 
+  registerWorkspaceDirectoryPicker(() => backendOrigin)
+
   ipcMain.handle('viewer:choose-export-directory', async (event) => {
     const currentWindow = getWindowFromIpcEvent(event)
     const result = currentWindow
@@ -684,46 +701,98 @@ app.whenReady().then(() => {
   ipcMain.handle('viewer:get-backend-origin', () => backendOrigin)
   ipcMain.handle(LOCAL_AI_IPC.access, (event, ...args: unknown[]) =>
     localAiHost.getSessionAccess(event, backendOrigin, args))
-  ipcMain.handle(LOCAL_AI_IPC.configure, (event, ...args: unknown[]) =>
-    localAiHost.configureEnvironment(event, backendOrigin, args, {
-      pick: async (kind) => {
+  const configureTool = (tool: ManagedTool, install = false, progressId?: string) => (event: Electron.IpcMainInvokeEvent, ...args: unknown[]) => {
+    const frame = event.senderFrame
+    let selectedPython: string | null = null
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    return localAiHost.configureEnvironment(event, backendOrigin, args, {
+      signal: controller.signal,
+      pick: async (kind, check) => {
         const owner = BrowserWindow.fromWebContents(event.sender)
         if (!owner || owner.isDestroyed()) throw new Error('local_ai_unavailable')
-        const result = await dialog.showOpenDialog(owner, {
-          title: kind === 'python' ? 'Select local AI Python interpreter' : 'Select local AI model directory',
-          properties: kind === 'python' ? ['openFile'] : ['openDirectory']
-        })
-        return result.canceled ? null : result.filePaths[0] ?? null
+        // Include the native dialogs: a later confirmation cannot revive an
+        // installation that the owning document has already cancelled.
+        if (!managedInstall) {
+          managedInstall = { tool, owner: event.sender, controller }
+          event.sender.once('destroyed', abort)
+        }
+        const zh = app.getLocale().toLowerCase().startsWith('zh')
+        let selected: string | null
+        if (install && kind === 'weights') {
+          if (!selectedPython) throw new Error('local_ai_unavailable')
+          selected = join(dirname(dirname(dirname(selectedPython))), 'models')
+        } else if (install) {
+          const config = resolveServerLaunchConfig()
+          if (!config) throw new Error('local_ai_unavailable')
+          const name = tool === 'totalseg' ? 'TotalSegmentator (CT fast 297)' : tool === 'nodules' ? 'MONAI (lung nodule detection)' : 'PyRadiomics'
+          const disk = tool === 'totalseg' ? 10 : 2
+          const answer = await dialog.showMessageBox(owner, { type: 'question', defaultId: 0, cancelId: 0,
+            buttons: zh ? ['取消', '安装或验证'] : ['Cancel', 'Install or verify'],
+            message: tool === 'nodules' ? (zh ? '安装或验证独立的 MONAI 肺结节检测环境及模型？首次安装需联网下载，至少需要 4 GiB 可用磁盘空间。' :
+              'Install or verify the private MONAI lung nodule environment and model bundle? The first installation requires downloads and at least 4 GiB of free disk space.') :
+              zh ? `为 DicomVision 安装独立的 ${name} 环境？首次安装需联网下载，至少需要 ${disk} GiB 可用磁盘。` :
+              `Install a private ${name} environment for DicomVision? First installation requires downloads and at least ${disk} GiB of free disk space.` })
+          if (answer.response !== 1) return null
+          check()
+          const progress = progressId && frame ? progressForFrame(frame, progressId, check, abort) : undefined
+          const userData = app.getPath('userData')
+          selected = await installManagedTool(config.command, config.args, join(userData, 'AI-tools'), controller.signal,
+            tool, progress, tool === 'totalseg' ? loadLocalAiSettings(userData) : undefined)
+        } else {
+          const result = await dialog.showOpenDialog(owner, {
+            title: kind === 'weights' ? 'Select local AI model directory' : `Select ${kind === 'radiomics' ? 'PyRadiomics' : 'TotalSegmentator'} Python interpreter`,
+            properties: kind === 'weights' ? ['openDirectory'] : ['openFile']
+          })
+          selected = result.canceled ? null : result.filePaths[0] ?? null
+        }
+        if (!selected || owner.isDestroyed()) return null
+        check()
+        if (kind === 'python') selectedPython = selected
+        const active = kind === 'nodules' ? selected === runningNodulePython && noduleBundleFor(selected) === runningNoduleBundle :
+          kind === 'radiomics' ? selected === runningRadiomicsPython : selected === runningWeights && selectedPython === runningPython
+        if (kind !== 'python' && !active) {
+          const confirmation = await dialog.showMessageBox(owner, { type: 'warning', defaultId: 0, cancelId: 0,
+            buttons: zh ? ['取消', '重启本地服务'] : ['Cancel', 'Restart local service'],
+            message: zh ? '更换环境会重启本地服务，未保存的工作可能丢失。继续？' :
+              'Changing this environment restarts the local service. Unsaved work may be lost. Continue?' })
+          if (confirmation.response !== 1) return null
+        }
+        return selected
       },
       stop: () => stopBackendProcess(false),
+      active: settings => tool === 'nodules' ? settings.nodulePythonPath === runningNodulePython && settings.noduleBundlePath === runningNoduleBundle :
+        tool === 'radiomics' ? !!settings.radiomicsPythonPath && settings.radiomicsPythonPath === runningRadiomicsPython :
+        !!settings.pythonPath && settings.pythonPath === runningPython && settings.weightsPath === runningWeights,
       save: (settings) => saveLocalAiSettings(app.getPath('userData'), settings),
       launch: () => ensureBackendRunning(true)
-    }))
+    }, tool).finally(() => {
+      if (managedInstall?.controller === controller) managedInstall = null
+      event.sender.removeListener('destroyed', abort)
+    })
+  }
+  ipcMain.handle(LOCAL_AI_IPC.installTotalSeg, configureTool('totalseg', true))
+  ipcMain.handle(LOCAL_AI_IPC.installWithProgress, (event, ...args: unknown[]) => {
+    const {tool, id} = installProgressRequest(args)
+    return configureTool(tool, true, id)(event)
+  })
+  ipcMain.handle(LOCAL_AI_IPC.configure, configureTool('totalseg'))
+  ipcMain.handle(LOCAL_AI_IPC.radiomics, configureTool('radiomics'))
+  ipcMain.handle(LOCAL_AI_IPC.installRadiomics, configureTool('radiomics', true))
+  ipcMain.handle(LOCAL_AI_IPC.installNodules, configureTool('nodules', true))
+  ipcMain.handle(LOCAL_AI_IPC.cancelInstall, (event, ...args: unknown[]) => {
+    localAiHost.getSessionAccess(event, backendOrigin)
+    if (matchesInstallCancellation(managedInstall?.tool, args) && managedInstall?.owner === event.sender)
+      managedInstall.controller.abort()
+  })
   ipcMain.handle('viewer:get-backend-status', () => getBackendStatusPayload())
   ipcMain.handle('viewer:get-default-export-directory', () => resolveDefaultExportDirectory())
   ipcMain.handle('viewer:get-startup-status-toast', () => pendingStartupStatusToast)
   ipcMain.handle(
     'viewer:save-export-file',
-    async (
-      _,
-      payload: {
-        data: Uint8Array | number[]
-        directoryPath?: string | null
-        fileName: string
-      }
-    ) => {
+    (_, payload: ExportFilePayload) => {
       const targetDirectory = payload.directoryPath?.trim() || resolveDefaultExportDirectory()
-      const safeFileName = (payload.fileName || 'dicomvision-export')
-        .replace(/[\\/:*?"<>|]+/g, '-')
-        .trim()
-      mkdirSync(targetDirectory, { recursive: true })
-      assertNotLocalAiSettingsExport(join(targetDirectory, safeFileName || 'dicomvision-export'), app.getPath('userData'))
-      const targetPath = resolveUniqueExportPath(targetDirectory, safeFileName || 'dicomvision-export')
-      await writeFile(targetPath, Buffer.from(payload.data))
-      return {
-        directoryPath: dirname(targetPath),
-        filePath: targetPath
-      }
+      return saveExportFile(targetDirectory, payload, app.getPath('userData'))
     }
   )
   ipcMain.handle(
@@ -825,6 +894,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shuttingDown) return
   shuttingDown = true
+  managedInstall?.controller.abort()
   localAiHost.shutdown()
   void stopBackendProcess().then(() => { shutdownComplete = true; app.quit() }).catch(() => {
     // Keep ownership when shutdown cannot be confirmed; never launch a replacement.

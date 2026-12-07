@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
+import { EXTERNAL_AIR_OPERATION } from '../../qa/qaOperations'
 import {
   DEFAULT_FUSION_PET_PSEUDOCOLOR_PRESET,
   PSEUDOCOLOR_PRESET_OPTIONS,
@@ -19,6 +20,7 @@ import {
   type VolumeOrientationFace
 } from '../volume/volumeOrientation'
 import type { ViewerExportFormat } from '../export/viewExport'
+import { supportsExportOption } from '../export/viewExportFormat'
 import {
   createViewerLayoutOptionValue,
   parseViewerLayoutOptionValue,
@@ -113,7 +115,9 @@ const ZH_TOOL_LABELS: Record<string, string> = {
   zoom: '缩放'
 }
 
+const PREVIEW_PNG_ACTION = 'preview:png'
 const ZH_OPTION_COPY: Record<string, Partial<StackToolOption>> = {
+  [PREVIEW_PNG_ACTION]: { label: '预览 PNG' },
   'compare-sync:pseudocolor': { label: '伪彩', description: '同步伪彩方案' },
   'compare-sync:reset': { label: '重置', description: '将重置操作同步到当前布局中的所有视图' },
   'compare-sync:scroll': { label: '翻页', description: '同步切片滚动' },
@@ -122,6 +126,7 @@ const ZH_OPTION_COPY: Record<string, Partial<StackToolOption>> = {
   'compare-sync:window': { label: '窗宽窗位', description: '同步 WW / WL 调整' },
   'dicom-gsps': { description: '保存标注和测量，供支持 GSPS 的 Viewer 叠加显示' },
   'dicom-sr': { description: '结构化测量报告' },
+  'measurement-csv': { label:'当前切片测量 CSV' },
   'measure:angle': { label: '角度' },
   'measure:alignment-horizontal': {
     label: '相对水平偏角',
@@ -157,11 +162,15 @@ const ZH_OPTION_COPY: Record<string, Partial<StackToolOption>> = {
     badge: '分辨率',
     group: '空间分辨率'
   },
+  'qa:ramp': { label:'线斜坡层厚', description:'测量单条轴向对齐的线斜坡剖面', group:'层厚' },
   'qa:water-phantom': {
     label: '水模 QA',
     description: '自动识别水模并报告准确性、均匀性和噪声',
     badge: '水模',
     group: '水模'
+  },
+  'qa:external-air': {
+    label: '模体外空气', description: '测量模体外真实空气的 CT 均值和标准差', group: '空气'
   },
   'render3dMode:surface': { label: '表面', description: '骨表面网格' },
   'render3dMode:volume': { label: 'VR', description: '体渲染' },
@@ -262,6 +271,11 @@ const qaTool: StackTool = {
       description: 'Auto-detect water phantom and report accuracy, uniformity, and noise',
       badge: 'Water',
       group: 'Water Phantom'
+    },
+    {
+      value: EXTERNAL_AIR_OPERATION, label: 'External air', icon: 'qa',
+      description: 'Measure mean CT number and standard deviation in imaged air outside the phantom.',
+      group: 'Air'
     }
   ]
 }
@@ -451,8 +465,10 @@ const exportTool: StackTool = {
   optionSelectionMode: 'none',
   options: [
     { value: 'png', label: 'PNG', icon: 'export' },
+    { value: PREVIEW_PNG_ACTION, label: 'Preview PNG', icon: 'export' },
     { value: 'dicom', label: 'DICOM', icon: 'export' },
     { value: 'dicom-sr', label: 'DICOM SR', icon: 'export', description: 'Structured measurement report' },
+    { value: 'measurement-csv', label: 'Current slice measurements (CSV)', icon:'export' },
     { value: 'dicom-gsps', label: 'DICOM GSPS', icon: 'export', description: 'Save annotations and measurements as a GSPS overlay' }
   ]
 }
@@ -609,18 +625,16 @@ function localizeToolbarTool(tool: StackTool, isZh: boolean): StackTool {
   }
 }
 
-function supportsStandardAnnotationExport(viewType: ViewerTabItem['viewType'] | undefined): boolean {
-  return viewType !== '3D' && viewType !== 'MPR'
-}
-
-function withSupportedExportOptions(tool: StackTool, viewType: ViewerTabItem['viewType'] | undefined): StackTool {
-  if (tool.key !== 'export' || supportsStandardAnnotationExport(viewType)) {
+function withSupportedExportOptions(tool: StackTool, tab: ViewerTabItem | null, viewportKey: string): StackTool {
+  if (tool.key !== 'export') {
     return tool
   }
 
   return {
     ...tool,
-    options: tool.options?.filter((option) => option.value !== 'dicom-sr' && option.value !== 'dicom-gsps')
+    options: tool.options?.filter(option =>
+      supportsExportOption(option.value === PREVIEW_PNG_ACTION ? 'png' : option.value, tab, viewportKey)
+    )
   }
 }
 
@@ -1153,7 +1167,7 @@ interface ViewerWorkspaceToolbarOptions {
     viewType: 'Tag' | 'Montage',
     options?: { montageSliceIndex?: number }
   ) => void
-  exportCurrentView: (format: ViewerExportFormat, viewportKey?: string) => void
+  exportCurrentView: (format: ViewerExportFormat, viewportKey?: string, preview?: boolean) => void
   activeViewportKey: Ref<string>
   cleanupPointerInteractions: () => void
   stopViewportDrag: () => void
@@ -1798,8 +1812,11 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       )
     )
       .map((tool) => withActiveZoomRangeControl(tool))
-      .map((tool) => withSupportedExportOptions(tool, viewType))
+      .map((tool) => withSupportedExportOptions(tool, options.activeTab.value, options.activeViewportKey.value))
       .map((tool) => withSupportedAlignmentMeasurementOptions(tool, viewType))
+      .map(tool => tool.key === 'qa' && viewType === 'Stack' ? {...tool, options:[...(tool.options ?? []),
+        {value:'qa:ramp', label:'Wire ramp thickness', icon:'qa' as const, group:'Slice thickness'}
+      ]} : tool)
       .map((tool) => localizeToolbarTool(tool, isZh.value))
       .map((tool) => withDynamicVolumeToolState(tool))
       .map((tool) => withDynamicVolumeOrientationToolState(tool))
@@ -2183,9 +2200,10 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
   }
 
   function getSelectedExportFormat(): ViewerExportFormat {
-    const selectedFormat = (stackToolSelections.value.export ?? 'png') as ViewerExportFormat
+    const selectedFormat = stackToolSelections.value.export ?? 'png'
+    if (selectedFormat === PREVIEW_PNG_ACTION || parseExportTargetSelectionValue(selectedFormat)) return 'png'
     const exportOptions = activeTools.value.find((tool) => tool.key === 'export')?.options ?? []
-    return exportOptions.some((option) => option.value === selectedFormat) ? selectedFormat : 'png'
+    return exportOptions.some((option) => option.value === selectedFormat) ? selectedFormat as ViewerExportFormat : 'png'
   }
 
   function getSelectedExportTargetForActiveTab(): string | undefined {
@@ -2209,7 +2227,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     if (value === 'qa:water-accuracy' || value === 'qa:water-uniformity') {
       return WATER_PHANTOM_QA_OPERATION
     }
-    if (value === 'qa:mtf' || value === WATER_PHANTOM_QA_OPERATION) {
+    if (value === 'qa:mtf' || value === 'qa:ramp' || value === WATER_PHANTOM_QA_OPERATION || value === EXTERNAL_AIR_OPERATION) {
       return value
     }
     return DEFAULT_QA_OPERATION
@@ -2936,6 +2954,12 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
 
       const exportOptions = activeTools.value.find((item) => item.key === 'export')?.options ?? []
       if (!exportOptions.some((option) => option.value === optionValue)) {
+        return
+      }
+      if (optionValue === PREVIEW_PNG_ACTION) {
+        closeMenus()
+        flashToolActive(tool.key, activeToolbarToolKey.value)
+        options.exportCurrentView('png', getSelectedExportTargetForActiveTab(), true)
         return
       }
       stackToolSelections.value = {

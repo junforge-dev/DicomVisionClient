@@ -46,10 +46,119 @@ async function loadPreferences(storedValue?: unknown) {
 }
 
 describe('useUiPreferences', () => {
+  it('enables reveal-after-save only for a literal true and round-trips both choices', async () => {
+    for (const value of [undefined, null, false, 'true', 1, {}]) {
+      const prefs = await loadPreferences({ exportPreference: { revealPngAfterSave: value } })
+      expect(prefs.exportPreference.value.revealPngAfterSave).toBe(false)
+    }
+    let prefs = await loadPreferences({ exportPreference: { includePngScale: false } })
+    for (const enabled of [true, false]) {
+      prefs.setExportPreference({ ...prefs.exportPreference.value, revealPngAfterSave: enabled })
+      await flushPreferences()
+      const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY)!)
+      expect(stored.exportPreference.revealPngAfterSave).toBe(enabled)
+      prefs = await loadPreferences(stored)
+      expect(prefs.exportPreference.value).toMatchObject({ revealPngAfterSave: enabled, includePngScale: false })
+    }
+  })
+  it('defaults both PNG guide layers on and persists each independently of live ruler visibility', async () => {
+    let prefs = await loadPreferences({ exportPreference: { includePngCornerInfo: false, includePngScale: 'false' } })
+    expect(prefs.exportPreference.value).toMatchObject({ includePngDirections: true, includePngScale: true, includePngCornerInfo: false })
+    const liveScale = prefs.scaleBarPreference.value.enabled
+    for (const [includePngDirections, includePngScale] of [[true, false], [false, true]]) {
+      prefs.setExportPreference({ ...prefs.exportPreference.value, includePngDirections, includePngScale })
+      await flushPreferences()
+      prefs = await loadPreferences(JSON.parse(localStorage.getItem(STORAGE_KEY)!))
+      expect(prefs.exportPreference.value).toMatchObject({includePngDirections, includePngScale, includePngCornerInfo:false})
+      expect(prefs.scaleBarPreference.value.enabled).toBe(liveScale)
+    }
+  })
+  it('keeps native PNG size for old or invalid preferences and remembers the last custom long edge', async () => {
+    for (const invalid of [undefined, '700', 511, 8193, 870.5, null]) {
+      const prefs = await loadPreferences({ exportPreference: {
+        pngSizePreset: invalid === undefined ? undefined : 'custom', pngCustomLongEdge: invalid, useDefaultFileName: false
+      } })
+      expect(prefs.exportPreference.value).toMatchObject({
+        pngSizePreset: 'current', pngCustomLongEdge: 2048, useDefaultFileName: false
+      })
+    }
+    let prefs = await loadPreferences({ exportPreference: { pngSizePreset: 'custom', pngCustomLongEdge: 731 } })
+    expect(prefs.exportPreference.value.pngSizePreset).toBe('custom')
+    prefs.setExportPreference({ ...prefs.exportPreference.value, pngSizePreset: 'hd' })
+    await flushPreferences()
+    prefs = await loadPreferences(JSON.parse(window.localStorage.getItem(STORAGE_KEY)!))
+    expect(prefs.exportPreference.value).toMatchObject({ pngSizePreset: 'hd', pngCustomLongEdge: 731 })
+  })
+  it('adds freeform perimeter to legacy ROI settings without changing existing toggles', async () => {
+    const old = ['mean','max','min','area','stddev','width','height'].map((key, i) => ({ key, enabled: i % 3 === 1 }))
+    let prefs = await loadPreferences({ version: 29, roiStatOptions: old })
+    const flags = () => Object.fromEntries(prefs.roiStatOptions.value.map(item => [item.key, item.enabled]))
+    const expected = Object.fromEntries(old.map(item => [item.key, item.enabled]))
+    expect(flags()).toEqual({ ...expected, perimeter: true })
+    prefs.setRoiStatOptions(prefs.roiStatOptions.value.map(item => item.key === 'perimeter' ? { ...item, enabled: false } : item))
+    await flushPreferences()
+    prefs = await loadPreferences(JSON.parse(window.localStorage.getItem(STORAGE_KEY)!))
+    expect(flags()).toEqual({ ...expected, perimeter: false })
+  })
   beforeEach(() => {
     vi.restoreAllMocks()
     installLocalStorageMock()
     window.localStorage.clear()
+  })
+
+  it('restores the MTF frequency unit without treating pixel units as a physical preference',async()=>{
+    const prefs=await loadPreferences({version:11,mtfFrequencyUnit:'lp/pixel'})
+    expect(prefs.mtfFrequencyUnit.value).toBe('lp/mm')
+    prefs.setMtfFrequencyUnit('lp/cm')
+    await flushPreferences()
+    const saved=JSON.parse(window.localStorage.getItem(STORAGE_KEY)!)
+    expect((await loadPreferences(saved)).mtfFrequencyUnit.value).toBe('lp/cm')
+  })
+
+  it('keeps label linking off unless storage contains the boolean true', async () => {
+    for (const stored of [undefined, { version: 29 }, ...[false, 'true', 1, null, {}].map(value => ({
+      linkMeasurementLabelToShape: value
+    }))]) {
+      const prefs = await loadPreferences(stored)
+      expect(prefs.linkMeasurementLabelToShape.value).toBe(false)
+    }
+  })
+
+  it('persists and rehydrates both states of the label-linking preference', async () => {
+    let prefs = await loadPreferences()
+    for (const enabled of [true, false]) {
+      prefs.linkMeasurementLabelToShape.value = enabled
+      await flushPreferences()
+      const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY)!)
+      expect(stored.linkMeasurementLabelToShape).toBe(enabled)
+      prefs = await loadPreferences(stored)
+      expect(prefs.linkMeasurementLabelToShape.value).toBe(enabled)
+    }
+  })
+
+  it('preserves automatic measurement precision for old preferences and invalid stored values', async () => {
+    expect((await loadPreferences({ version: 29 })).measurementDecimalPlaces.value).toBe('auto')
+    for (const invalid of [true, false, '0', '2', '3', 1.5, -1, 4, null]) {
+      expect((await loadPreferences({ measurementDecimalPlaces: invalid })).measurementDecimalPlaces.value).toBe('auto')
+    }
+  })
+
+  it('round trips only auto and numeric 0 to 3 through the shared writable preference', async () => {
+    let prefs = await loadPreferences()
+    expect(prefs.measurementDecimalPlaces.value).toBe('auto')
+    for (const places of [0, 1, 2, 3, 'auto'] as const) {
+      prefs.measurementDecimalPlaces.value = places
+      await flushPreferences()
+      const saved = JSON.parse(window.localStorage.getItem(STORAGE_KEY)!)
+      expect(saved.measurementDecimalPlaces).toBe(places)
+      prefs = await loadPreferences(saved)
+      expect(prefs.measurementDecimalPlaces.value).toBe(places)
+    }
+    for (const invalid of ['1', true, 9, 0.5]) {
+      prefs.measurementDecimalPlaces.value = 2
+      Reflect.set(prefs.measurementDecimalPlaces, 'value', invalid)
+      expect(prefs.measurementDecimalPlaces.value).toBe('auto')
+    }
   })
 
   it('hydrates persisted layout, tag, de-identify, and hanging protocol settings', async () => {

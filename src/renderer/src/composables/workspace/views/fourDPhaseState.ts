@@ -26,7 +26,8 @@ export interface FourDPhaseViewportMatch {
 
 interface FourDPhaseRenderWaiter {
   viewIds: Set<string>
-  resolve: () => void
+  interactionId?: string
+  resolve: (rendered: boolean) => void
   timeoutId: ReturnType<typeof globalThis.setTimeout>
 }
 
@@ -37,11 +38,12 @@ export class FourDPhaseRenderTracker {
     tabKey: string,
     phaseKey: string,
     viewIds: Partial<Record<MprViewportKey, string>>,
-    timeoutMs = FOUR_D_PHASE_RENDER_WAIT_TIMEOUT_MS
-  ): Promise<void> {
+    timeoutMs = FOUR_D_PHASE_RENDER_WAIT_TIMEOUT_MS,
+    interactionId?: string
+  ): Promise<boolean> {
     const expectedViewIds = Object.values(viewIds).filter((viewId): viewId is string => Boolean(viewId))
     if (!expectedViewIds.length) {
-      return Promise.resolve()
+      return Promise.resolve(false)
     }
 
     return new Promise((resolve) => {
@@ -51,14 +53,15 @@ export class FourDPhaseRenderTracker {
       // a timeout avoids leaving playback stuck behind an unresolved waiter.
       const timeoutId = globalThis.setTimeout(() => {
         this.removeWaiter(waiterKey, timeoutId)
-        resolve()
+        resolve(false)
       }, timeoutMs)
 
       waiters.push({
         viewIds: new Set(expectedViewIds),
-        resolve: () => {
+        interactionId,
+        resolve: (rendered) => {
           globalThis.clearTimeout(timeoutId)
-          resolve()
+          resolve(rendered)
         },
         timeoutId
       })
@@ -66,7 +69,7 @@ export class FourDPhaseRenderTracker {
     })
   }
 
-  notifyRendered(tabKey: string, phaseKey: string, viewId: string): void {
+  notifyRendered(tabKey: string, phaseKey: string, viewId: string, interactionId?: string | null): void {
     if (!viewId) {
       return
     }
@@ -79,7 +82,7 @@ export class FourDPhaseRenderTracker {
 
     const remainingWaiters: FourDPhaseRenderWaiter[] = []
     waiters.forEach((waiter) => {
-      if (!waiter.viewIds.has(viewId)) {
+      if (!waiter.viewIds.has(viewId) || (waiter.interactionId && waiter.interactionId !== interactionId)) {
         remainingWaiters.push(waiter)
         return
       }
@@ -88,7 +91,7 @@ export class FourDPhaseRenderTracker {
         remainingWaiters.push(waiter)
         return
       }
-      waiter.resolve()
+      waiter.resolve(true)
     })
 
     if (remainingWaiters.length) {
@@ -104,12 +107,18 @@ export class FourDPhaseRenderTracker {
       if (!key.startsWith(waiterPrefix)) {
         return
       }
-      waiters.forEach((waiter) => {
-        globalThis.clearTimeout(waiter.timeoutId)
-        waiter.resolve()
-      })
+      waiters.forEach(waiter => waiter.resolve(false))
       this.waiters.delete(key)
     })
+  }
+
+  cancelSync(tabKey: string, phaseKey: string, interactionId: string): void {
+    const key = this.getWaiterKey(tabKey, phaseKey)
+    for (const waiter of this.waiters.get(key) ?? []) {
+      if (waiter.interactionId !== interactionId) continue
+      this.removeWaiter(key, waiter.timeoutId)
+      waiter.resolve(false)
+    }
   }
 
   private getWaiterKey(tabKey: string, phaseKey: string): string {
@@ -378,6 +387,7 @@ export function normalizeFourDPhaseItems(phases: FourDPhaseItem[] | undefined | 
         phaseIndex: index,
         label: phase.label || `Phase ${String(index + 1).padStart(2, '0')}`,
         seriesId: phase.seriesId ?? null,
+        ...(phase.stablePhaseKey && /^[0-9a-f]{64}$/.test(phase.stablePhaseKey) ? {stablePhaseKey:phase.stablePhaseKey} : {}),
         imageSrc,
         viewportImages,
         status

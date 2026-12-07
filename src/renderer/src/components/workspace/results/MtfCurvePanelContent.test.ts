@@ -1,4 +1,5 @@
 import { mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import type { ViewerMtfItem } from '../../../types/viewer'
@@ -32,6 +33,26 @@ describe('MtfCurvePanelContent', () => {
   beforeEach(() => {
     window.localStorage.clear()
     useUiPreferences().setLocale('en-US')
+  })
+
+  it('changes frequency readouts without changing the measured curve or requesting analysis', async () => {
+    const places = useUiPreferences().measurementDecimalPlaces
+    const wrapper = mount(MtfCurvePanelContent, {props:{mtfItem}})
+    const curve = () => wrapper.get('path.mtf-curve-panel-content__curve').attributes('d')
+    try {
+      const original = curve()
+      places.value = 1
+      await nextTick()
+      expect(wrapper.text()).toContain('0.4 lp/mm')
+      expect(curve()).toBe(original)
+      expect(wrapper.emitted('reanalyze')).toBeUndefined()
+      places.value = 2
+      await nextTick()
+      expect(wrapper.text()).toContain('0.42 lp/mm')
+    } finally {
+      wrapper.unmount()
+      places.value = 'auto'
+    }
   })
 
   it('renders curve metrics and compact reading guidance without dialog or menu UI', () => {
@@ -77,6 +98,20 @@ describe('MtfCurvePanelContent', () => {
     expect(wrapper.find('.mtf-curve-panel-content__actions').element.parentElement).toBe(wrapper.element)
     expect(wrapper.text()).toContain('Copy MTF ROI')
     expect(wrapper.text()).toContain('Delete MTF ROI')
+    wrapper.unmount()
+  })
+
+  it('plots independently sampled axes on one frequency scale and retains the radial plot', async () => {
+    const wrapper = mount(MtfCurvePanelContent, {props: {mtfItem: {
+      ...mtfItem, curveW: [{frequency:0,value:1},{frequency:1.25,value:0.2}],
+      curveH: [{frequency:0,value:1},{frequency:0.625,value:0.6}]
+    }}})
+    const width = wrapper.get('[data-mtf-curve="W"]').element as SVGPathElement
+    const height = wrapper.get('[data-mtf-curve="H"]').element as SVGPathElement
+    expect(width.getAttribute('d')).toContain('L 98.00')
+    expect(height.getAttribute('d')).toContain('L 51.00')
+    await wrapper.get('input[value="radial"]').setValue(true)
+    expect(wrapper.get('[data-mtf-curve="radial"]').attributes('d')).not.toBe(width.getAttribute('d'))
     wrapper.unmount()
   })
 

@@ -35,6 +35,8 @@ const props = defineProps<{
   getMeasurements: (viewportKey: string) => MeasurementOverlay[]
 }>()
 
+const drawingActive = computed(() => /^(?:stack:)?(?:measure|annotate):/.test(props.activeOperation))
+
 const emit = defineEmits<{
   copyAnnotation: [payload: { viewportKey: string; annotationId: string }]
   deleteAnnotation: [payload: { viewportKey: string; annotationId: string }]
@@ -1156,6 +1158,7 @@ watch(
           :draft-measurement="getDraftMeasurement(pane.key)"
           :draft-measurement-mode="getDraftMeasurementMode(pane.key)"
           :image-src="getFusionPaneImageSrc(pane)"
+          :export-view-id="activeTab.fusionViewIds?.[pane.key]"
           :render-revision="getPaneRenderRevision(pane.key)"
           :is-active="activeViewportKey === pane.key"
           :is-loading="!hasFusionPaneVisualContent(pane)"
@@ -1191,7 +1194,7 @@ watch(
           @contextmenu.prevent
         />
         <button
-          v-if="getFusionPaneImageSrc(pane)"
+          v-if="getFusionPaneImageSrc(pane) && !drawingActive"
           type="button"
           class="pet-ct-fusion-view__marker"
           :aria-label="isZh ? '辅助标定' : 'Calibration marker'"

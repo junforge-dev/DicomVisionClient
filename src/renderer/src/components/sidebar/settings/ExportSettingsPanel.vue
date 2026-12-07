@@ -3,6 +3,9 @@ import { computed } from 'vue'
 import AppIcon from '../../AppIcon.vue'
 import { useExportSettings } from '../../../composables/settings/useExportSettings'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
+import PngExportSizeSettings from './PngExportSizeSettings.vue'
+import PngExportOverlaySettings from './PngExportOverlaySettings.vue'
+import RevealPngAfterSaveSetting from './RevealPngAfterSaveSetting.vue'
 
 const props = withDefaults(defineProps<{
   mode?: 'all' | 'dicom'
@@ -29,6 +32,7 @@ const {
   handleSelectCustomExportMode,
   handleSelectDefaultExportMode,
   isChoosingExportLocation,
+  updateExportPreference,
   updateExportOverlayPreference,
   updateUseDefaultFileName
 } = useExportSettings(copy)
@@ -180,9 +184,13 @@ const {
               <span class="absolute left-1 top-1 h-5 w-5 rounded-full bg-white shadow transition peer-checked:translate-x-5"></span>
             </span>
           </label>
+          <RevealPngAfterSaveSetting :enabled="exportPreference.revealPngAfterSave" :zh="isZh"
+            @change="updateExportPreference({ revealPngAfterSave: $event })" />
         </div>
 
         <div class="p-5">
+          <PngExportSizeSettings class="mb-3" :preference="exportPreference" :zh="isZh" @patch="updateExportPreference" />
+          <PngExportOverlaySettings class="mb-5" :preference="exportPreference" :zh="isZh" @patch="updateExportPreference" />
           <div class="mb-4 flex items-center justify-between gap-3">
             <div>
               <div class="text-sm font-semibold text-[var(--theme-text-primary)]">{{ copy.exportFormats }}</div>

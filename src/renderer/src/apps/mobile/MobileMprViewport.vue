@@ -100,6 +100,7 @@ const emit = defineEmits<{
   deleteAnnotation: [payload: { viewportKey: string; annotationId: string }]
   hoverViewportChange: [payload: { viewportKey: string; x: number | null; y: number | null; row?: number | null; col?: number | null }]
   measurementCreate: [payload: { viewportKey: string; toolType: MeasurementToolType; points: MeasurementDraftPoint[]; measurementId?: string; labelLines?: string[] }]
+  measurementDelete: [payload: { viewportKey: string; measurementId: string }]
   mtfCommit: [payload: { viewportKey: string; points: MeasurementDraftPoint[]; mtfId?: string }]
   openMtfCurve: []
   selectMtf: [payload: { mtfId: string | null }]
@@ -313,6 +314,8 @@ function emitMeasurementCreate(payload: {
 
 const {
   cleanupPointerInteractions,
+  copySelectedMeasurement,
+  deleteSelectedMeasurement,
   draftMeasurements,
   getDraftMeasurementMode,
   getMtfDraft,
@@ -330,7 +333,7 @@ const {
   emitOperationChange: () => {},
   emitMeasurementDraft: () => {},
   emitMeasurementCreate,
-  emitMeasurementDelete: () => {},
+  emitMeasurementDelete: (payload) => emit('measurementDelete', payload),
   emitMtfCommit: (payload) => emit('mtfCommit', payload),
   emitMtfDelete: (payload) => emit('clearMtf', payload),
   emitMtfSelect: (payload) => emit('selectMtf', payload),
@@ -848,6 +851,13 @@ watch(
 )
 
 watch(
+  activeOperationRef,
+  () => {
+    if (Object.values(draftMeasurements.value).some(Boolean)) cleanupPointerInteractions()
+  }
+)
+
+watch(
   () => props.showReferenceThumbnails,
   (visible) => {
     referenceThumbnailsVisible.value = visible
@@ -867,7 +877,7 @@ watch(
   >
     <div
       v-for="viewport in MPR_VIEWPORTS"
-      :key="`${viewport.key}-${getViewportRole(viewport.key)}`"
+      :key="viewport.key"
       class="mobile-mpr-viewport__pane"
       :class="{
         'mobile-mpr-viewport__pane--primary': getViewportRole(viewport.key) === 'primary',
@@ -880,7 +890,6 @@ watch(
       :data-viewport-role="getViewportRole(viewport.key)"
     >
       <ViewerCanvasStage
-        :key="`${viewport.key}-${getViewportRole(viewport.key)}`"
         :viewport-key="viewport.key"
         viewport-class="mobile-mpr-viewport__stage"
         image-class="mobile-mpr-viewport__image"
@@ -888,6 +897,7 @@ watch(
         compact-loading
         :render-surface-active="true"
         :image-src="getImage(viewport.key)"
+        :export-view-id="isReferenceViewport(viewport.key) ? null : mprTab?.viewportViewIds?.[viewport.key]"
         :organ-view-id="isReferenceViewport(viewport.key) || mprTab?.fourDIsPlaying ? null : mprTab?.viewportViewIds?.[viewport.key]"
         :organ-series-id="mprTab?.viewType === '4D' ? mprTab.fourDPhaseItems?.[mprTab.fourDPhaseIndex ?? 0]?.seriesId : mprTab?.seriesId"
         :organ-mask-base="isReferenceViewport(viewport.key) ? null : mprTab?.viewportMaskBases?.[viewport.key]"
@@ -927,6 +937,8 @@ watch(
         @click-viewport="handleViewportClick"
         @copy-annotation="emit('copyAnnotation', $event)"
         @copy-selected-mtf="emit('copySelectedMtf', $event)"
+        @copy-selected-measurement="copySelectedMeasurement"
+        @delete-selected-measurement="deleteSelectedMeasurement"
         @clear-mtf="emit('clearMtf')"
         @delete-annotation="emit('deleteAnnotation', $event)"
         @hover-viewport-change="emit('hoverViewportChange', $event)"

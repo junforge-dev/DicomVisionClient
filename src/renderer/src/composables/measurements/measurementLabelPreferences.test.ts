@@ -32,8 +32,42 @@ describe('measurementLabelPreferences', () => {
     ).toEqual(['Width 90.0 px', 'Area 2300.0 px2', 'Mean 12.0'])
   })
 
+  it.each(['Perimeter 2.125 mm', 'Perimeter 1.0e-5 px'])('keeps the supplied freeform distance verbatim: %s', line => {
+    const options = [...roiStatOptions, { key: 'perimeter', label: 'Perimeter', enabled: true }]
+    const area = 'Area 999 mm2'
+    expect(filterMeasurementLabelLines('freeform', [line, area], options)).toEqual([line, area])
+    expect(filterMeasurementLabelLines('freeform', [line, area], roiStatOptions)).toEqual([area])
+    expect(filterMeasurementLabelLines('freeform', [area], options)).toEqual([area])
+    expect(filterMeasurementLabelLines('rect', [line, area], options)).toEqual([area])
+    for (const invalid of ['Perimeter', 'Perimeter NaN mm', 'Perimeter 12 mm2', 'Perimeter -3 px', 'Perimeter 3 mm copied']) {
+      expect(filterMeasurementLabelLines('freeform', [invalid, area], options)).toEqual([area])
+    }
+  })
+
+  it('filters both modalities by the metric, including the numeric SD spelling', () => {
+    const options = [...roiStatOptions, { key: 'stddev', label: 'StdDev', enabled: true }]
+    const lines = ['CT Mean 30 HU', 'PET Mean 7 g/ml', 'PET SD 0 g/ml', 'CT Max 30 HU']
+    expect(filterMeasurementLabelLines('rect', lines, options)).toEqual(lines.slice(0, 3))
+  })
+
   it('leaves non-roi measurement labels unchanged', () => {
     expect(filterMeasurementLabelLines('line', ['12.4 mm'], roiStatOptions)).toEqual(['12.4 mm'])
+  })
+
+  it('preserves compact legacy units and does not borrow an exponent as a unit', () => {
+    const options = roiStatOptions.map(item => ({ ...item, enabled: true }))
+    expect(filterMeasurementLabelLines('rect', ['Size 2.000 * 8.0mm', 'Size 1 * 2e-6'], options))
+      .toEqual(['Width 2.000 mm', 'Height 8.0mm', 'Width 1', 'Height 2e-6'])
+  })
+
+  it.each([
+    ['2.000', '0.010', 'mm'],
+    ['2', '10', 'px'],
+    ['2e-7', '0.12345', 'mm']
+  ])('splits Size without interpreting either displayed number: %s, %s', (w, h, unit) => {
+    const options = roiStatOptions.map(item => ({ ...item, enabled: true }))
+    expect(filterMeasurementLabelLines('ellipse', [`Size ${w} * ${h} ${unit}`], options))
+      .toEqual([`Width ${w} ${unit}`, `Height ${h} ${unit}`])
   })
 
   it('filters overlays and drafts without mutating points or ids', () => {

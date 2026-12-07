@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { parseSliceLabel } from '../../composables/workspace/slices/useKeySliceStars'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   STACK_OPERATION_PREFIX,
@@ -539,6 +540,9 @@ watch(
       compact-loading
       :render-surface-active="Boolean(stackTab)"
       :image-src="stackTab?.imageSrc ?? ''"
+      :label-view-id="stackTab?.viewId ?? undefined"
+      :export-view-id="stackTab?.viewId"
+      :source-slice-index="parseSliceLabel(stackTab?.sliceLabel)?.index ?? null"
       :is-loading="Boolean(stackTab?.viewId) && (!stackTab?.imageSrc || isViewLoading)"
       loading-label="正在加载影像..."
       alt="2D"
@@ -554,6 +558,7 @@ watch(
       :mtf-draft-mode="getMtfDraftMode('single')"
       :mtf-draft="getMtfDraft('single')"
       :mtf-items="mtfItems"
+      :mtf-plane="activeTab?.mtfPlane"
       :qa-water-analysis="qaWaterAnalysis"
       :selected-mtf-id="selectedMtfId ?? null"
       :scale-bar="stackTab?.scaleBar ?? null"

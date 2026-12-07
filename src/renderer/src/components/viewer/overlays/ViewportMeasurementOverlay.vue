@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, shallowRef } from 'vue'
 import AppIcon from '../../AppIcon.vue'
+import MeasurementLabelBox from './MeasurementLabelBox.vue'
+import type { LinkedShapeDraft } from '../../../composables/measurements/linkedStackGeometryEdit'
 import type {
   DraftMeasurementMode,
   MeasurementDraft,
@@ -11,7 +13,8 @@ import type {
 } from '../../../types/viewer'
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
-import { getSmoothCurveSegments, isValidMeasurement } from '../../../composables/measurements/measurementGeometry'
+import { allowPerimeterLabel } from '../../../composables/measurements/measurementLabelPreferences'
+import { editedFreeformOutline, getSmoothCurveSegments, isValidMeasurement } from '../../../composables/measurements/measurementGeometry'
 import {
   getFinalizedPointSequencePoints,
   isPointSequenceMeasurement,
@@ -33,9 +36,12 @@ interface RenderedMeasurement {
   screenPoints: OverlayScreenPoint[]
   handlePoints: OverlayScreenPoint[]
   labelLines: string[]
-  labelStyle: { left: string; top: string } | null
+  labelMoveToken?: string
+  labelStyle: { left: string; top: string; translate: string; maxWidth: string } | null
   rectBounds: { left: number; top: number; width: number; height: number } | null
+  roiTransform?: string
   smoothPathD: string
+  presentationVertices?: string
   closesSmoothPath: boolean
   alignmentGuide: AlignmentGuideGeometry | null
   mode: 'committed' | 'selected' | 'moving' | 'draft'
@@ -50,11 +56,13 @@ const committedStrokeOuter = 'rgba(3,15,24,0.92)'
 const draftStrokeOuter = 'rgba(56,22,4,0.92)'
 const POINT_CLOSE_EPSILON = 0.0005
 
-const { measurementStylePreference } = useUiPreferences()
+const { measurementStylePreference, roiStatOptions } = useUiPreferences()
+const showPerimeter = computed(() => roiStatOptions.value.some(option => option.key === 'perimeter' && option.enabled))
 const { overlayCopy } = useUiLocale()
 
 const props = withDefaults(
   defineProps<{
+    labelViewId?: string
     draftMeasurementMode?: DraftMeasurementMode | null
     draftMeasurement?: MeasurementDraft | null
     focusState?: 'focus' | 'context' | 'neutral'
@@ -209,17 +217,39 @@ function buildRenderedMeasurement(
   toolType: MeasurementToolType,
   points: MeasurementDraftPoint[],
   labelLines: string[],
-  mode: 'committed' | 'selected' | 'moving' | 'draft'
+  mode: 'committed' | 'selected' | 'moving' | 'draft',
+  presentationPolyline = false,
+  outlinePoints?: MeasurementDraftPoint[],
+  record?: MeasurementOverlay
 ): RenderedMeasurement | null {
   if (!points.length || props.imageFrame.width <= 0 || props.imageFrame.height <= 0) {
     return null
   }
 
   const screenPoints = points.map((point) => toOverlayScreenPoint(props.imageFrame, point))
-  const rectBounds = toolType === 'freeform' ? getScreenBounds(screenPoints) : getOverlayRectBoundsFromScreenPoints(screenPoints)
-  const handlePoints = getHandlePoints(toolType, screenPoints, rectBounds)
-  const labelPosition = getLabelPosition(toolType, screenPoints, rectBounds)
+  if (toolType === 'freeform' || toolType === 'rect' || toolType === 'ellipse') {
+    labelLines = labelLines.filter(line => allowPerimeterLabel(line, toolType, showPerimeter.value))
+  }
+  const projectedRoi = (toolType === 'rect' || toolType === 'ellipse') && points.length === 4
+  const rectBounds = projectedRoi || toolType === 'freeform' ? getScreenBounds(screenPoints) : getOverlayRectBoundsFromScreenPoints(screenPoints)
+  const handlePoints = presentationPolyline ? [] : projectedRoi ? screenPoints : getHandlePoints(toolType, screenPoints, rectBounds)
+  const [a,b,,d] = screenPoints
+  const roiTransform = projectedRoi ? `matrix(${b.x-a.x} ${b.y-a.y} ${d.x-a.x} ${d.y-a.y} ${a.x} ${a.y})` : undefined
+  const local = props.labelViewId && record?.toolType !== 'polyline' ? record : undefined
+  const draft = props.draftMeasurement as LinkedShapeDraft | null
+  const anchor = (key === 'draft' && props.draftMeasurementMode !== 'selected' && local?.labelMoveToken &&
+    draft?.labelMoveToken === local.labelMoveToken ? draft.labelPosition : undefined)
+    ?? local?.labelPosition
+  const labelPosition = anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y)
+    ? { x: props.imageFrame.left + Math.max(8, anchor.x * props.imageFrame.width),
+        y: props.imageFrame.top + Math.max(8, anchor.y * props.imageFrame.height) }
+    : getLabelPosition(toolType, screenPoints, rectBounds)
   const measurementId = key === 'draft' ? props.draftMeasurement?.measurementId ?? null : key
+  // A click fixes the last control and starts a coincident cursor preview.
+  const last = points.length - 1
+  const pathPoints = toolType === 'curve' && isUnfinishedPointSequence({ measurementId, mode, toolType }) &&
+    last > 0 && points[last].x === points[last - 1].x && points[last].y === points[last - 1].y
+    ? screenPoints.slice(0, -1) : screenPoints
   const closesSmoothPath = shouldCloseSmoothPath({
     measurementId,
     mode,
@@ -236,18 +266,28 @@ function buildRenderedMeasurement(
     screenPoints,
     handlePoints,
     labelLines,
+    labelMoveToken: !props.draftMeasurement || props.draftMeasurementMode === 'selected' ? local?.labelMoveToken : undefined,
     mode,
-    rectBounds,
+    rectBounds: projectedRoi ? { left:0, top:0, width:1, height:1 } : rectBounds,
+    roiTransform,
+    presentationVertices: presentationPolyline ? screenPoints.map(p => p.x + ',' + p.y).join(' ') : undefined,
     smoothPathD:
-      (toolType === 'curve' || toolType === 'freeform') && screenPoints.length >= 2
-        ? getSmoothPathD(screenPoints, closesSmoothPath)
+      outlinePoints != null ? outlinePoints.map((point,i) => {
+        const p = toOverlayScreenPoint(props.imageFrame,point)
+        return (i ? 'L ' : 'M ') + p.x + ' ' + p.y
+      }).join(' ') + (outlinePoints.length ? ' Z' : '') :
+      !presentationPolyline && (toolType === 'curve' || toolType === 'freeform') && screenPoints.length >= 2
+        ? getSmoothPathD(pathPoints, closesSmoothPath)
         : '',
     closesSmoothPath,
     alignmentGuide: buildAlignmentGuideGeometry(toolType, screenPoints, props.viewportTransform),
     labelStyle: labelLines.length && labelPosition
       ? {
           left: `${Math.round(labelPosition.x)}px`,
-          top: `${Math.round(labelPosition.y)}px`
+          top: `${Math.round(labelPosition.y)}px`,
+          maxWidth: `${Math.max(0, props.imageFrame.width - 16)}px`,
+          // Percentages in translate resolve against the rendered label, including both modality columns.
+          translate: `min(0px, calc(${props.imageFrame.left + props.imageFrame.width - 8 - Math.round(labelPosition.x)}px - 100%)) min(0px, calc(${props.imageFrame.top + props.imageFrame.height - 8 - Math.round(labelPosition.y)}px - 100%))`
         }
       : null
   }
@@ -267,26 +307,49 @@ const renderedMeasurements = computed(() =>
     .map((measurement) =>
       buildRenderedMeasurement(
         measurement.measurementId,
-        measurement.toolType,
+        measurement.toolType === 'polyline' ? 'curve' : measurement.toolType,
         measurement.points,
         measurement.labelLines ?? [],
-        'committed'
+        'committed',
+        measurement.toolType === 'polyline',
+        measurement.outlinePoints,
+        measurement
       )
     )
     .filter((measurement): measurement is RenderedMeasurement => measurement != null)
 )
 
-const renderedDraftMeasurement = computed(() =>
-  props.draftMeasurement
-    ? buildRenderedMeasurement(
+const renderedDraftMeasurement = computed(() => {
+  const draft = props.draftMeasurement
+  if (!draft) return null
+  const record = props.measurements.find(m => m.measurementId === draft.measurementId)
+  const selected = props.draftMeasurementMode === 'selected' && props.labelViewId && record?.labelMoveToken
+  return buildRenderedMeasurement(
         'draft',
         props.draftMeasurement.toolType,
-        props.draftMeasurement.points,
-        props.draftMeasurement.labelLines ?? [],
-        props.draftMeasurementMode ?? 'draft'
+        selected ? record!.points : draft.points,
+        (selected ? record!.labelLines : draft.labelLines) ?? [],
+        props.draftMeasurementMode ?? 'draft',
+        false,
+        selected ? record!.outlinePoints : draftOutlinePoints.value,
+        record
       )
-    : null
-)
+})
+
+const shapeShift = shallowRef<{ key: string; transform: string }>()
+function previewShape(key: string, delta: MeasurementDraftPoint | null) {
+  if (delta) shapeShift.value = { key, transform: `translate(${delta.x} ${delta.y})` }
+  else if (shapeShift.value?.key === key) shapeShift.value = undefined
+}
+
+const draftOutlinePoints = computed(() => {
+  const draft = props.draftMeasurement
+  if (!draft?.measurementId || draft.toolType !== 'freeform') return undefined
+  const record = props.measurements.find(m => m.measurementId === draft.measurementId)
+  if (record?.outlinePoints && record.points.length === draft.points.length &&
+      record.points.every((p,i) => p.x === draft.points[i].x && p.y === draft.points[i].y)) return record.outlinePoints
+  return editedFreeformOutline(draft)
+})
 
 const allRenderedMeasurements = computed(() => {
   const draftMeasurement = renderedDraftMeasurement.value
@@ -319,10 +382,14 @@ const selectedDraftActionStyle = computed(() => {
   const minTop = props.imageFrame.top + 8
   const maxTop = Math.max(props.imageFrame.top + props.imageFrame.height - 36, minTop)
 
-  return {
-    left: `${Math.round(Math.max(minLeft, Math.min(maxLeft, anchorX)))}px`,
-    top: `${Math.round(Math.max(minTop, Math.min(maxTop, anchorY)))}px`
-  }
+  const left = Math.round(Math.max(minLeft, Math.min(maxLeft, anchorX)))
+  const top = Math.round(Math.max(minTop, Math.min(maxTop, anchorY)))
+  // Touch browsers expand small button hit areas. Leave room around every edit handle.
+  const candidates = [[left,top],[left,minTop],[left,maxTop],[minLeft,minTop],
+    [maxLeft,minTop],[minLeft,maxTop],[maxLeft,maxTop]]
+  const [x,y] = candidates.find(([x,y]) => measurement.handlePoints.every(p =>
+    p.x < x-24 || p.x > x+108 || p.y < y-24 || p.y > y+66)) ?? candidates[0]
+  return {left:`${x}px`,top:`${y}px`}
 })
 
 function getOuterStroke(measurement: RenderedMeasurement): string {
@@ -417,7 +484,7 @@ function hexToRgba(color: string, opacity: number): string {
 
 function parseLabelLine(line: string): ParsedLabelLine {
   const normalized = line.trim()
-  const match = normalized.match(/^([A-Za-z][A-Za-z/-]*)\s+(.+)$/)
+  const match = normalized.match(/^((?:(?:CT|PET)\s+)?[A-Za-z][A-Za-z/-]*)\s+(.+)$/)
   if (!match) {
     return {
       key: null,
@@ -426,7 +493,7 @@ function parseLabelLine(line: string): ParsedLabelLine {
   }
 
   return {
-    key: match[1],
+    key: match[1] === 'Perimeter' ? overlayCopy.value.perimeter : match[1],
     value: match[2]
   }
 }
@@ -449,8 +516,12 @@ function isKeyValueLabelLine(line: string): boolean {
       height="100%"
       preserveAspectRatio="none"
     >
-      <template v-for="measurement in allRenderedMeasurements" :key="measurement.key">
-        <g v-if="isTwoPointLineMeasurement(measurement.toolType) && measurement.screenPoints.length >= 2">
+      <g v-for="measurement in allRenderedMeasurements" :key="measurement.key"
+        :transform="shapeShift?.key === measurement.key ? shapeShift.transform : undefined">
+        <polyline v-if="measurement.presentationVertices" data-presentation-path
+          :points="measurement.presentationVertices" fill="none" stroke-linejoin="round"
+          :stroke="getInnerStroke(measurement)" :stroke-width="getInnerStrokeWidth()" />
+        <g v-else-if="isTwoPointLineMeasurement(measurement.toolType) && measurement.screenPoints.length >= 2">
           <line
             v-if="measurement.alignmentGuide"
             class="alignment-reference-line"
@@ -496,8 +567,9 @@ function isKeyValueLabelLine(line: string): boolean {
           />
         </g>
 
-        <g v-else-if="measurement.toolType === 'rect' && measurement.rectBounds">
+        <g v-else-if="measurement.toolType === 'rect' && measurement.rectBounds" :transform="measurement.roiTransform">
           <rect
+            vector-effect="non-scaling-stroke"
             :x="measurement.rectBounds.left"
             :y="measurement.rectBounds.top"
             :width="measurement.rectBounds.width"
@@ -509,6 +581,7 @@ function isKeyValueLabelLine(line: string): boolean {
             :stroke-dasharray="getOuterStrokeDasharray(measurement)"
           />
           <rect
+            vector-effect="non-scaling-stroke"
             :x="measurement.rectBounds.left"
             :y="measurement.rectBounds.top"
             :width="measurement.rectBounds.width"
@@ -521,8 +594,9 @@ function isKeyValueLabelLine(line: string): boolean {
           />
         </g>
 
-        <g v-else-if="measurement.toolType === 'ellipse' && measurement.rectBounds">
+        <g v-else-if="measurement.toolType === 'ellipse' && measurement.rectBounds" :transform="measurement.roiTransform">
           <ellipse
+            vector-effect="non-scaling-stroke"
             :cx="measurement.rectBounds.left + measurement.rectBounds.width / 2"
             :cy="measurement.rectBounds.top + measurement.rectBounds.height / 2"
             :rx="measurement.rectBounds.width / 2"
@@ -533,6 +607,7 @@ function isKeyValueLabelLine(line: string): boolean {
             :stroke-dasharray="getOuterStrokeDasharray(measurement)"
           />
           <ellipse
+            vector-effect="non-scaling-stroke"
             :cx="measurement.rectBounds.left + measurement.rectBounds.width / 2"
             :cy="measurement.rectBounds.top + measurement.rectBounds.height / 2"
             :rx="measurement.rectBounds.width / 2"
@@ -616,7 +691,7 @@ function isKeyValueLabelLine(line: string): boolean {
           />
         </g>
 
-        <g v-else-if="measurement.toolType === 'freeform' && measurement.screenPoints.length >= 2">
+        <g v-else-if="measurement.toolType === 'freeform' && measurement.screenPoints.length >= 2" :data-freeform-controls="measurement.points.length">
           <path
             :d="measurement.smoothPathD"
             :fill="measurement.closesSmoothPath ? getShapeFill(measurement) : 'none'"
@@ -649,16 +724,21 @@ function isKeyValueLabelLine(line: string): boolean {
             stroke-width="1.25"
           />
         </template>
-      </template>
+      </g>
     </svg>
 
-    <div
+    <MeasurementLabelBox
       v-for="measurement in allRenderedMeasurements"
       :key="`${measurement.key}-label`"
       v-show="measurement.labelLines.length && measurement.labelStyle"
-      class="absolute z-[5] rounded-lg border px-2 py-1 text-[12px] leading-4 shadow-[0_10px_24px_rgba(0,0,0,0.28)] [text-rendering:geometricPrecision] [transform:translateZ(0)]"
+      class="absolute z-[5] w-max rounded-lg border px-2 py-1 text-[12px] leading-4 shadow-[0_10px_24px_rgba(0,0,0,0.28)] [text-rendering:geometricPrecision] [transform:translateZ(0)]"
       :class="getLabelClass(measurement)"
-      :style="measurement.labelStyle ?? undefined"
+      :placement="measurement.labelStyle"
+      :frame="imageFrame"
+      :view-id="labelViewId"
+      :measurement-id="measurement.measurementId"
+      :token="measurement.labelMoveToken"
+      @shape-preview="previewShape(measurement.key, $event)"
     >
       <div
         v-for="(line, index) in measurement.labelLines"
@@ -666,7 +746,9 @@ function isKeyValueLabelLine(line: string): boolean {
         class="font-mono whitespace-nowrap"
         :class="
           isKeyValueLabelLine(line)
-            ? 'grid min-w-[11.5rem] grid-cols-[2.8rem_minmax(0,1fr)] items-baseline gap-x-0.5'
+            ? (line.startsWith('CT ') || line.startsWith('PET ') || line.startsWith('Perimeter ')
+              ? 'grid grid-cols-[max-content_minmax(0,1fr)] items-baseline gap-x-2'
+              : 'grid min-w-[11.5rem] grid-cols-[2.8rem_minmax(0,1fr)] items-baseline gap-x-0.5')
             : 'block w-fit'
         "
       >
@@ -676,7 +758,7 @@ function isKeyValueLabelLine(line: string): boolean {
         </template>
         <span v-else class="col-span-2">{{ parseLabelLine(line).value }}</span>
       </div>
-    </div>
+    </MeasurementLabelBox>
 
     <div
       v-if="selectedDraftActionStyle"

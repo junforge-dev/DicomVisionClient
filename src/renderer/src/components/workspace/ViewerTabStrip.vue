@@ -39,6 +39,44 @@ function getTabTypeLabel(tab: ViewerTabItem): string {
   return tab.viewType === 'PET' ? 'STACK' : tab.viewType
 }
 
+function fallbackLabels(tabs: ViewerTabItem[]): Map<string, string> {
+  const identities = tabs.map(tab => tab.seriesInstanceUid || tab.seriesId)
+  const ids = tabs.map((tab, i) => identities.indexOf(identities[i]) === identities.lastIndexOf(identities[i])
+    ? identities[i] : tab.key)
+  // Keep the suffix short, but include enough characters to distinguish similar UIDs.
+  return new Map(tabs.map((tab, i) => {
+    const id = ids[i]
+    let width = 4
+    while (width < id.length && ids.some((other, j) => j !== i && other.endsWith(id.slice(-width)))) width++
+    return [tab.key, id.slice(-width)]
+  }))
+}
+
+const stripTabs = computed(() => {
+  const groups = new Map<string, ViewerTabItem[]>()
+  for (const tab of props.viewerTabs) {
+    const key = JSON.stringify([getTabTypeLabel(tab).toUpperCase(), tab.seriesTitle.trim()])
+    const group = groups.get(key)
+    if (group) group.push(tab)
+    else groups.set(key, [tab])
+  }
+  const details = new Map<string, string>()
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const fallbacks = fallbackLabels(group)
+    for (const tab of group) {
+      const detail = tab.seriesDetail
+      details.set(tab.key, detail && !group.some(other => other !== tab && other.seriesDetail === detail)
+        ? detail : [`[${fallbacks.get(tab.key)}]`, detail].filter(Boolean).join(' '))
+    }
+  }
+  return props.viewerTabs.map(tab => {
+    const detail = details.get(tab.key)
+    const type = getTabTypeLabel(tab)
+    return { tab, type, detail, label: [tab.seriesTitle, detail, type].filter(Boolean).join(' · ') }
+  })
+})
+
 function openTabContextMenu(event: MouseEvent, tabKey: string): void {
   event.preventDefault()
   event.stopPropagation()
@@ -93,10 +131,12 @@ function closeOtherTabsFromMenu(): void {
       @wheel="emit('tabStripWheel', $event)"
     >
       <div
-        v-for="tab in viewerTabs"
+        v-for="{ tab, type, detail, label } in stripTabs"
         :key="tab.key"
         :data-tab-key="tab.key"
         role="tab"
+        :title="label"
+        :aria-label="label"
         :aria-selected="tab.key === activeTabKey"
         tabindex="0"
         class="viewer-tab-item group flex max-w-[250px] shrink-0 snap-start items-center transition"
@@ -106,8 +146,11 @@ function closeOtherTabsFromMenu(): void {
         @keydown.enter.prevent="emit('activateTab', tab.key)"
         @keydown.space.prevent="emit('activateTab', tab.key)"
       >
-        <span class="viewer-tab-title min-w-0 flex-1 truncate text-[13px] font-semibold">{{ tab.seriesTitle }}</span>
-        <span class="viewer-tab-type shrink-0 text-[10px] font-semibold uppercase tracking-[0.12em]">{{ getTabTypeLabel(tab) }}</span>
+        <span class="flex min-w-0 flex-1 flex-col">
+          <span class="viewer-tab-title truncate text-[13px] font-semibold">{{ tab.seriesTitle }}</span>
+          <span v-if="detail" class="truncate text-[11px] leading-tight">{{ detail }}</span>
+        </span>
+        <span class="viewer-tab-type shrink-0 text-[10px] font-semibold uppercase tracking-[0.12em]">{{ type }}</span>
         <button type="button" class="viewer-tab-close-inline" :aria-label="t('closeView')" @click.stop="emit('closeTab', tab.key)" @keydown.stop>
           <AppIcon name="close" :size="14" :stroke-width="2.1" />
         </button>
@@ -263,9 +306,6 @@ function closeOtherTabsFromMenu(): void {
     gap: 6px;
   }
 
-  .viewer-tab-type {
-    display: none;
-  }
 }
 
 .viewer-tab-item::after {

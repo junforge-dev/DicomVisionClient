@@ -223,4 +223,25 @@ describe('fourDPhaseState', () => {
       vi.useRealTimers()
     }
   })
+
+  it('confirms all three panes from the same phase sync, not late renders or a timeout', async () => {
+    vi.useFakeTimers()
+    try {
+      const tracker = new FourDPhaseRenderTracker()
+      const ids = { 'mpr-ax': 'ax', 'mpr-cor': 'cor', 'mpr-sag': 'sag' }
+      const seen = vi.fn()
+      const wait = tracker.waitForRender('tab', '1', ids, 100, 'sync-B').then(seen)
+      for (const id of Object.values(ids)) tracker.notifyRendered('tab', '1', id, 'sync-old')
+      await Promise.resolve()
+      expect(seen).not.toHaveBeenCalled()
+      tracker.notifyRendered('tab', '1', 'ax', 'sync-B')
+      tracker.notifyRendered('tab', '1', 'cor', 'sync-B')
+      await vi.advanceTimersByTimeAsync(100)
+      await wait
+      expect(seen).toHaveBeenCalledWith(false)
+      const next = tracker.waitForRender('tab', '1', ids, 100, 'sync-C')
+      for (const id of Object.values(ids)) tracker.notifyRendered('tab', '1', id, 'sync-C')
+      await expect(next).resolves.toBe(true)
+    } finally { vi.useRealTimers() }
+  })
 })

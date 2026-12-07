@@ -9,6 +9,13 @@ const tab: ViewerTabItem = { ...createTab({ seriesId: 'parent', instanceCount: 2
   fourDPhaseViewIds: { '0': ids, '1': { 'mpr-ax': 'ax1', 'mpr-cor': 'cor1', 'mpr-sag': 'sag1' } },
   fourDPhaseCache: { '0': { status: 'ready' }, '1': { status: 'ready' } } }
 describe('confirmed AI display target', () => {
+  it('uses the active member proof only on a confirmed 4D display', () => {
+    const key='a'.repeat(64)
+    const t={...tab,fourDPhaseItems:[{...tab.fourDPhaseItems![0],stablePhaseKey:key},tab.fourDPhaseItems![1]]}
+    expect(resolveLocalAiDisplayTarget(t,'mpr-cor',false)).toMatchObject({fourDSourceSeriesId:'parent',expectedStablePhaseKey:key})
+    expect(resolveLocalAiDisplayTarget({...t,fourDIsPlaying:true},'mpr-cor',false)?.expectedStablePhaseKey).toBeUndefined()
+    expect(resolveLocalAiDisplayTarget({...t,viewType:'MPR'},'mpr-cor',false)?.expectedStablePhaseKey).toBeUndefined()
+  })
   it('uses displayed MPR plane and current confirmed 4D phase series, not parent or prefetch', () => {
     expect(resolveLocalAiDisplayTarget(tab, 'mpr-cor', false)).toMatchObject({ viewId: 'cor0', seriesId: 'phase0', phaseId: '0', confirmed: true })
     expect(resolveLocalAiDisplayTarget({ ...tab, viewType: 'MPR', seriesId: 'ct' }, 'mpr-ax', false)).toMatchObject({ viewId: 'ax0', seriesId: 'ct', phaseId: null })

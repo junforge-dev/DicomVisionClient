@@ -4,7 +4,9 @@ import AppIcon from '../AppIcon.vue'
 import { PSEUDOCOLOR_PRESET_OPTIONS } from '../../constants/pseudocolor'
 import { UI_THEME_PRESETS, type UiThemePreset } from '../../constants/uiThemes'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
-import { DEFAULT_DICOM_DEIDENTIFY_FIELD_KEYS, MAX_CUSTOM_WINDOW_PRESETS, MAX_HANGING_PROTOCOL_RULES, type AppLocale, type DicomDeidentifyFieldKey, type DicomTagDisplayMode, type HangingProtocolRule, type MeasurementLineStyle, type QaWaterMetricPreference, useUiPreferences } from '../../composables/ui/useUiPreferences'
+import { dicomMetadataCopyLabels } from '../../constants/dicomMetadataCopy'
+import { createDefaultRoiStatOptions, DEFAULT_DICOM_DEIDENTIFY_FIELD_KEYS, MAX_CUSTOM_WINDOW_PRESETS, MAX_HANGING_PROTOCOL_RULES, type AppLocale, type DicomDeidentifyFieldKey, type DicomTagDisplayMode, type HangingProtocolRule, type MeasurementLineStyle, type QaWaterMetricPreference, useUiPreferences } from '../../composables/ui/useUiPreferences'
+import { roiStatOptionLabel } from '../../composables/measurements/measurementLabelPreferences'
 import { useExportSettings } from '../../composables/settings/useExportSettings'
 import type { SettingsCopy } from '../../composables/ui/uiMessages'
 import { DEFAULT_MPR_SEGMENTATION_COLOR, DEFAULT_MPR_VOI_COLOR, type DrawingScope } from '../../types/viewer'
@@ -126,12 +128,6 @@ interface ScaleBarConfig {
   color: string
 }
 
-interface RoiStatOption {
-  key: string
-  label: string
-  enabled: boolean
-}
-
 interface ColorPreset {
   value: string
   label: string
@@ -180,7 +176,7 @@ const SETTINGS_SECTION_SEARCH_ALIASES: Record<SettingsSection, string[]> = {
   dicomTags: ['dicom tag', 'tag', '标签', '元数据', '修改', '保存位置', 'metadata', 'edit', 'save'],
   qa: ['qa', '质控', '质量', 'mtf', '水模', 'phantom', 'water', 'quality'],
   dicomExport: ['dicom导出', '导出', '保存', '位置', 'dicom', 'export', 'save', 'location'],
-  deidentifyExport: ['脱敏', '匿名', '隐私', 'deidentify', 'de-identify', 'anonymize', 'anonymous', 'privacy'],
+  deidentifyExport: ['元数据', '字段', '脱敏', '匿名', '隐私', 'metadata', 'fields', 'deidentify', 'de-identify', 'anonymize', 'anonymous', 'privacy'],
   displayCrosshair: ['十字线', 'mpr', 'crosshair', 'axis', '定位线'],
   displayCornerInfo: ['四角信息', '角标', '患者信息', 'corner', 'corner info', 'overlay', 'patient', 'tag'],
   displayMprLayout: ['mpr', '布局', '重建', '宫格', 'layout', 'grid', 'viewport'],
@@ -249,23 +245,12 @@ const segmentationColorPresets: ColorPreset[] = [
   { value: '#a855f7', label: 'Violet' }
 ]
 
-function createDefaultRoiStatOptions(): RoiStatOption[] {
-  return [
-    { key: 'mean', label: 'Mean', enabled: true },
-    { key: 'max', label: 'Max', enabled: true },
-    { key: 'min', label: 'Min', enabled: true },
-    { key: 'area', label: 'Area', enabled: true },
-    { key: 'stddev', label: 'StdDev', enabled: true },
-    { key: 'width', label: 'Width', enabled: true },
-    { key: 'height', label: 'Height', enabled: true }
-  ]
-}
-
 function createDefaultQaWaterMetrics(): QaWaterMetricPreference[] {
   return [
     { key: 'accuracy', label: 'Accuracy', enabled: true },
     { key: 'uniformity', label: 'Uniformity', enabled: true },
-    { key: 'noise', label: 'Noise', enabled: true }
+    { key: 'noise', label: 'Noise', enabled: true },
+    { key: 'air', label: 'External air', enabled: false }
   ]
 }
 
@@ -404,6 +389,8 @@ const {
   hangingProtocolRules,
   drawingScopePreference,
   measurementStylePreference,
+  linkMeasurementLabelToShape,
+  measurementDecimalPlaces,
   mprSegmentationStylePreference,
   mprDefaultLayoutKey,
   qaWaterMetrics,
@@ -499,8 +486,8 @@ const sections = computed<SettingsNavItem[]>(() => [
   { key: 'displayRoi' as const, title: copy.value.roiStatsTitle, subtitle: isZh.value ? 'ROI 统计项' : 'ROI stats', icon: 'measure-rect' },
   { key: 'hangingProtocol' as const, title: isZh.value ? '挂片协议' : 'Hanging Protocol', subtitle: isZh.value ? '自动布局规则' : 'Layout rules', icon: 'layout' },
   { key: 'dicomTags' as const, title: isZh.value ? 'DICOM 标签' : 'DICOM Tags', subtitle: isZh.value ? '显示与修改保存' : 'Display and edit save', icon: 'tag' },
-  { key: 'dicomExport' as const, title: isZh.value ? 'DICOM 导出' : 'DICOM Export', subtitle: isZh.value ? '导出位置与内容' : 'Location and overlays', icon: 'export' },
-  { key: 'deidentifyExport' as const, title: isZh.value ? '脱敏导出' : 'De-identify Export', subtitle: isZh.value ? '匿名字段规则' : 'Anonymization rules', icon: 'shield' },
+  { key: 'dicomExport' as const, title: isZh.value ? 'PNG / DICOM 导出' : 'PNG / DICOM Export', subtitle: isZh.value ? '位置、尺寸与内容' : 'Location, size and overlays', icon: 'export' },
+  { key: 'deidentifyExport' as const, title: dicomMetadataCopyLabels[locale.value].title, subtitle: isZh.value ? '选择要处理的字段' : 'Fields to process', icon: 'tag' },
   { key: 'qa' as const, title: copy.value.qaSection, subtitle: isZh.value ? '质控指标' : 'Quality metrics', icon: 'qa' }
 ])
 
@@ -567,7 +554,7 @@ const navigationGroups = computed<SettingsNavGroup[]>(() => {
     {
       key: 'export',
       title: copy.value.exportSection ?? 'Export',
-      subtitle: isZh.value ? '保存与匿名化' : 'Save and anonymize',
+      subtitle: isZh.value ? '保存与元数据副本' : 'Saving and metadata copies',
       icon: 'export',
       items: [getSection('dicomExport'), getSection('deidentifyExport')]
     },
@@ -1789,6 +1776,7 @@ function getCrosshairPreviewAxes(viewportKey: MprViewportKey): { vertical: Cross
 }
 
 function getQaWaterMetricLabel(metric: QaWaterMetricPreference): string {
+  if (metric.key === 'air') return copy.value.qaWaterAir
   if (metric.key === 'accuracy') {
     return copy.value.qaWaterAccuracy
   }
@@ -1799,6 +1787,7 @@ function getQaWaterMetricLabel(metric: QaWaterMetricPreference): string {
 }
 
 function getQaWaterMetricDescription(metric: QaWaterMetricPreference): string {
+  if (metric.key === 'air') return copy.value.qaWaterAirDesc
   if (metric.key === 'accuracy') {
     return copy.value.qaWaterAccuracyDesc
   }
@@ -1859,6 +1848,8 @@ function resetDisplaySubSection(section: SettingsSection): void {
   }
   if (section === 'displayMeasurement') {
     setMeasurementStylePreference(createDefaultMeasurementStylePreference())
+    linkMeasurementLabelToShape.value = false
+    measurementDecimalPlaces.value = 'auto'
     setDrawingScopePreference(createDefaultDrawingScopePreference())
     return
   }
@@ -2616,14 +2607,14 @@ onBeforeUnmount(() => {
                         <div class="min-w-0">
                           <div class="flex items-center gap-2 text-[var(--theme-text-primary)]">
                             <span class="grid h-10 w-10 place-items-center rounded-2xl border border-[color:color-mix(in_srgb,var(--theme-accent)_28%,var(--theme-border-soft))] bg-[color:color-mix(in_srgb,var(--theme-accent)_13%,transparent)] text-[var(--theme-accent)]">
-                              <AppIcon :name="activeSection === 'deidentifyExport' ? 'shield' : 'tag'" :size="20" />
+                              <AppIcon name="tag" :size="20" />
                             </span>
                             <div>
-                              <div class="text-lg font-semibold">{{ activeSection === 'deidentifyExport' ? (isZh ? 'DICOM 脱敏导出' : 'DICOM De-identification Export') : (isZh ? 'DICOM Tag 设置' : 'DICOM Tag Settings') }}</div>
+                              <div class="text-lg font-semibold">{{ activeSection === 'deidentifyExport' ? dicomMetadataCopyLabels[locale].title : (isZh ? 'DICOM Tag 设置' : 'DICOM Tag Settings') }}</div>
                               <div class="mt-1 text-sm leading-6 text-[var(--theme-text-secondary)]">
                                 {{
                                   activeSection === 'deidentifyExport'
-                                    ? (isZh ? '选择脱敏字段与匿名前缀，导出时生成新的 DICOM 副本。' : 'Choose anonymized fields and prefix for exported DICOM copies.')
+                                    ? dicomMetadataCopyLabels[locale].note
                                     : (isZh ? '管理 Tag 显示方式和修改副本保存位置。' : 'Manage tag display mode and modified-copy save location.')
                                 }}
                               </div>
@@ -2791,9 +2782,9 @@ onBeforeUnmount(() => {
                               <AppIcon name="shield" :size="18" />
                             </span>
                             <div>
-                              <div class="text-sm font-semibold text-[var(--theme-text-primary)]">{{ isZh ? 'DICOM 脱敏导出' : 'DICOM De-identification Export' }}</div>
+                              <div class="text-sm font-semibold text-[var(--theme-text-primary)]">{{ isZh ? '要处理的元数据字段' : 'Metadata fields to process' }}</div>
                               <div class="mt-1 text-xs leading-6 text-[var(--theme-text-secondary)]">
-                                {{ isZh ? '右键序列执行脱敏导出时，会按这里勾选的规则生成新的 DICOM 副本，不覆盖原文件。' : 'Series context-menu de-identification exports use these rules and never overwrite source files.' }}
+                                {{ isZh ? '在序列右键菜单中导出副本。原文件不会被覆盖。' : 'Export a copy from the series context menu. Source files are not overwritten.' }}
                               </div>
                             </div>
                           </div>
@@ -2845,7 +2836,7 @@ onBeforeUnmount(() => {
                               @input="updateDicomDeidentifyReplacementPrefix"
                             />
                             <span class="mt-1 block text-xs leading-5 text-[var(--theme-text-secondary)]">
-                              {{ isZh ? '用于生成匿名 Patient ID，例如 ANON-XXXX。' : 'Used to generate anonymous Patient ID values such as ANON-XXXX.' }}
+                              {{ isZh ? '勾选“患者身份”时用于生成替换的患者 ID，例如 ANON-XXXX。' : 'Used for replacement patient IDs (e.g. ANON-XXXX) when Patient identity is selected.' }}
                             </span>
                           </label>
                           <div class="flex flex-wrap items-center gap-2 lg:justify-end">
@@ -2862,7 +2853,7 @@ onBeforeUnmount(() => {
                           v-if="selectedDicomDeidentifyCount === 0"
                           class="mt-4 rounded-2xl border border-[color:color-mix(in_srgb,#f4b860_38%,var(--theme-border-soft))] bg-[color:color-mix(in_srgb,#f4b860_10%,transparent)] px-4 py-3 text-xs leading-5 text-[color:color-mix(in_srgb,#f4b860_78%,var(--theme-text-primary))]"
                         >
-                          {{ isZh ? '至少选择一个脱敏项后，右键菜单中的脱敏导出才会执行。' : 'Select at least one de-identification option before using context-menu export.' }}
+                          {{ isZh ? '至少选择一个元数据字段后，才能从序列右键菜单导出副本。' : 'Select at least one metadata field to export a copy from the series context menu.' }}
                         </div>
                       </div>
                     </section>
@@ -3462,6 +3453,25 @@ onBeforeUnmount(() => {
                           <AppIcon name="measure-line" :size="20" class="text-[var(--theme-text-muted)]" />
                         </div>
 
+                        <label class="mb-4 flex cursor-pointer items-center gap-2 text-sm text-[var(--theme-text-primary)]">
+                          <input
+                            v-model="linkMeasurementLabelToShape"
+                            type="checkbox"
+                            data-testid="settings-link-measurement-label"
+                            class="h-4 w-4 shrink-0 accent-[var(--theme-accent)]"
+                          />
+                          {{ isZh ? '将测量标签与图形联动（仅限数值 Stack/PET）' : 'Link measurement labels to their shapes (numeric Stack/PET only)' }}
+                        </label>
+
+                        <label class="mb-4 flex flex-wrap items-center gap-2 text-sm text-[var(--theme-text-primary)]">
+                          <span>{{ isZh ? '数值测量和质控结果的小数位数' : 'Decimal places for numeric measurements and QA results' }}</span>
+                          <select v-model="measurementDecimalPlaces" data-testid="settings-measurement-decimals"
+                            class="rounded border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-2 py-1">
+                            <option value="auto">{{ isZh ? '自动' : 'Auto' }}</option>
+                            <option v-for="places in [0, 1, 2, 3]" :key="places" :value="places">{{ places }}</option>
+                          </select>
+                        </label>
+
                       <div class="grid min-w-0 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(260px,0.75fr)]">
                         <div class="rounded-[18px] border border-[var(--theme-border-soft)] bg-[var(--theme-surface-panel-strong)] p-4">
                           <div class="mb-3 text-xs font-semibold uppercase tracking-[0.18em] text-[var(--theme-text-muted)]">{{ copy.measurementEditingColor }}</div>
@@ -3840,8 +3850,8 @@ onBeforeUnmount(() => {
                             :key="option.key"
                             class="flex items-center gap-3 rounded-[18px] border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-3 py-3 transition hover:bg-[var(--theme-surface-card-soft)]"
                           >
-                            <input v-model="option.enabled" type="checkbox" class="h-4 w-4 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]" />
-                            <span class="text-sm font-medium text-[var(--theme-text-primary)]">{{ option.label }}</span>
+                            <input v-model="option.enabled" type="checkbox" :data-testid="`settings-roi-stat-${option.key}`" class="h-4 w-4 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]" />
+                            <span class="text-sm font-medium text-[var(--theme-text-primary)]">{{ roiStatOptionLabel(option, isZh) }}</span>
                           </label>
                         </div>
                       </div>

@@ -43,6 +43,7 @@ declare global {
       localAi?: import('@shared/localAi').LocalAiDesktopBridge
       platform: NodeJS.Platform
       chooseFolder: (mode?: 'files' | 'folder' | 'archive') => Promise<string | string[] | null>
+      chooseWorkspaceDirectoryFromDialog?: () => Promise<string | null>
       chooseExportDirectory: () => Promise<string | null>
       closeWindow: () => Promise<void>
       consumeLatestDroppedFilePaths: () => string[]

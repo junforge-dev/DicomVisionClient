@@ -1025,6 +1025,7 @@ watch(
         :draft-measurement="getDraftMeasurement(pane.key)"
         :draft-measurement-mode="getDraftMeasurementMode(pane.key)"
         :image-src="getFusionPaneImageSrc(pane.key)"
+        :export-view-id="fusionTab?.fusionViewIds?.[pane.key]"
         :is-active="shouldShowActiveStyle(pane.key)"
         compact-loading
         :is-loading="isPaneLoading(pane.key)"

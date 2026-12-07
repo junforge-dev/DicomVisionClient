@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DESKTOP_DEV_BACKEND_ORIGIN } from '@shared/appConfig'
 import { api, getApiBaseURL, getBackendOrigin, resolveBackendAssetUrl, setApiBaseURL } from './api'
-import { resetWorkspaceIdentityForTest, WORKSPACE_HEADER } from './workspaceIdentity'
+import { pinWorkspaceRequest, resetWorkspaceIdentityForTest, WORKSPACE_HEADER } from './workspaceIdentity'
 
 afterEach(() => {
   setApiBaseURL(`${DESKTOP_DEV_BACKEND_ORIGIN}/api/v1`)
@@ -50,5 +50,28 @@ describe('api service URL helpers', () => {
     })
 
     expect(response.data?.[WORKSPACE_HEADER] ?? response.data?.get?.(WORKSPACE_HEADER)).toBe('workspace-test')
+  })
+
+  it('refuses to dispatch a picker upload pinned to a previous workspace', async () => {
+    resetWorkspaceIdentityForTest('new-workspace')
+    const adapter=vi.fn(async()=>({status:200,statusText:'OK',data:null,headers:{},config:{} as never}))
+    await expect(api.post('/dicom/upload',{}, {adapter,headers:{[WORKSPACE_HEADER]:'old-workspace'}}))
+      .rejects.toThrow('workspace-changed')
+    expect(adapter).not.toHaveBeenCalled()
+  })
+  it('keeps file-restore requests on the originating backend across lazy API loading', async () => {
+    resetWorkspaceIdentityForTest('workspace-one')
+    const owner={origin:'http://original.test',workspace:'workspace-one'}
+    const signal=new AbortController().signal
+    const config=pinWorkspaceRequest(owner,signal)
+    owner.origin='http://switched.test'
+    setApiBaseURL(owner.origin+'/api/v1')
+    const adapter=vi.fn(async(config)=>({status:200,statusText:'OK',data:null,headers:{},config}))
+    await api.post('/workspace/source-identities',{seriesIds:['s']},{...config,adapter})
+    expect(adapter.mock.calls[0][0].baseURL).toBe('http://original.test/api/v1')
+    expect(adapter.mock.calls[0][0].signal).toBe(signal)
+    resetWorkspaceIdentityForTest('workspace-two')
+    await expect(api.post('/dicom/tags',{}, {...config,adapter})).rejects.toThrow('workspace-changed')
+    expect(adapter).toHaveBeenCalledTimes(1)
   })
 })

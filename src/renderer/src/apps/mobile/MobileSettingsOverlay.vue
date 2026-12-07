@@ -1,7 +1,11 @@
 <script setup lang="ts">
+import { roiStatOptionLabel } from '../../composables/measurements/measurementLabelPreferences'
 import { computed, ref } from 'vue'
 import AppIcon from '../../components/AppIcon.vue'
 import LocalAiSettingsPanel from '../../components/sidebar/settings/LocalAiSettingsPanel.vue'
+import PngExportSizeSettings from '../../components/sidebar/settings/PngExportSizeSettings.vue'
+import PngExportOverlaySettings from '../../components/sidebar/settings/PngExportOverlaySettings.vue'
+import RevealPngAfterSaveSetting from '../../components/sidebar/settings/RevealPngAfterSaveSetting.vue'
 import { toApiPacsDicomwebProfile, toApiPacsDimseProfile } from '../../composables/pacs/pacsProfileApi'
 import {
   createPacsProfile,
@@ -62,6 +66,8 @@ const {
   drawingScopePreference,
   locale,
   measurementStylePreference,
+  linkMeasurementLabelToShape,
+  measurementDecimalPlaces,
   pacsPreference,
   roiStatOptions,
   scaleBarPreference,
@@ -336,6 +342,8 @@ const dicomExportLabel = computed(() => {
     exportPreference.value.includePngMeasurements,
     exportPreference.value.includePngAnnotations,
     exportPreference.value.includePngCornerInfo,
+    exportPreference.value.includePngDirections ?? true,
+    exportPreference.value.includePngScale ?? true,
     exportPreference.value.includeDicomMeasurements,
     exportPreference.value.includeDicomAnnotations
   ].filter(Boolean).length
@@ -1211,6 +1219,29 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
         </section>
 
         <section v-else-if="activePanel === 'measurements'" class="mobile-settings__section">
+          <label class="mobile-settings__control-block">
+            <span class="mobile-settings__subhead">{{ isZh ? '数值测量和质控结果的小数位数' : 'Decimal places for numeric measurements and QA results' }}</span>
+            <select v-model="measurementDecimalPlaces" class="mobile-settings__select" data-testid="mobile-settings-measurement-decimals">
+              <option value="auto">{{ isZh ? '自动' : 'Auto' }}</option>
+              <option v-for="places in [0, 1, 2, 3]" :key="places" :value="places">{{ places }}</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="linkMeasurementLabelToShape"
+            class="mobile-settings__switch-row"
+            data-testid="mobile-settings-link-measurement-label"
+            @click="linkMeasurementLabelToShape = !linkMeasurementLabelToShape"
+          >
+            <span>
+              <strong>{{ isZh ? '联动测量标签与图形' : 'Link measurement labels and shapes' }}</strong>
+              <small>{{ isZh ? '适用于数值切片的 Stack 和 PET 视图' : 'Numeric Stack and PET views' }}</small>
+            </span>
+            <span class="mobile-settings__switch" :class="{ 'mobile-settings__switch--on': linkMeasurementLabelToShape }" aria-hidden="true">
+              <span></span>
+            </span>
+          </button>
           <div class="mobile-settings__control-block">
             <div class="mobile-settings__subhead">{{ isZh ? '编辑中颜色' : 'Editing Color' }}</div>
             <div class="mobile-settings__color-grid">
@@ -1339,9 +1370,11 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
                 class="mobile-settings__option"
                 :class="{ active: option.enabled }"
                 data-testid="mobile-settings-roi-stat"
+                :data-stat-key="option.key"
+                :aria-pressed="option.enabled"
                 @click="updateRoiStatOption(option.key, !option.enabled)"
               >
-                <span>{{ option.label }}</span>
+                <span>{{ roiStatOptionLabel(option, isZh) }}</span>
               </button>
             </div>
           </div>
@@ -1372,10 +1405,16 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
                 <span></span>
               </span>
             </button>
+            <RevealPngAfterSaveSetting mobile :enabled="exportPreference.revealPngAfterSave" :zh="isZh"
+              @change="updateExportPreference({ revealPngAfterSave: $event })" />
           </div>
 
           <div class="mobile-settings__control-block">
+            <PngExportSizeSettings mobile :preference="exportPreference" :zh="isZh" @patch="updateExportPreference" />
+          </div>
+          <div class="mobile-settings__control-block">
             <div class="mobile-settings__subhead">{{ isZh ? 'PNG 截图内容' : 'PNG Snapshot Content' }}</div>
+            <PngExportOverlaySettings mobile :preference="exportPreference" :zh="isZh" @patch="updateExportPreference" />
             <button
               type="button"
               class="mobile-settings__switch-row mobile-settings__switch-row--embedded"

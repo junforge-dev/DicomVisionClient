@@ -1,12 +1,17 @@
 import { mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import ViewportMeasurementOverlay from './ViewportMeasurementOverlay.vue'
 
+import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
+
 vi.mock('../../../composables/ui/useUiPreferences', async () => {
   const { ref } = await import('vue')
+  const perimeterOptions = ref([{ key: 'perimeter', label: 'Perimeter', enabled: true }])
   return {
     useUiPreferences: () => ({
       locale: ref('zh-CN'),
+      roiStatOptions: perimeterOptions,
       measurementStylePreference: ref({
         completedColor: '#38bdf8',
         completedLineStyle: 'solid',
@@ -19,6 +24,40 @@ vi.mock('../../../composables/ui/useUiPreferences', async () => {
 })
 
 describe('ViewportMeasurementOverlay', () => {
+  it('localizes the perimeter token and obeys the toggle for raw committed and draft labels', async () => {
+    const { roiStatOptions: perimeterOptions } = useUiPreferences()
+    const row = { measurementId: 'f', toolType: 'freeform' as const, points: [{x:0,y:0},{x:.1,y:.3},{x:.4,y:.1}],
+      labelLines: ['Perimeter 7.125 mm'] }
+    const wrapper = mount(ViewportMeasurementOverlay, { props: {
+      imageFrame: { left: 0, top: 0, width: 320, height: 240 }, measurements: [row] } })
+    try {
+      expect(wrapper.text()).toContain('周长')
+      expect(wrapper.get('.text-right').text()).toBe('7.125 mm')
+      perimeterOptions.value[0].enabled = false
+      await nextTick()
+      expect(wrapper.text()).not.toContain('7.125 mm')
+      await wrapper.setProps({ draftMeasurement: { ...row, labelLines: ['Perimeter 7.0 px'] }, draftMeasurementMode: 'moving' })
+      expect(wrapper.text()).not.toContain('7.0 px')
+      perimeterOptions.value[0].enabled = true
+      await nextTick()
+      expect(wrapper.get('.text-right').text()).toBe('7.0 px')
+    } finally { wrapper.unmount(); perimeterOptions.value[0].enabled = true }
+  })
+  it('prints the supplied live and committed label values without a second rounding pass', async () => {
+    const row = { measurementId: 'pet-roi', toolType: 'rect' as const,
+      points: [{ x: .1, y: .1 }, { x: .4, y: .5 }],
+      labelLines: ['Width 2.000 mm', 'Height 0.010 mm', 'PET Mean 2.375 kBq/ml', 'N 7', 'PET SD —'] }
+    const wrapper = mount(ViewportMeasurementOverlay, { props: {
+      imageFrame: { left: 0, top: 0, width: 320, height: 240 }, measurements: [row] } })
+    try {
+      const values = () => wrapper.findAll('.text-right').map(node => node.text())
+      expect(values()).toEqual(['2.000 mm', '0.010 mm', '2.375 kBq/ml', '7', '—'])
+      await wrapper.setProps({ draftMeasurement: { ...row, labelLines: ['PET Mean 0.125 kBq/ml'] }, draftMeasurementMode: 'moving' })
+      expect(values()).toEqual(['0.125 kBq/ml'])
+      await wrapper.setProps({ draftMeasurement: null })
+      expect(values()).toContain('2.375 kBq/ml')
+    } finally { wrapper.unmount() }
+  })
   it('preserves offscreen line geometry instead of clamping it to the viewport edge', () => {
     const wrapper = mount(ViewportMeasurementOverlay, {
       props: {

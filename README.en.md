@@ -41,7 +41,8 @@ DicomVision covers the workflow from image import and series review through reco
 - **PET/CT Fusion**: PET/CT fusion, PET-only mode, SUV/intensity controls, manual registration, saved registration, and four-pane/single-pane switching.
 - **Measurement and annotation**: line, rectangle, ellipse, angle, curve, freeform measurements, arrow/text annotations, realtime drafts, and ROI metrics.
 - **Segmentation and QA**: MPR threshold segmentation, spherical VOI, segmentation overlays, segmentation import/export, MTF/FWHM, water phantom QA, and report panels.
-- **DICOM and export**: DICOM tag tree, VR-aware editing, batch tag changes, de-identification export, PNG, DICOM, DICOM SR, and DICOM GSPS export.
+- **DICOM and export**: Browse the DICOM tag tree, edit by VR, apply batch tag changes, and export PNG, DICOM, DICOM SR, or DICOM GSPS. PNG keeps its current size by default. In export settings, choose an HD, 2K, 4K, or custom long edge, and independently include or omit the visible direction labels and scale bar. **Preview PNG** shows the image and its actual dimensions before saving.
+- **DICOM metadata copies**: Only selected fields are processed. Pixels, including burned-in text, are unchanged. This is not an anonymous sharing mode.
 - **Multi-platform UI**: desktop, web, and mobile-responsive interfaces with dark, light, and blue themes. Desktop installers include the backend service.
 
 ## Web Preview
@@ -98,9 +99,9 @@ The public web preview is intended for checking the UI, basic workflows, and rem
 | --- | --- |
 | <img src="./screenshots/measure_line_angle_rect_ellipse.png" alt="Measurement tools" width="420"> | <img src="./screenshots/dicomTags.png" alt="DICOM Tag viewer" width="420"> |
 
-| Drag-and-drop import | De-identification export |
+| Drag-and-drop import | DICOM metadata copy |
 | --- | --- |
-| <img src="./screenshots/drap_import.png" alt="Drag-and-drop DICOM import" width="420"> | <img src="./screenshots/deIndentifyExport.png" alt="DICOM de-identification export" width="420"> |
+| <img src="./screenshots/drap_import.png" alt="Drag-and-drop DICOM import" width="420"> | <img src="./screenshots/deIndentifyExport.png" alt="DICOM metadata field selection" width="420"> |
 
 ## Quick Start
 

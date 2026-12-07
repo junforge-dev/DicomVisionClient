@@ -246,20 +246,6 @@ async function dragOnStage(
   return { width: bounds.width, height: bounds.height }
 }
 
-function physicalDistanceForCenteredDrag(
-  cssDistance: number,
-  canvasLength: number,
-  sourceLength: number,
-  containZoom: number
-): number {
-  const imageOffset = (canvasLength - sourceLength * containZoom) / 2
-  const startCanvas = (canvasLength - cssDistance) / 2
-  const endCanvas = startCanvas + cssDistance
-  const startSource = Math.round((startCanvas - imageOffset) / containZoom)
-  const endSource = Math.round((endCanvas - imageOffset) / containZoom)
-  return Math.abs(endSource - startSource) * SAMPLE_PIXEL_SPACING_MM
-}
-
 async function clearMeasurements(page: Page, isMobile: boolean): Promise<void> {
   if (isMobile) {
     const inlineBack = page.getByTestId('mobile-inline-tool-back')
@@ -605,23 +591,13 @@ test('rectangle ROI reports physical size and area, then clear removes it', asyn
   const dragHeight = Math.min(60, Math.floor(bounds.height * 0.25))
   const stageSize = await dragOnStage(page, stage, dragWidth, dragHeight)
   const containZoom = Math.min(stageSize.width / SAMPLE_COLUMNS, stageSize.height / SAMPLE_ROWS)
-  const expectedWidthMm = physicalDistanceForCenteredDrag(
-    dragWidth,
-    stageSize.width,
-    SAMPLE_COLUMNS,
-    containZoom
-  )
-  const expectedHeightMm = physicalDistanceForCenteredDrag(
-    dragHeight,
-    stageSize.height,
-    SAMPLE_ROWS,
-    containZoom
-  )
+  const expectedWidthMm = dragWidth / containZoom * SAMPLE_PIXEL_SPACING_MM
+  const expectedHeightMm = dragHeight / containZoom * SAMPLE_PIXEL_SPACING_MM
   const expectedAreaMm2 = expectedWidthMm * expectedHeightMm
   const sizeValue = `${expectedWidthMm.toFixed(1)} * ${expectedHeightMm.toFixed(1)} mm`
   const widthValue = `${expectedWidthMm.toFixed(1)} mm`
   const heightValue = `${expectedHeightMm.toFixed(1)} mm`
-  const areaValue = `${expectedAreaMm2.toFixed(1)} mm2`
+  const areaLabel = stage.getByText(/^\d+(?:\.\d+)? mm2$/)
 
   if (isMobile) {
     await expect(page.getByText(sizeValue, { exact: true })).toBeVisible({ timeout: 15_000 })
@@ -629,7 +605,11 @@ test('rectangle ROI reports physical size and area, then clear removes it', asyn
     await expect(page.getByText(widthValue, { exact: true })).toBeVisible({ timeout: 15_000 })
     await expect(page.getByText(heightValue, { exact: true })).toBeVisible({ timeout: 15_000 })
   }
-  await expect(page.getByText(areaValue, { exact: true })).toBeVisible({ timeout: 15_000 })
+  await expect(areaLabel).toBeVisible({ timeout: 15_000 })
+  // The gesture uses CSS geometry; allow a subpixel per side plus label rounding.
+  const subpixelMm = SAMPLE_PIXEL_SPACING_MM / (64 * containZoom)
+  const areaTolerance = subpixelMm * (expectedWidthMm + expectedHeightMm + subpixelMm) + .05
+  expect(Math.abs(parseFloat(await areaLabel.innerText()) - expectedAreaMm2)).toBeLessThanOrEqual(areaTolerance)
   await clearMeasurements(page, isMobile)
   if (isMobile) {
     await expect(page.getByText(sizeValue, { exact: true })).toBeHidden({ timeout: 15_000 })
@@ -637,7 +617,7 @@ test('rectangle ROI reports physical size and area, then clear removes it', asyn
     await expect(page.getByText(widthValue, { exact: true })).toBeHidden({ timeout: 15_000 })
     await expect(page.getByText(heightValue, { exact: true })).toBeHidden({ timeout: 15_000 })
   }
-  await expect(page.getByText(areaValue, { exact: true })).toBeHidden({ timeout: 15_000 })
+  await expect(areaLabel).toBeHidden({ timeout: 15_000 })
 })
 
 test('window interaction renders a new image and reset renders restored state', async ({ page }, testInfo) => {

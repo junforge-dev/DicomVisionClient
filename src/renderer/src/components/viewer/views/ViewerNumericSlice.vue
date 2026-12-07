@@ -3,6 +3,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { drawSlice } from '../../../rendering/slice/renderer'
 import { getSliceViewport, resizeSliceViewport, subscribeSlices } from '../../../rendering/slice/runtime'
 import { displayMatrix } from '../../../rendering/slice/geometry'
+import type { SliceHeader } from '../../../rendering/slice/protocol'
 import { maskGeometryIdentity, type NumericMaskPresentation } from '../../../rendering/segmentation/maskFrames'
 
 const props = defineProps<{ source: string; alt?: string }>()
@@ -11,6 +12,12 @@ const canvas = ref<HTMLCanvasElement | null>(null)
 let observer: ResizeObserver | null = null
 let unsubscribe: (() => void) | null = null
 let pending: number | null = null
+let paintedHeader: SliceHeader | null = null
+function isPresenting(viewId: string, frameId: string, dataVersion: string): boolean {
+  return paintedHeader?.viewId === viewId && paintedHeader.frameId === frameId &&
+    paintedHeader.dataVersion === dataVersion && getSliceViewport(viewId)?.frame.header === paintedHeader
+}
+defineExpose({ isPresenting })
 function render(): void {
   pending = null
   const element = canvas.value
@@ -21,13 +28,18 @@ function render(): void {
   if (width <= 0 || height <= 0) return
   resizeSliceViewport(viewId, width, height)
   element.dataset.renderer = drawSlice(view.frame, view.display, element, width, height)
+  paintedHeader = view.frame.header
   emit('presented', props.source, {
     reference: view.frame.header.metadata.maskPlane ?? null,
     matrix: displayMatrix(view.frame.header.geometry, view.display.transform, width, height), width, height,
     geometryIdentity: maskGeometryIdentity(view.frame.header.metadata.mprPlane), renderer: element.dataset.renderer
   })
 }
-function schedule(): void { if (pending == null) pending = requestAnimationFrame(render) }
+function schedule(): void {
+  // Display operations can change the pixels without changing the wire frame ID.
+  paintedHeader = null
+  if (pending == null) pending = requestAnimationFrame(render)
+}
 onMounted(() => {
   observer = new ResizeObserver(schedule)
   if (canvas.value) observer.observe(canvas.value)

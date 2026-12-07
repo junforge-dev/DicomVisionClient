@@ -41,7 +41,8 @@ DicomVision 覆盖从影像导入、序列浏览到重建、融合、定量分�
 - **PET/CT Fusion**：支持 PET/CT 融合浏览、PET-only、SUV/强度范围控制、手动配准、配准保存、Fusion 四宫格和单视口切换。
 - **测量与标注**：支持线段、矩形、椭圆、角度、曲线、自由形状测量，箭头和文本标注，实时 draft 与 ROI 指标。
 - **分割与 QA**：支持 MPR 阈值分割、球形 VOI、分割 overlay、分割导入导出、MTF/FWHM、水模 QA 和结果报告。
-- **DICOM 与导出**：支持 DICOM Tag 树查看、VR 感知编辑、批量 Tag 修改、脱敏导出、PNG、DICOM、DICOM SR 和 DICOM GSPS 导出。
+- **DICOM 与导出**：支持 DICOM Tag 树查看、VR 感知编辑、批量 Tag 修改，以及 PNG、DICOM、DICOM SR 和 DICOM GSPS 导出。PNG 默认保留当前尺寸，也可在导出设置中指定长边（HD、2K、4K 或自定义），并分别选择是否包含视口中可见的方向字母和比例尺。选择“预览 PNG”可在保存前确认图像和实际尺寸。
+- **DICOM 元数据副本**：只处理勾选的字段，不改动原图像素或其中的烧录文字，不能作为匿名分享模式。
 - **多端体验**：支持桌面端、Web 端和移动端响应式界面，提供深色、浅色和蓝色主题；桌面安装包内置后端服务。
 
 ## 在线预览
@@ -98,9 +99,9 @@ DicomVision 覆盖从影像导入、序列浏览到重建、融合、定量分�
 | --- | --- |
 | <img src="./screenshots/measure_line_angle_rect_ellipse.png" alt="线段、角度、矩形和椭圆测量" width="420"> | <img src="./screenshots/dicomTags.png" alt="DICOM Tag 查看" width="420"> |
 
-| 拖拽导入 | 脱敏导出 |
+| 拖拽导入 | DICOM 元数据副本 |
 | --- | --- |
-| <img src="./screenshots/drap_import.png" alt="拖拽导入 DICOM" width="420"> | <img src="./screenshots/deIndentifyExport.png" alt="DICOM 脱敏导出" width="420"> |
+| <img src="./screenshots/drap_import.png" alt="拖拽导入 DICOM" width="420"> | <img src="./screenshots/deIndentifyExport.png" alt="选择 DICOM 元数据字段" width="420"> |
 
 ## 快速开始
 

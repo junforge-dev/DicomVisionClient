@@ -91,6 +91,25 @@ test('settings retain usable content space and complete theme labels on narrow s
   expect(errors).toEqual([])
 })
 
+test('mobile measurement precision survives reload and can return to automatic', async ({ page, isMobile }) => {
+  test.skip(!isMobile, 'Mobile settings dialog')
+  await page.goto('/m')
+  const options = page.getByTestId('mobile-settings-measurement-decimals')
+  const open = async () => {
+    await page.getByTestId('mobile-settings-button').click()
+    await page.getByTestId('mobile-settings-nav-measurements').click()
+    await expectNoHorizontalOverflow(page.locator('.mobile-settings__content'))
+  }
+  await open()
+  await expect(options).toHaveValue('auto')
+  await options.selectOption('0')
+  await page.reload()
+  await open()
+  await expect(options).toHaveValue('0')
+  await options.selectOption('auto')
+  await expect(options).toHaveValue('auto')
+})
+
 test('settings sections keep readable surfaces in the light theme', async ({ page, isMobile }, testInfo) => {
   const errors = captureErrors(page)
   await openThemeSettings(page, isMobile)

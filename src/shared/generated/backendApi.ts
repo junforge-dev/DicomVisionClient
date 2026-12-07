@@ -35,6 +35,70 @@ export interface CornerInfoResponse {
   cornerInfo: CornerInfoPayload
 }
 
+export interface CprExportCheck {
+  dataVersion: string
+  pixelRisk: 'noDeclaredRisk' | 'unmarked' | 'declaredRisk'
+}
+
+export interface CprFrameRequest {
+  viewId: string
+  dataVersion: string
+  requestId: string
+  generation: number
+}
+
+export interface CprHistoricalReferenceRequest {
+  viewId: string
+  dataVersion: string
+  requestId: string
+  generation: number
+  pose: CprPatientPlane
+  pixelFingerprint: string
+  frameOfReferenceUid: string
+}
+
+export interface CprPatientPlane {
+  center: [number, number, number]
+  row: [number, number, number]
+  col: [number, number, number]
+  normal: [number, number, number]
+  width: number
+  height: number
+  spacingRow: number
+  spacingCol: number
+}
+
+export interface CprReferenceRequest {
+  viewId: string
+  dataVersion: string
+  requestId: string
+  generation: number
+  mprRevision: number
+  offset: number
+  anchorPatient?: [number, number, number] | null
+}
+
+export interface CprRequest {
+  viewId: string
+  dataVersion: string
+  requestId: string
+  generation: number
+  pathId: string
+  pathRevision: number
+  points: [number, number, number][]
+  stepMm?: number
+  widthMm?: number
+  angleRadians?: number
+  projection?: 'thin' | 'mean' | 'mip'
+  thicknessMm?: number
+  sectionColumn?: number | null
+}
+
+export interface CprSourceRequest {
+  viewId: string
+  dataVersion: string
+}
+
 export interface DicomCompatibilityIssue {
   code: string
   severity?: 'info' | 'warning' | 'error'
@@ -131,6 +195,7 @@ export interface FourDPhaseItem {
   phaseIndex: number
   label: string
   seriesId?: string | null
+  stablePhaseKey?: string | null
   imageSrc?: string
   viewportImages?: Record<string, string>
   status?: 'pending' | 'ready' | 'error'
@@ -176,6 +241,16 @@ export interface FourDPlaybackStateEvent {
 
 export interface FourDPlaybackStopRequest {
   tabKey: string
+}
+
+export interface FrameIndicesRequest {
+  seriesId: string
+  sopInstanceUids: string[]
+}
+
+export interface FrameIndicesResponse {
+  seriesId: string
+  indices: number[]
 }
 
 export interface FusionCompositeInfo {
@@ -312,6 +387,7 @@ export interface LocalAiJobResponse {
 export interface LocalAiResultSummary {
   organs: string[]
   empty_organs: string[]
+  renal_lesions?: RenalLesionSummary[] | null
 }
 
 export interface LocalAiStartRequest {
@@ -320,6 +396,7 @@ export interface LocalAiStartRequest {
   phase_id?: string | null
   data_revision: string
   organs: string[]
+  analysis_kind?: 'organs' | 'renal_cysts'
   device: 'auto' | 'cpu' | 'gpu' | 'mps'
   config_generation: number
   submission_id?: string | null
@@ -332,6 +409,36 @@ export interface LocalAiTargetResponse {
   source_key: SourceKeyResponse | null
   collection_revision: number | null
   submission_epoch?: string | null
+  withdrawal_idle?: boolean | null
+}
+
+export interface LocalAiWithdrawalReceipt {
+  submission_id: string
+  job_id: string | null
+  settled: boolean
+}
+
+export interface MaskArchiveExportRequest {
+  view_id: string
+  confirmation_id: string
+  frame_id: string
+  expected_geometry_revision: number
+  expected_source_revision: string
+  expected_collection_revision: number
+  mask_ids?: null
+  source_key: SourceKeyResponse
+  idempotency_key: string
+  selected_mask_id?: string | null
+}
+
+export interface MaskArchiveImportResponse {
+  id: string
+  source_key: SourceKeyResponse
+  collection_revision: number
+  mask_ids: string[]
+  masks: MaskMetadata[]
+  mask_epoch: number
+  selected_mask_id: string | null
 }
 
 export interface MaskCommandResponse {
@@ -347,6 +454,8 @@ export interface MaskDescriptorResponse {
   source_key: SourceKeyResponse
   collection_revision: number
   masks: MaskMetadata[]
+  can_undo?: boolean
+  can_redo?: boolean
   mask_epoch: number
   confirmation_id: string
   frame_id: string
@@ -412,6 +521,8 @@ export interface MaskSliceRequest {
 
 export interface MaskSliceResponse {
   source_key: SourceKeyResponse
+  source_fingerprint?: string | null
+  stable_phase_key?: string | null
   frame_id: string
   sample_id: string
   confirmation_id: string
@@ -461,6 +572,9 @@ export interface MaskStyleRequest {
 }
 
 export interface MeasurementOverlayPayload {
+  pixelToViewport?: [number, number, number, number, number, number] | null
+  outlinePoints?: OverlayPointPayload[] | null
+  freeformMode?: 'polygon' | 'smooth' | null
   measurementId: string
   toolType: string
   points: OverlayPointPayload[]
@@ -696,6 +810,9 @@ export interface MtfCurvePointPayload {
 }
 
 export interface MtfMetricsPayload {
+  sensitivity?: MtfSensitivityRow[] | null
+  fitQuality?: [number, number] | null
+  sampling?: MtfSamplingPayload | null
   mtf50?: number | null
   mtf10?: number | null
   mtf50W?: number | null
@@ -713,9 +830,111 @@ export interface MtfMetricsPayload {
   sourceSizeCorrected?: boolean
 }
 
+export interface MtfPlane {
+  sopInstanceUid: string
+  sliceIndex: number
+  width: number
+  height: number
+  spacingXyMm?: [number, number] | null
+  matrix: [number, number, number, number, number, number]
+}
+
 export interface MtfQualityWarningPayload {
   code: string
   message: string
+}
+
+export interface MtfSamplingPayload {
+  center: [number, number]
+  integrationSize: [number, number]
+  backgroundInnerSize: [number, number]
+  backgroundOuterSize: [number, number]
+  contextPixels: number
+}
+
+export interface MtfSensitivityAxis {
+  mtf50?: number | null
+  mtf10?: number | null
+  error?: 'background' | 'spectrum' | null
+}
+
+export interface MtfSensitivityRow {
+  variant: 'baseline110' | 'window90' | 'window100' | 'background55'
+  w: MtfSensitivityAxis
+  h: MtfSensitivityAxis
+}
+
+export interface MtfSourceRegion {
+  sopInstanceUid: string
+  pixelCorners: [[number, number], [number, number]]
+}
+
+export interface NoduleCandidate {
+  edit_ref?: string | null
+  score: number
+  box_lps_mm: number[]
+  center_lps_mm: number[]
+  corners_lps_mm: number[][]
+}
+
+export interface NoduleDetectionReport {
+  run_id: string
+  source_key: SourceKeyResponse
+  source_fingerprint: string
+  model: 'lung_nodule_ct_detection'
+  bundle_revision: string
+  bundle_version: string
+  config_sha256: string
+  checkpoint_sha256: string
+  coordinate_system: 'LPS'
+  units: 'mm'
+  score_threshold: number
+  nms_threshold: number
+  sliding_window_overlap: number
+  device: 'cpu' | 'cuda'
+  infer_patch_size_voxels: number[]
+  sliding_window: boolean
+  torch_version: string
+  monai_version: string
+  candidates: NoduleCandidate[]
+}
+
+export interface NoduleDetectionRequest {
+  view_id: string
+  confirmation_id: string
+  frame_id: string
+  expected_geometry_revision: number
+  expected_source_revision: string
+  source_key: SourceKeyResponse
+  device?: 'auto' | 'cpu' | 'cuda'
+}
+
+export interface NoduleMaskRequest {
+  view_id: string
+  confirmation_id: string
+  frame_id: string
+  expected_geometry_revision: number
+  expected_source_revision: string
+  expected_collection_revision: number
+  mask_ids?: null
+  source_key: SourceKeyResponse
+  idempotency_key: string
+  edit_ref: string
+  label: string
+}
+
+export interface NoduleMaskResponse {
+  source_key: SourceKeyResponse
+  mask_id: string
+  collection_revision: number
+}
+
+export interface NoduleRuntimeResponse {
+  model: 'lung_nodule_ct_detection'
+  bundle_version: '0.6.10'
+  torch_version: string
+  monai_version: string
+  devices: ('cpu' | 'cuda')[]
 }
 
 export interface NumericExportAnnotation {
@@ -1031,6 +1250,73 @@ export interface PetUnitAvailability {
   controlWindowMax?: number | null
 }
 
+export interface PngGuideLabel {
+  x: number
+  y: number
+  color: string
+  text: string
+  fontSize: number
+}
+
+export interface PngGuidePoint {
+  x: number
+  y: number
+  color: string
+}
+
+export interface PngGuideRect {
+  x: number
+  y: number
+  color: string
+  width: number
+  height: number
+}
+
+export interface PngGuideScale {
+  label: PngGuideLabel
+  marks: PngGuideRect[]
+}
+
+export interface PngGuides {
+  frameToken?: string | null
+  directions?: PngGuideLabel[]
+  scale?: PngGuideScale | null
+}
+
+export interface QaAirMetricsPayload {
+  mean: number
+  stdDev: number
+  diameterMm: number
+  sampleCount: number
+  unit?: string
+}
+
+export interface QaAirPlacementPayload {
+  center: [number, number]
+  diameterMm: number
+}
+
+export interface QaNamedAirMetricsPayload {
+  mean: number
+  stdDev: number
+  diameterMm: number
+  sampleCount: number
+  unit?: string
+  id: string
+}
+
+export interface QaNamedAirPlacementPayload {
+  center: [number, number]
+  diameterMm: number
+  id: string
+}
+
+export interface QaStackSliceIdentity {
+  seriesId: string
+  index: number
+  sopInstanceUid: string
+}
+
 export interface QaWaterAccuracyMetricsPayload {
   centerMean: number
   deviationHu: number
@@ -1038,7 +1324,21 @@ export interface QaWaterAccuracyMetricsPayload {
   unit?: string
 }
 
+export interface QaWaterCirclePlacementPayload {
+  center: [number, number]
+  diameterMm: number
+  id: 'center' | 'left' | 'right' | 'top' | 'bottom' | 'noise'
+}
+
+export interface QaWaterGeometryPayload {
+  waterDiameterMm?: number | null
+  noiseDiameterMm?: number | null
+  edgeClearanceMm?: number
+}
+
 export interface QaWaterMetricsPayload {
+  air?: QaAirMetricsPayload | null
+  airRois?: QaNamedAirMetricsPayload[] | null
   accuracy?: QaWaterAccuracyMetricsPayload | null
   uniformity?: QaWaterUniformityMetricsPayload | null
   noise?: QaWaterNoiseMetricsPayload | null
@@ -1046,21 +1346,28 @@ export interface QaWaterMetricsPayload {
 
 export interface QaWaterNoiseMetricsPayload {
   stdDev: number
+  sampleCount: number
+  diameterMm: number
+  noisePercent: number
   unit?: string
 }
 
 export interface QaWaterRoiPayload {
   id: string
   label: string
-  kind: 'water' | 'air'
-  center: MeasurementPointPayload
+  kind: 'water' | 'air' | 'noise'
+  center: OverlayPointPayload
   radius: number
+  sourceCenter: [number, number]
+  sourceRadii: [number, number]
+  axisX?: [number, number] | null
+  axisY?: [number, number] | null
 }
 
 export interface QaWaterRoiStatsPayload {
   id: string
   label: string
-  kind: 'water' | 'air'
+  kind: 'water' | 'air' | 'noise'
   area: number
   width: number
   height: number
@@ -1073,12 +1380,127 @@ export interface QaWaterRoiStatsPayload {
   unit?: string
 }
 
+export interface QaWaterSamplePayload {
+  sourceFingerprint?: string | null
+  index: number
+  sourceSize?: [number, number] | null
+  spacingXY: [number, number]
+  phantomDiameterMm: number | null
+  sourceSlice?: QaStackSliceIdentity | null
+  normalizedToPixel?: [number, number, number, number, number, number] | null
+  calculatedAt: string
+}
+
 export interface QaWaterUniformityMetricsPayload {
   centerMean: number
   maxDeviation: number
+  consistencyRange?: number | null
+  horizontalDifference?: number | null
+  verticalDifference?: number | null
   peripheralMeans: number[]
   roiStats?: QaWaterRoiStatsPayload[]
   unit?: string
+}
+
+export interface RadiomicsFeature {
+  group: 'shape' | 'firstorder' | 'glcm'
+  name: string
+  unit: string
+  value: number
+}
+
+export interface RadiomicsReport {
+  source_key: SourceKeyResponse
+  source_fingerprint: string
+  mask_id: string
+  mask_revision: number
+  voxel_count: number
+  mask_offset_zyx: [number, number, number]
+  mask_shape_zyx: [number, number, number]
+  mask_sha256: string
+  ijk_to_lps: number[][]
+  run_id: string
+  preset: 'CT-native-25HU-v1'
+  versions: Record<string, string>
+  features: RadiomicsFeature[]
+}
+
+export interface RadiomicsRuntimeResponse {
+  preset: 'CT-native-25HU-v1'
+  versions: Record<string, string>
+}
+
+export interface RampReferenceRequest {
+  viewId: string
+  sourceSlice: QaStackSliceIdentity
+  fingerprint: string
+  window?: RampReferenceWindow | null
+  preset?: string
+}
+
+export interface RampReferenceResponse {
+  sourceSlice: QaStackSliceIdentity
+  fingerprint: string | null
+  width: number
+  height: number
+  spacingXyMm: [number, number]
+  png: string
+}
+
+export interface RampReferenceWindow {
+  ww: number
+  wl: number
+}
+
+export interface RampRequest {
+  viewId: string
+  sourceSlice: QaStackSliceIdentity
+  pixelCorners: [[number, number], [number, number]]
+  direction: 'x' | 'y'
+  method?: 'half_height' | 'gaussian'
+  angleDegrees: number
+}
+
+export interface RampResponse {
+  direction: 'x' | 'y'
+  method: 'half_height' | 'gaussian'
+  spacingMm: number
+  angleDegrees: number
+  background: number
+  profile: number[]
+  fittedProfile: number[] | null
+  fwhmMm: number | null
+  thicknessMm: number | null
+  warnings: ('low-signal' | 'truncated' | 'multiple-lobes' | 'missing-crossing' | 'poor-fit' | 'negative-lobe')[]
+  sourceSlice: QaStackSliceIdentity
+  pixelBounds: [number, number, number, number]
+  sampleCount: number
+  requestedMethod: 'half_height' | 'gaussian'
+  sourceFingerprint: string | null
+  algorithmVersion: string
+  computedAt: string
+}
+
+export interface RampSourceRequest {
+  viewId: string
+  index: number
+}
+
+export interface RampSourceResponse {
+  sourceSlice: QaStackSliceIdentity
+  fingerprint: string | null
+  width: number
+  height: number
+  spacingXyMm: [number, number]
+}
+
+export interface RenalLesionSummary {
+  mask_id: string
+  side: 'left' | 'right'
+  number: number
+  center_lps_mm: [number, number, number]
+  volume_ml: number
+  voxel_count: number
 }
 
 export interface ScaleBarInfo {
@@ -1165,6 +1587,20 @@ export interface SliceRequest {
   expectedMprRevision?: number | null
 }
 
+export interface SourceIdentitiesRequest {
+  seriesIds: string[]
+}
+
+export interface SourceIdentitiesResponse {
+  sources: SourceIdentity[]
+}
+
+export interface SourceIdentity {
+  seriesId: string
+  fingerprint: string
+  instanceCount: number
+}
+
 export interface SourceKeyResponse {
   workspace_id: string
   series_id: string
@@ -1185,6 +1621,7 @@ export interface StrokeRequest {
   mask_id: string
   expected_mask_revision: number
   operation: 'paint' | 'erase'
+  brush_shape?: 'slice' | 'sphere'
   diameter_mm: number
   points_lps: number[][]
 }
@@ -1224,6 +1661,8 @@ export interface ViewCreateRequest {
   fusionPaneRole?: string | null
   viewGroupKey?: string | null
   fourDPhaseIndex?: number | null
+  fourDSourceSeriesId?: string | null
+  expectedStablePhaseKey?: string | null
 }
 
 export interface ViewCreateResponse {
@@ -1255,6 +1694,7 @@ export interface ViewExportOverlaysPayload {
   annotations?: ViewExportAnnotationOverlayPayload[]
   measurements?: ViewExportMeasurementOverlayPayload[]
   cornerInfo?: CornerInfoPayload | null
+  cornerInfoFrameToken?: string | null
 }
 
 export interface ViewExportPointPayload {
@@ -1263,6 +1703,9 @@ export interface ViewExportPointPayload {
 }
 
 export interface ViewExportRequest {
+  pngGuides?: PngGuides | null
+  pngLongEdge?: number | null
+  exportFrameToken?: string
   viewId: string
   exportFormat: 'png' | 'dicom' | 'dicom-sr' | 'dicom-gsps'
   clientSnapshot?: NumericViewExportSnapshot | null
@@ -1288,6 +1731,8 @@ export interface ViewHoverResponse {
 }
 
 export interface ViewImageResponse {
+  exportFrameToken?: string | null
+  mtfPlane?: MtfPlane | null
   slice_info: SliceInfo
   window_info: WindowInfo
   imageFormat: 'png' | 'jpeg' | 'webp'
@@ -1322,6 +1767,9 @@ export interface ViewImageResponse {
 }
 
 export interface ViewMtfAnalyzeRequest {
+  checkStability?: boolean
+  analysisMethod?: 'legacy' | 'direct_fft' | 'tukey_fft' | 'gaussian'
+  sourceRegion?: MtfSourceRegion | null
   viewId: string
   viewportKey: string
   points: MeasurementPointPayload[]
@@ -1329,22 +1777,28 @@ export interface ViewMtfAnalyzeRequest {
 }
 
 export interface ViewMtfAnalyzeResponse {
+  analysisMethod?: 'legacy' | 'direct_fft' | 'tukey_fft' | 'gaussian'
+  actualMethod?: 'legacy' | 'direct_fft' | 'tukey_fft' | 'gaussian' | null
   viewId: string
   viewportKey: string
   points: MeasurementPointPayload[]
   metrics: MtfMetricsPayload
   curve: MtfCurvePointPayload[]
+  curveW?: MtfCurvePointPayload[]
+  curveH?: MtfCurvePointPayload[]
   qualityWarnings?: MtfQualityWarningPayload[]
   isPlaceholder?: boolean
 }
 
 export interface ViewOperationRequest {
+  freeformMode?: 'polygon' | 'smooth' | null
   viewId: string
   opType: 'scroll' | 'crosshair' | 'pan' | 'zoom' | 'window' | 'pseudocolor' | 'transform2d' | 'rotate3d' | 'reset' | 'volumePreset' | 'volumeConfig' | 'render3dMode' | 'surfaceConfig' | 'volumeRenderOptions' | 'volumeClip' | 'mprMipConfig' | 'mprSegmentation' | 'mprOblique' | 'mprCrosshairMode' | 'mprStateSync' | 'measurement' | 'annotation' | 'fusionRegistration' | 'fusionConfig' | 'petConfig'
   imageFormat?: 'png' | 'jpeg' | 'webp'
   coordinateSpace?: 'canvas' | 'patient-lps'
   expectedMprRevision?: number | null
   expectedMprSamplingRevision?: number | null
+  confirmationId?: string | null
   patientPoint?: [number, number, number] | null
   patientAnchor?: [number, number, number] | null
   patientPivot?: [number, number, number] | null
@@ -1411,12 +1865,18 @@ export interface ViewOperationRequest {
 }
 
 export interface ViewQaWaterAnalyzeRequest {
+  waterPlacements?: QaWaterCirclePlacementPayload[] | null
+  waterGeometry?: QaWaterGeometryPayload | null
+  airPlacements?: QaNamedAirPlacementPayload[] | null
+  airPlacement?: QaAirPlacementPayload | null
+  sourceSlice?: QaStackSliceIdentity | null
   viewId: string
   viewportKey: string
   metrics?: string[]
 }
 
 export interface ViewQaWaterAnalyzeResponse {
+  sample?: QaWaterSamplePayload | null
   viewId: string
   viewportKey: string
   rois: QaWaterRoiPayload[]
@@ -1500,7 +1960,10 @@ export interface ApiOperations {
   ApplyJobApiV1AiJobsJobIdApplyPost: { method: 'POST'; path: '/api/v1/ai/jobs/{job_id}/apply'; request: LocalAiApplyRequest; response: LocalAiApplyResponse }
   CancelJobApiV1AiJobsJobIdCancelPost: { method: 'POST'; path: '/api/v1/ai/jobs/{job_id}/cancel'; request: never; response: LocalAiJobResponse }
   DiscardJobApiV1AiJobsJobIdDiscardPost: { method: 'POST'; path: '/api/v1/ai/jobs/{job_id}/discard'; request: never; response: LocalAiJobResponse }
+  ProbeNodulesApiV1AiNodulesProbePost: { method: 'POST'; path: '/api/v1/ai/nodules/probe'; request: never; response: NoduleRuntimeResponse }
   ProbeApiV1AiProbePost: { method: 'POST'; path: '/api/v1/ai/probe'; request: never; response: LocalAiCapabilitiesResponse }
+  ProbeRadiomicsApiV1AiRadiomicsProbePost: { method: 'POST'; path: '/api/v1/ai/radiomics/probe'; request: never; response: RadiomicsRuntimeResponse }
+  WithdrawSubmissionApiV1AiSubmissionsWithdrawPost: { method: 'POST'; path: '/api/v1/ai/submissions/withdraw'; request: LocalAiStartRequest; response: boolean | LocalAiWithdrawalReceipt }
   TargetApiV1AiTargetsViewIdGet: { method: 'GET'; path: '/api/v1/ai/targets/{view_id}'; request: never; response: LocalAiTargetResponse }
   CheckDicomCompatibilityApiV1DicomCompatibilityPost: { method: 'POST'; path: '/api/v1/dicom/compatibility'; request: DicomCompatibilityRequest; response: DicomCompatibilityResponse }
   GetCornerInfoApiV1DicomCornerInfoPost: { method: 'POST'; path: '/api/v1/dicom/cornerInfo'; request: CornerInfoRequest; response: CornerInfoResponse }
@@ -1535,9 +1998,14 @@ export interface ApiOperations {
   QueryDimseSeriesApiV1PacsDimseSeriesPost: { method: 'POST'; path: '/api/v1/pacs/dimse/series'; request: PacsDimseSeriesQueryRequest; response: PacsQidoSeriesQueryResponse }
   QueryDimseStudiesApiV1PacsDimseStudiesPost: { method: 'POST'; path: '/api/v1/pacs/dimse/studies'; request: PacsDimseStudyQueryRequest; response: PacsQidoStudyQueryResponse }
   TestDimseConnectionApiV1PacsDimseTestPost: { method: 'POST'; path: '/api/v1/pacs/dimse/test'; request: PacsDimseTestRequest; response: PacsDicomwebTestResponse }
+  ArchiveExportApiV1SegmentationArchiveExportPost: { method: 'POST'; path: '/api/v1/segmentation/archive/export'; request: MaskArchiveExportRequest; response: Uint8Array }
+  ArchiveImportApiV1SegmentationArchiveImportPost: { method: 'POST'; path: '/api/v1/segmentation/archive/import'; request: Blob; response: MaskArchiveImportResponse }
   DeleteApiV1SegmentationDeletePost: { method: 'POST'; path: '/api/v1/segmentation/delete'; request: MaskEditRequest; response: MaskCommandResponse }
   DescriptorApiV1SegmentationDescriptorViewIdGet: { method: 'GET'; path: '/api/v1/segmentation/descriptor/{view_id}'; request: never; response: MaskDescriptorResponse }
   ListMasksApiV1SegmentationMasksViewIdGet: { method: 'GET'; path: '/api/v1/segmentation/masks/{view_id}'; request: never; response: MaskListResponse }
+  NodulesApiV1SegmentationNodulesPost: { method: 'POST'; path: '/api/v1/segmentation/nodules'; request: NoduleDetectionRequest; response: NoduleDetectionReport }
+  CandidateMaskApiV1SegmentationNodulesMaskPost: { method: 'POST'; path: '/api/v1/segmentation/nodules/mask'; request: NoduleMaskRequest; response: NoduleMaskResponse }
+  RadiomicsApiV1SegmentationRadiomicsPost: { method: 'POST'; path: '/api/v1/segmentation/radiomics'; request: MaskEditRequest; response: RadiomicsReport }
   RedoApiV1SegmentationRedoPost: { method: 'POST'; path: '/api/v1/segmentation/redo'; request: EditTargetRequest; response: MaskCommandResponse }
   SampleApiV1SegmentationSlicePost: { method: 'POST'; path: '/api/v1/segmentation/slice'; request: MaskSliceRequest; response: MaskSliceResponse }
   StatisticsApiV1SegmentationStatisticsPost: { method: 'POST'; path: '/api/v1/segmentation/statistics'; request: MaskEditRequest; response: MaskStatsStatusResponse }
@@ -1545,15 +2013,25 @@ export interface ApiOperations {
   StyleApiV1SegmentationStylePost: { method: 'POST'; path: '/api/v1/segmentation/style'; request: MaskStyleRequest; response: MaskCommandResponse }
   UndoApiV1SegmentationUndoPost: { method: 'POST'; path: '/api/v1/segmentation/undo'; request: EditTargetRequest; response: MaskCommandResponse }
   CloseViewApiV1ViewClosePost: { method: 'POST'; path: '/api/v1/view/close'; request: ViewCloseRequest; response: OperationAcceptedResponse }
+  GetCprApiV1ViewCprPost: { method: 'POST'; path: '/api/v1/view/cpr'; request: CprRequest; response: unknown }
+  CheckCprExportApiV1ViewCprExportCheckPost: { method: 'POST'; path: '/api/v1/view/cpr/export-check'; request: CprSourceRequest; response: CprExportCheck }
+  GetCprReferenceApiV1ViewCprReferencePost: { method: 'POST'; path: '/api/v1/view/cpr/reference'; request: CprReferenceRequest; response: unknown }
+  GetHistoricalReferenceApiV1ViewCprReferenceHistoryPost: { method: 'POST'; path: '/api/v1/view/cpr/reference/history'; request: CprHistoricalReferenceRequest; response: unknown }
+  GetCprSourceApiV1ViewCprSourcePost: { method: 'POST'; path: '/api/v1/view/cpr/source'; request: CprSourceRequest; response: Record<string, unknown> }
   CreateViewApiV1ViewCreatePost: { method: 'POST'; path: '/api/v1/view/create'; request: ViewCreateRequest; response: ViewCreateResponse }
   ExportViewApiV1ViewExportPost: { method: 'POST'; path: '/api/v1/view/export'; request: ViewExportRequest; response: unknown }
   ExportFusionRegistrationApiV1ViewFusionRegistrationExportPost: { method: 'POST'; path: '/api/v1/view/fusion/registration/export'; request: FusionRegistrationExportRequest; response: FusionRegistrationExportResponse }
   ExportFusionRegistrationArtifactApiV1ViewFusionRegistrationExportArtifactPost: { method: 'POST'; path: '/api/v1/view/fusion/registration/export/artifact'; request: FusionRegistrationArtifactExportRequest; response: unknown }
   AnalyzeMtfApiV1ViewMtfAnalyzePost: { method: 'POST'; path: '/api/v1/view/mtf/analyze'; request: ViewMtfAnalyzeRequest; response: ViewMtfAnalyzeResponse }
+  AnalyzeQaRampApiV1ViewQaRampAnalyzePost: { method: 'POST'; path: '/api/v1/view/qa/ramp/analyze'; request: RampRequest; response: RampResponse }
+  RenderQaRampReferenceApiV1ViewQaRampReferencePost: { method: 'POST'; path: '/api/v1/view/qa/ramp/reference'; request: RampReferenceRequest; response: RampReferenceResponse }
+  IdentifyQaRampApiV1ViewQaRampSourcePost: { method: 'POST'; path: '/api/v1/view/qa/ramp/source'; request: RampSourceRequest; response: RampSourceResponse }
   AnalyzeQaWaterApiV1ViewQaWaterAnalyzePost: { method: 'POST'; path: '/api/v1/view/qa/water/analyze'; request: ViewQaWaterAnalyzeRequest; response: ViewQaWaterAnalyzeResponse }
   SetViewSizeApiV1ViewSetSizePost: { method: 'POST'; path: '/api/v1/view/setSize'; request: ViewSetSizeRequest; response: OperationAcceptedResponse }
   GetNumericSliceApiV1ViewSlicePost: { method: 'POST'; path: '/api/v1/view/slice'; request: SliceRequest; response: unknown }
+  FrameIndicesApiV1WorkspaceFrameIndicesPost: { method: 'POST'; path: '/api/v1/workspace/frame-indices'; request: FrameIndicesRequest; response: FrameIndicesResponse }
   ReleaseWorkspaceApiV1WorkspaceReleasePost: { method: 'POST'; path: '/api/v1/workspace/release'; request: never; response: Record<string, unknown> }
+  SourceIdentitiesApiV1WorkspaceSourceIdentitiesPost: { method: 'POST'; path: '/api/v1/workspace/source-identities'; request: SourceIdentitiesRequest; response: SourceIdentitiesResponse }
   GetWorkspaceStatsApiV1WorkspaceStatsGet: { method: 'GET'; path: '/api/v1/workspace/stats'; request: never; response: Record<string, unknown> }
   HealthcheckHealthGet: { method: 'GET'; path: '/health'; request: never; response: Record<string, string> }
 }

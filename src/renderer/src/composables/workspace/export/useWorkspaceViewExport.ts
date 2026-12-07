@@ -1,4 +1,4 @@
-import type { ComputedRef, Ref } from 'vue'
+import { getCurrentScope, onScopeDispose, shallowRef, unref, watch, type ComputedRef, type Ref } from 'vue'
 import type {
   AnnotationOverlay,
   CornerInfo,
@@ -9,7 +9,7 @@ import { applyViewportCornerInfoPreference } from '../../ui/viewportCornerInfo'
 import type { WorkspaceExportCopy } from '../../ui/uiMessages'
 import { useUiPreferences } from '../../ui/useUiPreferences'
 import { isMprLikeViewType } from '../views/viewerViewportTargets'
-import type { ViewerExportFormat, ViewerExportOverlays } from './viewExport'
+import { buildExportFileStem, getViewerExportFileExtension, prepareCurrentView, type ViewerExportFormat, type ViewerExportOverlays } from './viewExport'
 import { useWorkspaceExportUi } from './useWorkspaceExportUi'
 
 function isCompareStackViewType(viewType: ViewerTabItem['viewType'] | null | undefined): boolean {
@@ -41,7 +41,6 @@ export interface WorkspaceViewExportOptions {
   activeViewportKey: ComputedRef<string> | Ref<string>
   exportNameInputRef: Ref<HTMLInputElement | null>
   getAnnotations: (viewportKey: string) => AnnotationOverlay[]
-  getCornerInfoForExport: (tab: ViewerTabItem, viewportKey: string) => CornerInfo
   getExportMeasurements: (viewportKey: string) => MeasurementOverlay[]
   workspaceExportCopy: ComputedRef<WorkspaceExportCopy>
 }
@@ -49,8 +48,79 @@ export interface WorkspaceViewExportOptions {
 export function useWorkspaceViewExport(options: WorkspaceViewExportOptions) {
   const { exportPreference } = useUiPreferences()
   const exportUi = useWorkspaceExportUi(options.workspaceExportCopy, options.exportNameInputRef)
+  const pending = new Set<AbortController>()
+  let naming: AbortController | undefined
+  const pngPreview = shallowRef<Blob | null>(null)
+  let review: { request: AbortController; defaultName: boolean; accept?: () => void } | undefined
+  let latest: AbortController | undefined
+  let disposed = false
+  const deferredFailures: { error: unknown, fileName: string }[] = []
 
-  async function handleExportCurrentView(format: ViewerExportFormat, viewportKeyOverride?: string): Promise<void> {
+  function showDeferredFailure(): void {
+    if (disposed || latest || exportUi.exportNotice.value) return
+    const failure = deferredFailures.shift()
+    if (!failure) return
+    exportUi.showExportFailureNotice(failure.error)
+    const notice = unref(exportUi.exportNotice)
+    if (notice) notice.title += ` (${failure.fileName})`
+  }
+  const stopNoticeWatch = watch(exportUi.exportNotice, showDeferredFailure)
+
+  function cancelExportNameDialog(): void {
+    if (naming !== review?.request) naming?.abort()
+    naming = undefined
+    exportUi.cancelExportNameDialog()
+  }
+
+  function confirmExportNameDialog(): void {
+    exportUi.confirmExportNameDialog()
+    if (!exportUi.isExportNameDialogOpen.value) {
+      if (naming === review?.request) review = undefined
+      naming = undefined
+    }
+  }
+
+  function cancelPngPreview(): void {
+    review?.request.abort()
+    review = undefined
+    pngPreview.value = null
+  }
+
+  function confirmPngPreview(): void {
+    if (!review?.accept) return
+    review.accept()
+    review.accept = undefined
+    if (review.defaultName) review = undefined
+    pngPreview.value = null
+  }
+
+  function cleanupExportUi(): void {
+    disposed = true
+    stopNoticeWatch()
+    deferredFailures.length = 0
+    cancelPngPreview()
+    latest = undefined
+    naming = undefined
+    for (const request of pending) request.abort()
+    pending.clear()
+    exportUi.cleanupExportUi()
+  }
+  if (getCurrentScope()) onScopeDispose(cleanupExportUi)
+
+  async function handleExportCurrentView(format: ViewerExportFormat, viewportKeyOverride?: string, preview = false): Promise<void> {
+    if (disposed) return
+    // Unanswered prompts are replaceable. Accepted saves finish independently.
+    cancelPngPreview()
+    if (naming) cancelExportNameDialog()
+    const request = new AbortController()
+    const { signal } = request
+    pending.add(request)
+    latest = request
+    let stop!: () => void
+    const cancelled = new Promise<null>(resolve => { stop = () => resolve(null) })
+    signal.addEventListener('abort', stop, { once: true })
+    const extension = getViewerExportFileExtension(format)
+    let fileName: string = format
     try {
       const activeTab = options.activeTab.value
       if (!activeTab) {
@@ -64,61 +134,105 @@ export function useWorkspaceViewExport(options: WorkspaceViewExportOptions) {
         isLayoutViewType(activeTab.viewType) ||
         isPetCtFusionViewType(activeTab.viewType)
       const exportViewportKey = viewportKeyOverride ?? (shouldUseActiveViewport ? options.activeViewportKey.value : 'single')
-      const { buildExportFileStem, exportCurrentView } = await import('./viewExport')
-      const exportFileNameStem = buildExportFileStem(activeTab, exportViewportKey)
+      const preference = { ...exportPreference.value }
+      const exportFileNameStem = format === 'measurement-csv' ? 'slice-measurements' : buildExportFileStem(activeTab, exportViewportKey)
+      fileName = `${exportFileNameStem}.${extension}`
       const defaultFileNameStem =
         format === 'dicom-sr'
           ? `${exportFileNameStem}-measurements-sr`
           : format === 'dicom-gsps'
             ? `${exportFileNameStem}-presentation-state`
             : exportFileNameStem
-      let customFileNameStem: string | null = null
-      if (!exportPreference.value.useDefaultFileName) {
-        customFileNameStem = await exportUi.requestExportFileName(format, defaultFileNameStem)
-        if (!customFileNameStem) {
-          return
-        }
-      }
-
-      const overlays: ViewerExportOverlays = {
-        annotations: options.getAnnotations(exportViewportKey),
-        cornerInfo: options.getCornerInfoForExport(activeTab, exportViewportKey),
-        measurements: options.getExportMeasurements(exportViewportKey)
-      }
+      const annotations = options.getAnnotations(exportViewportKey)
+      const measurements = options.getExportMeasurements(exportViewportKey)
       const exportOverlays: ViewerExportOverlays =
         format === 'png'
           ? {
-              annotations: exportPreference.value.includePngAnnotations ? overlays.annotations : [],
-              cornerInfo: exportPreference.value.includePngCornerInfo ? overlays.cornerInfo : null,
-              measurements: exportPreference.value.includePngMeasurements ? overlays.measurements : []
+              annotations: preference.includePngAnnotations ? annotations : [],
+              cornerInfo: null, // Captured from the presented pane together with the PNG.
+              measurements: preference.includePngMeasurements ? measurements : []
             }
           : format === 'dicom-sr'
-            ? { annotations: [], cornerInfo: null, measurements: overlays.measurements }
+            ? { annotations: [], cornerInfo: null, measurements }
             : format === 'dicom-gsps'
-              ? { annotations: overlays.annotations, cornerInfo: null, measurements: overlays.measurements }
+              ? { annotations, cornerInfo: null, measurements }
               : {
-                  annotations: exportPreference.value.includeDicomAnnotations ? overlays.annotations : [],
+                  annotations: preference.includeDicomAnnotations ? annotations : [],
                   cornerInfo: null,
-                  measurements: exportPreference.value.includeDicomMeasurements ? overlays.measurements : []
+                  measurements: preference.includeDicomMeasurements ? measurements : []
                 }
-      const result = await exportCurrentView({
+      const preparing = prepareCurrentView({
         activeTab,
         activeViewportKey: exportViewportKey,
-        data: null,
         exportFormat: format,
-        exportPreference: exportPreference.value,
-        fileNameStem: customFileNameStem,
-        overlays: exportOverlays
+        exportPreference: preference,
+        overlays: exportOverlays,
+        signal
       })
-      exportUi.showExportNotice(result, format)
+      const requestName = () => {
+        naming = request
+        return exportUi.requestExportFileName(format, defaultFileNameStem).then(name => {
+          if (name) fileName = `${name}.${extension}`
+          return name
+        })
+      }
+      const reviewing = preview && format === 'png'
+      if (reviewing) review = { request, defaultName: preference.useDefaultFileName }
+      const promptNow = !reviewing && !preference.useDefaultFileName && !signal.aborted && latest === request
+      const ready = await Promise.race([cancelled, Promise.all([preparing, promptNow ? requestName() : null])])
+      if (signal.aborted || !ready) return
+      const [prepared, directName] = ready
+      if (!prepared) {
+        if (latest === request) exportUi.showExportNotice(null, format)
+        return
+      }
+      let name = directName
+      if (reviewing) {
+        const blob = prepared.pngBlob()
+        do {
+          if (signal.aborted || review?.request !== request) return
+          const accepted = new Promise<void>(resolve => { review!.accept = resolve })
+          pngPreview.value = blob
+          await Promise.race([accepted, cancelled])
+          if (signal.aborted) return
+          if (preference.useDefaultFileName) break
+          name = await requestName()
+          // Cancelling the filename returns to this capture, without another export.
+        } while (!name)
+      } else if (!preference.useDefaultFileName && !name) return
+      const result = await prepared.save(name)
+      if (!signal.aborted && latest === request) exportUi.showExportNotice(result, format)
     } catch (error) {
+      if (signal.aborted) return
       console.error('Failed to export current view.', error)
-      exportUi.showExportFailureNotice(error)
+      if (latest === request) {
+        if (naming === request) cancelExportNameDialog()
+        exportUi.showExportFailureNotice(error)
+      } else {
+        // Keep an accepted failure visible without replacing another request's prompt or notice.
+        deferredFailures.push({ error, fileName })
+      }
+    } finally {
+      signal.removeEventListener('abort', stop)
+      pending.delete(request)
+      if (review?.request === request) {
+        review = undefined
+        pngPreview.value = null
+      }
+      if (naming === request) naming = undefined
+      if (latest === request) latest = undefined
+      showDeferredFailure()
     }
   }
 
   return {
     ...exportUi,
+    pngPreview,
+    confirmPngPreview,
+    cancelPngPreview,
+    confirmExportNameDialog,
+    cancelExportNameDialog,
+    cleanupExportUi,
     handleExportCurrentView
   }
 }

@@ -1,5 +1,9 @@
 import type {
   MaskPlaneReference,
+  MtfPlane,
+  MtfSamplingPayload,
+  MtfSensitivityRow,
+  ViewMtfAnalyzeRequest,
   CornerInfoResponse as BackendCornerInfoResponse,
   LoadFolderResponse as BackendLoadFolderResponse,
   AnnotationOverlayPayload as BackendAnnotationOverlayPayload,
@@ -121,6 +125,8 @@ export type MeasurementDraftPoint = BackendMeasurementPointPayload
 export type BackendAnnotationOverlay = BackendAnnotationOverlayPayload
 
 export interface MeasurementDraft {
+  pixelToViewport?: readonly [number, number, number, number, number, number]
+  freeformMode?: 'smooth' | 'polygon'
   measurementId?: string
   toolType: MeasurementToolType
   points: MeasurementDraftPoint[]
@@ -139,7 +145,12 @@ export interface MeasurementDraftPayload {
   sliceIndex?: number
 }
 
-export interface MeasurementOverlay {
+export interface EditableMeasurementOverlay {
+  labelPosition?: MeasurementDraftPoint
+  labelMoveToken?: string
+  pixelToViewport?: MeasurementDraft['pixelToViewport']
+  outlinePoints?: MeasurementDraftPoint[]
+  freeformMode?: 'smooth' | 'polygon'
   measurementId: string
   toolType: MeasurementToolType
   points: MeasurementDraftPoint[]
@@ -147,6 +158,9 @@ export interface MeasurementOverlay {
   scope?: DrawingScope
   sliceIndex?: number | null
 }
+
+export type MeasurementOverlay = EditableMeasurementOverlay |
+  (Omit<EditableMeasurementOverlay, 'toolType'> & { toolType: 'polyline' })
 
 export interface AnnotationDraft {
   annotationId?: string
@@ -1030,6 +1044,9 @@ export function isStaleMprSegmentationPreviewConfig(
 }
 
 export interface MtfMetrics {
+  sensitivity?: MtfSensitivityRow[] | null
+  fitQuality?: [number,number] | null
+  sampling?: MtfSamplingPayload | null
   mtf50: number | null
   mtf10: number | null
   mtf50W?: number | null
@@ -1057,7 +1074,24 @@ export interface MtfCurvePoint {
   value: number
 }
 
+export type MtfAnalysisMethod = NonNullable<ViewMtfAnalyzeRequest['analysisMethod']>
+
+export interface MtfCommitPayload {
+  checkStability?: boolean
+  viewportKey: string
+  points: MeasurementDraftPoint[]
+  mtfId?: string
+  scope?: DrawingScope
+  sourceSliceIndex?: number | null
+  sourceSopInstanceUid?: string
+  analysisMethod?: MtfAnalysisMethod
+}
+
 export interface ViewerMtfItem {
+  stabilityStatus?: 'pending' | 'failed'
+  analysisMethod?: MtfAnalysisMethod
+  actualMethod?: MtfAnalysisMethod | null
+  sourceSopInstanceUid?: string
   mtfId: string
   viewportKey: string
   points: MeasurementDraftPoint[]
@@ -1066,6 +1100,8 @@ export interface ViewerMtfItem {
   sliceIndex?: number | null
   metrics?: MtfMetrics | null
   curve?: MtfCurvePoint[]
+  curveW?: MtfCurvePoint[]
+  curveH?: MtfCurvePoint[]
   qualityWarnings?: MtfQualityWarning[]
   errorCode?: string | null
   errorMessage?: string | null
@@ -1079,6 +1115,7 @@ export interface ViewerMtfState {
 }
 
 export interface FourDPhaseItem {
+  stablePhaseKey?: string | null
   phaseIndex: number
   label: string
   seriesId?: string | null
@@ -1090,6 +1127,7 @@ export interface FourDPhaseItem {
 export type FourDPhaseLoadStatus = 'pending' | 'preview' | 'loading' | 'ready' | 'error'
 
 export interface FourDPhaseCacheItem {
+  pendingMprSync?: number
   viewportMaskBases?: Partial<Record<MprViewportKey, OrganMaskBase | null>>
   status: FourDPhaseLoadStatus
   viewportImages?: Partial<Record<MprViewportKey, string>>
@@ -1156,17 +1194,29 @@ export interface FourDPlaybackStateEvent {
   phaseIndex?: number | null
 }
 
-export type QaWaterMetricKey = 'accuracy' | 'uniformity' | 'noise'
+export type QaWaterMetricKey = 'accuracy' | 'uniformity' | 'noise' | 'air'
 
 export interface QaWaterRoi {
+  sourceCenter?: [number, number]
+  sourceRadii?: [number, number]
   id: string
   label: string
-  kind: 'water' | 'air'
+  kind: 'water' | 'air' | 'noise'
   center: MeasurementDraftPoint
   radius: number
+  axisX?: [number, number] | null
+  axisY?: [number, number] | null
 }
 
 export interface QaWaterMetrics {
+  airRois?: import('@shared/generated/backendApi').QaNamedAirMetricsPayload[] | null
+  air?: {
+    mean: number
+    stdDev: number
+    sampleCount: number
+    diameterMm: number
+    unit: string
+  } | null
   accuracy?: {
     centerMean: number
     deviationHu: number
@@ -1176,6 +1226,9 @@ export interface QaWaterMetrics {
   uniformity?: {
     centerMean: number
     maxDeviation: number
+    consistencyRange?: number | null
+    horizontalDifference?: number | null
+    verticalDifference?: number | null
     peripheralMeans: number[]
     roiStats: Array<{
       id: string
@@ -1196,11 +1249,16 @@ export interface QaWaterMetrics {
   } | null
   noise?: {
     stdDev: number
+    diameterMm?: number
+    sampleCount?: number
+    noisePercent?: number
     unit: string
   } | null
 }
 
 export interface QaWaterAnalysis {
+  sample?: import('@shared/generated/backendApi').QaWaterSamplePayload | null
+  source?: string
   viewId?: string
   viewportKey: string
   rois: QaWaterRoi[]
@@ -1237,6 +1295,8 @@ export interface MtfAnalyzeResponse {
   points: MeasurementDraftPoint[]
   metrics: MtfMetrics
   curve: MtfCurvePoint[]
+  curveW?: MtfCurvePoint[]
+  curveH?: MtfCurvePoint[]
   isPlaceholder?: boolean
 }
 
@@ -1389,6 +1449,8 @@ export interface ViewColorInfo {
 }
 
 export interface ViewImageResponse {
+  exportFrameToken?: string | null
+  mtfPlane?: MtfPlane | null
   maskPlane?: MaskPlaneReference | null
   imageFormat?: ViewerImageTransportFormat
   imageTransport?: 'webrtc' | 'webp-final' | 'webp'
@@ -1464,6 +1526,8 @@ export interface ViewerTabItem {
   key: string
   seriesId: string
   seriesModality?: string | null
+  seriesInstanceUid?: string | null
+  seriesDetail?: string
   seriesTitle: string
   title: string
   viewType: ViewType
@@ -1574,6 +1638,7 @@ export interface ViewerTabItem {
   surfaceRenderConfig?: SurfaceRenderConfig | null
   volumeRenderOptions?: VolumeRenderOptions | null
   mtfState?: ViewerMtfState | null
+  mtfPlane?: MtfPlane | null
   tagIndex?: number
   tagTotal?: number
   tagItems?: DicomTagItem[]

@@ -1,9 +1,11 @@
-import { computed, nextTick } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import MobileSettingsOverlay from './MobileSettingsOverlay.vue'
 
 const postApiMock = vi.hoisted(() => vi.fn())
+const linkLabel = ref(false)
+const decimals = ref<'auto' | 0 | 1 | 2 | 3>('auto')
 const settingsState = vi.hoisted(() => ({
   crosshairConfigs: [
     { key: 'mpr-ax', label: 'AX', color: '#ef4444', thickness: 2 },
@@ -147,6 +149,8 @@ vi.mock('../../composables/ui/useUiPreferences', () => ({
       }
     }),
     measurementStylePreference: computed(() => settingsState.measurementStylePreference),
+    linkMeasurementLabelToShape: linkLabel,
+    measurementDecimalPlaces: decimals,
     pacsPreference: computed(() => settingsState.pacsPreference),
     roiStatOptions: computed(() => settingsState.roiStatOptions),
     scaleBarPreference: computed(() => settingsState.scaleBarPreference),
@@ -302,6 +306,8 @@ function mountSettings() {
 }
 
 beforeEach(() => {
+  linkLabel.value = false
+  decimals.value = 'auto'
   settingsState.crosshairConfigs = [
     { key: 'mpr-ax', label: 'AX', color: '#ef4444', thickness: 2 },
     { key: 'mpr-cor', label: 'COR', color: '#22c55e', thickness: 2 },
@@ -377,7 +383,8 @@ beforeEach(() => {
     { key: 'area', label: 'Area', enabled: true },
     { key: 'stddev', label: 'StdDev', enabled: true },
     { key: 'width', label: 'Width', enabled: true },
-    { key: 'height', label: 'Height', enabled: true }
+    { key: 'height', label: 'Height', enabled: true },
+    { key: 'perimeter', label: 'Perimeter', enabled: true }
   ]
   settingsState.scaleBarPreference = { color: '#f8fafc', enabled: true }
   settingsState.selectedPseudocolorKey = 'bw'
@@ -420,6 +427,40 @@ beforeEach(() => {
 })
 
 describe('MobileSettingsOverlay', () => {
+  it.each([false, true])('offers a labeled perimeter toggle in measurement settings (zh=%s)', async zh => {
+    settingsState.locale = zh ? 'zh-CN' : 'en-US'
+    const wrapper = mountSettings()
+    try {
+      await wrapper.get('[data-testid="mobile-settings-nav-measurements"]').trigger('click')
+      const button = wrapper.get('[data-testid="mobile-settings-roi-stat"][data-stat-key="perimeter"]')
+      expect(button.text()).toBe(zh ? '周长（自由手绘 ROI）' : 'Perimeter (freeform ROI)')
+      expect(button.attributes('aria-pressed')).toBe('true')
+      await button.trigger('click')
+      expect(settingsState.roiStatOptions.find(item => item.key === 'perimeter')?.enabled).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+  it.each([false, true])('selects numeric measurement precision without changing it on overlay reset (zh=%s)', async zh => {
+    settingsState.locale = zh ? 'zh-CN' : 'en-US'
+    const wrapper = mountSettings()
+    try {
+      const measurements = () => wrapper.get('[data-testid="mobile-settings-nav-measurements"]').trigger('click')
+      const select = () => wrapper.get<HTMLSelectElement>('select[data-testid="mobile-settings-measurement-decimals"]')
+      await measurements()
+      expect(select().element.labels?.[0]?.textContent).toContain(zh ? '数值测量和质控结果的小数位数' : 'Decimal places for numeric measurements and QA results')
+      expect(Array.from(select().element.options, option => option.value)).toEqual(['auto', '0', '1', '2', '3'])
+      expect(select().element.options[0].text).toBe(zh ? '自动' : 'Auto')
+      await select().setValue('0')
+      expect(decimals.value).toBe(0)
+      await wrapper.get('[data-testid="mobile-settings-back"]').trigger('click')
+      await wrapper.get('[data-testid="mobile-settings-nav-overlays"]').trigger('click')
+      await wrapper.get('[data-testid="mobile-settings-overlay-reset"]').trigger('click')
+      await wrapper.get('[data-testid="mobile-settings-back"]').trigger('click')
+      await measurements()
+      expect(select().element.value).toBe('0')
+      await select().setValue('auto')
+      expect(decimals.value).toBe('auto')
+    } finally { wrapper.unmount() }
+  })
   it('exposes the existing session connection controls from AI settings', async () => {
     const wrapper = mountSettings()
     await wrapper.get('[data-testid="mobile-settings-nav-ai"]').trigger('click')
@@ -490,6 +531,11 @@ describe('MobileSettingsOverlay', () => {
 
     await wrapper.get('[data-testid="mobile-settings-back"]').trigger('click')
     await wrapper.get('[data-testid="mobile-settings-nav-measurements"]').trigger('click')
+    const linkSwitch = wrapper.get('[data-testid="mobile-settings-link-measurement-label"]')
+    expect(linkSwitch.attributes('aria-checked')).toBe('false')
+    await linkSwitch.trigger('click')
+    expect(linkLabel.value).toBe(true)
+    expect(wrapper.get('[data-testid="mobile-settings-link-measurement-label"]').attributes('aria-checked')).toBe('true')
     await wrapper.findAll('[data-testid="mobile-settings-measure-editing-color"]')[1].trigger('click')
     await wrapper.findAll('[data-testid="mobile-settings-measure-completed-color"]')[4].trigger('click')
     await wrapper.get('[data-testid="mobile-settings-measure-line-width"]').setValue('4')

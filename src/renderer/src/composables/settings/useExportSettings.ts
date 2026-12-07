@@ -1,7 +1,8 @@
 import { computed, onMounted, ref, type ComputedRef } from 'vue'
 import { clearStoredWebExportDirectory, canChooseCustomExportDirectory, chooseCustomExportDirectory, getDefaultExportLocationLabel, openExportLocation } from '../../platform/exporting'
 import { viewerRuntime } from '../../platform/runtime'
-import { useUiPreferences } from '../ui/useUiPreferences'
+import { useUiPreferences, type ExportPreference } from '../ui/useUiPreferences'
+import { DEFAULT_CUSTOM_PNG_LONG_EDGE } from '../../constants/pngExportSize'
 import type { SettingsCopy } from '../ui/uiMessages'
 
 export function useExportSettings(copy: ComputedRef<SettingsCopy>) {
@@ -45,13 +46,22 @@ export function useExportSettings(copy: ComputedRef<SettingsCopy>) {
     () => viewerRuntime.platform === 'desktop' && exportPreference.value.locationMode === 'default' && Boolean(defaultExportLocationLabel.value)
   )
 
-  function resetExportSection(): void {
-    setExportPreference({
-      ...exportPreference.value,
+  function updateExportPreference(patch: Partial<ExportPreference>): void {
+    setExportPreference({ ...exportPreference.value, ...patch })
+  }
+
+  function resetLocation(patch: Partial<ExportPreference> = {}): void {
+    updateExportPreference({
+      ...patch,
       locationMode: 'default',
       desktopDirectory: null,
       webDirectoryName: null
     })
+  }
+
+  function resetExportSection(): void {
+    resetLocation({ pngSizePreset: 'current', pngCustomLongEdge: DEFAULT_CUSTOM_PNG_LONG_EDGE,
+      includePngDirections: true, includePngScale: true, revealPngAfterSave: false })
     if (viewerRuntime.platform === 'web') {
       void clearStoredWebExportDirectory()
     }
@@ -143,7 +153,7 @@ export function useExportSettings(copy: ComputedRef<SettingsCopy>) {
     if (viewerRuntime.platform === 'web') {
       await clearStoredWebExportDirectory()
     }
-    resetExportSection()
+    resetLocation()
   }
 
   onMounted(async () => {
@@ -171,6 +181,7 @@ export function useExportSettings(copy: ComputedRef<SettingsCopy>) {
     handleSelectDefaultExportMode,
     isChoosingExportLocation,
     resetExportSection,
+    updateExportPreference,
     updateExportOverlayPreference,
     updateUseDefaultFileName
   }

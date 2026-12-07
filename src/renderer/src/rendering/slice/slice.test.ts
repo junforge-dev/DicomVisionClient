@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { decodeHttpSlice, decodeSlice, type SliceHeader } from './protocol'
 import { displayMatrix, invertDisplay, patientToScreen, project2, screenToPatient } from './geometry'
 import { colorAt, initialDisplay, windowIndex } from './display'
+import { numericExportMeasurements } from './measurements'
 import { LatestSliceQueue, SliceCache } from './cache'
 import { canvasNormalizedPointToWorld, worldPointToCanvasNormalized } from '../../composables/measurements/mprVoiGeometry'
 import { acceptSlice, applyLocalSliceOperation, clearSliceViewports, copySliceDisplays, getSliceViewport, hoverSlice, prepareSliceOperation, resizeSliceViewport, slicePresentation, subscribeSlices } from './runtime'
@@ -92,6 +93,18 @@ describe('patient geometry and display', () => {
 })
 
 describe('bounded cache and latest-only sampling', () => {
+  it('cannot present a late frame or fetch a superseded position after a pane is hidden',async ()=>{
+    const frame=decodeSlice(header(),samples()),present=vi.fn(),failure=vi.fn()
+    let resolve!:(f:typeof frame)=>void
+    const fetch=vi.fn(()=>new Promise<typeof frame>(r=>{resolve=r}))
+    const queue=new LatestSliceQueue(new SliceCache(128),fetch,present,failure)
+    queue.request('old','old');queue.request('skipped','skipped');queue.invalidate()
+    resolve(frame);await Promise.resolve()
+    expect(fetch).toHaveBeenCalledTimes(1);expect(present).not.toHaveBeenCalled()
+    queue.request('visible','visible');resolve(frame);await Promise.resolve()
+    expect(fetch).toHaveBeenCalledTimes(2);expect(present).toHaveBeenCalledTimes(1);expect(failure).not.toHaveBeenCalled()
+    queue.dispose()
+  })
   it('enforces byte limits with LRU eviction', () => {
     const cache = new SliceCache(32), frame = decodeSlice(header(), samples())
     cache.put('a', frame); cache.put('b', frame); cache.get('a'); cache.put('c', frame)
@@ -234,6 +247,16 @@ describe('local display state isolation', () => {
     acceptSlice(second, samples()); expect(published).toEqual(['ax', 'cor'])
     unsubscribe(); clearSliceViewports()
   })
+  it('preserves the depth of an absolute patient locate instead of projecting a pointer', () => {
+    clearSliceViewports()
+    const h = header()
+    h.metadata.viewType = 'AX'
+    acceptSlice(h, samples()); resizeSliceViewport('test', 400, 500)
+    const op = {viewId:'test', opType:'crosshair' as const, subOpType:'locatePatient',
+      coordinateSpace:'patient-lps' as const, patientPoint:[3,4,80] as [number,number,number],
+      expectedMprSamplingRevision:3, confirmationId:'confirmed'}
+    expect(prepareSliceOperation(op)).toEqual(op)
+  })
   it('crosshair presentation and drag share the inverse patient transform after local rotation', () => {
     clearSliceViewports()
     const h = header()
@@ -295,6 +318,8 @@ describe('local display state isolation', () => {
     const petHover = hoverSlice('test', ctPoint[0] / 400, ctPoint[1] / 400)
     expect(petHover?.pixelValue).toBeCloseTo(.2)
     expect(petHover?.valueUnit).toBe('g/ml')
+    expect(petHover?.displayText).toContain('CT 20.000 HU')
+    expect(petHover?.displayText).toContain('PET 0.200 g/ml')
     expect(slicePresentation(getSliceViewport('ct-pane')!).petInfo?.petWindowMax).toBe(.5)
     expect(getSliceViewport('test')!.display.layers.ct.width).toBe(400)
     expect(applyLocalSliceOperation({ viewId: 'test', opType: 'fusionConfig', fusionAlpha: .8, fusionPetWindowMin: 0, fusionPetWindowMax: .3 })).toBe(true)
@@ -335,6 +360,32 @@ describe('local display state isolation', () => {
     expect(acceptSlice(header(), samples())).toBeNull()
     expect(applyLocalSliceOperation({ viewId: 'test', opType: 'rotate3d' })).toBe(false)
   })
+  it('samples both registered ROI layers and keeps their units and valid counts independent', () => {
+    clearSliceViewports()
+    const h = header()
+    h.layers = [{ ...h.layers[0], key: 'ct' }, { ...h.layers[0], key: 'pet', byteOffset: 16, unit: 'source' }]
+    h.metadata.fusionInfo = { paneRole: 'fusion-overlay-ax', ctSeriesId: 'ct', petSeriesId: 'pet', revision: 1, alpha: .5, petPseudocolorPreset: 'hotiron',
+      ctWindow: { ww: 400, wl: 40 }, registration: { translateRowMm: 0, translateColMm: 0, rotationDegrees: 0, saved: false } }
+    h.metadata.petInfo = { petUnit: 'SUVbw', petWindowMin: 0, petWindowMax: 1, unitOptions: [
+      { unit: 'SUVbw', label: 'g/ml', available: true, scale: .01, offset: 0 },
+      { unit: 'kBq/ml', label: 'kBq/ml', available: true, scale: .001, offset: 0 }
+    ] } as NonNullable<SliceHeader['metadata']['petInfo']>
+    acceptSlice(h, new Float32Array([0,20,40,60, 10,20,30,NaN]).buffer)
+    resizeSliceViewport('test', 400, 400)
+    const view = getSliceViewport('test')!
+    const matrix = displayMatrix(h.geometry, view.display.transform, 400, 400)
+    const points = ([[0,0], [1,1]] as const).map(p => project2(matrix, p)).map(([x,y]) => ({ x: x/400, y: y/400 }))
+    applyLocalSliceOperation({ viewId: 'test', opType: 'measurement', subOpType: 'rect', actionType: 'end', points, measurementId: 'double' })
+    const labels = () => slicePresentation(view).measurements?.[0].labelLines
+    expect(labels()).toEqual(expect.arrayContaining(['CT Mean 30 HU', 'PET Mean 0.2 g/ml', 'CT N 4', 'PET N 3']))
+    expect(applyLocalSliceOperation({ viewId: 'test', opType: 'fusionConfig', fusionPetUnit: 'kBq/ml' })).toBe(true)
+    expect(labels()).toContain('PET Mean 0.02 kBq/ml')
+    expect(numericExportMeasurements(view)[0].quantities).toEqual(expect.arrayContaining([
+      { name: 'CT mean', value: 30, unit: 'HU' }, { name: 'PET mean', value: .02, unit: 'kBq/ml' },
+      { name: 'CT Sample count', value: 4, unit: '1' }, { name: 'PET Sample count', value: 3, unit: '1' }
+    ]))
+  })
+
   it('hover uses source values and the inverse local display matrix', () => {
     clearSliceViewports(); acceptSlice(header(), samples()); resizeSliceViewport('test', 400, 400)
     const view = getSliceViewport('test')!

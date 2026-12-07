@@ -51,15 +51,18 @@ const metrics = computed(() => {
     lengthPx
   }
 })
+defineExpose({ metrics })
 </script>
 
 <template>
   <div
     v-if="metrics"
+    data-png-scale
     class="pointer-events-none absolute z-[3] select-none"
     :style="{ left: `${metrics.left}px`, top: `${metrics.top}px` }"
   >
     <div
+      data-png-scale-label
       class="mb-1 text-center text-[11px] font-semibold tracking-[0.12em]"
       :style="{ color: metrics.color, textShadow: metrics.textShadow }"
     >
@@ -67,11 +70,13 @@ const metrics = computed(() => {
     </div>
     <div class="relative h-4" :style="{ width: `${metrics.lengthPx}px` }">
       <div
+        data-png-scale-mark
         class="absolute inset-x-0 bottom-0 rounded-full"
         :style="{ height: '2px', backgroundColor: metrics.color, boxShadow: `0 0 8px ${metrics.color}55` }"
       ></div>
       <div
         v-for="tick in 11"
+        data-png-scale-mark
         :key="tick"
         class="absolute bottom-0 -translate-x-1/2"
         :style="{

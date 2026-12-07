@@ -155,14 +155,14 @@ const activePanelHelp = computed(() => {
         pan: '拖动影像调整位置；可使用底部按钮单独重置平移。',
         zoom: '拖动调整缩放；可使用底部按钮单独重置缩放。',
         window: '拖动调整窗宽窗位；也可选择预设或重置窗值。',
-        measure: '鼠标按下确定一点，移动绘制边；双击鼠标或按 Esc 结束编辑。',
+        measure: '点击放置控制点，移动预览。曲线和自由形状可双击或按 Enter 完成；Esc 取消当前草稿。',
         fusionRegistration: '左键拖动平移 PET 图像，右键拖动旋转 PET 图像，按 Esc 退出当前配准操作。'
       }
     : {
         pan: 'Drag the image to adjust position. Use the bottom action to reset pan only.',
         zoom: 'Drag to adjust zoom. Use the bottom action to reset zoom only.',
         window: 'Drag to adjust window width and level, or choose a preset/reset window.',
-        measure: 'Click to place each point, move to preview edges, then double-click or press Esc to finish.',
+        measure: 'Click to place points and move to preview. Double-click or press Enter to finish a curve or freeform ROI; Esc cancels the draft.',
         fusionRegistration: 'Left-drag to move PET, right-drag to rotate PET, and press Esc to leave the current registration operation.'
       }
   return key ? messages[key] ?? '' : ''

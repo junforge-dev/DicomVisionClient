@@ -155,6 +155,94 @@ function createFourDProps(overrides: Partial<InstanceType<typeof FourDView>['$pr
 }
 
 describe('FourDView', () => {
+  const idsA = { 'mpr-ax': 'a1', 'mpr-cor': 'a2', 'mpr-sag': 'a3' }
+  const idsB = { 'mpr-ax': 'b1', 'mpr-cor': 'b2', 'mpr-sag': 'b3' }
+
+  it('distinguishes source phase values from frame order and does not invent percentages', async () => {
+    const tab = createFourDTab({
+      fourDPhaseItems: phaseItems.map((phase, i) => ({ ...phase, label: ['Phase 7.5%', 'Phase 241.25ms', 'Phase 12'][i]! }))
+    })
+    const wrapper = mount(FourDView, { props: createFourDProps({ activeTab: tab }), global: { stubs: globalStubs } })
+    const buttons = () => wrapper.findAll('.four-d-phase-button')
+    expect(buttons().map(b => b.text())).toEqual(['7.5%', '241.25ms', '12'])
+    expect(buttons()[1]!.attributes('aria-label')).toBe('Select 4D frame 2: 241.25ms')
+    expect(buttons()[0]!.attributes('aria-current')).toBe('true')
+    await wrapper.setProps({ activeTab: { ...tab, fourDPhaseItems: undefined } })
+    expect(buttons().map(b => b.text())).toEqual(['01', '02', '03'])
+    wrapper.unmount()
+  })
+
+  it('uses runtime readiness before the manifest for phase buttons and counts', () => {
+    const wrapper = mount(FourDView, {
+      props: createFourDProps({ activeTab: createFourDTab({
+        fourDPhaseCache: { 0: { status: 'loading' }, 1: { status: 'pending' } }
+      }) }),
+      global: { stubs: globalStubs }
+    })
+    const buttons = wrapper.findAll('.four-d-phase-button')
+    expect(buttons[0]!.classes()).toContain('four-d-phase-button--loading')
+    expect(buttons[1]!.classes()).toContain('four-d-phase-button--unloaded')
+    expect(buttons[2]!.classes()).toContain('four-d-phase-button--loaded')
+    expect(wrapper.get('.four-d-phase-runtime').attributes('aria-label')).toContain('1 loaded, 1 loading, 1 not loaded')
+    wrapper.unmount()
+  })
+
+  it('keeps the displayed phase highlighted and editing locked until the request matches all three planes', async () => {
+    const a = createFourDTab({
+      viewportViewIds: idsA, viewportImages: phaseItems[0]!.viewportImages,
+      fourDPhaseViewIds: { 0: idsA, 1: idsB },
+      fourDPhaseCache: { 0: { status: 'ready' }, 1: { status: 'pending' } }
+    })
+    const wrapper = mount(FourDView, {
+      props: createFourDProps({ activeTab: a, activeMprMipConfig: createDefaultMprMipConfig(), isMprMipPanelOpen: true }),
+      global: { stubs: globalStubs }
+    })
+    const buttons = wrapper.findAll('.four-d-phase-button')
+    const pan = wrapper.get('button[title="Pan"]')
+    expect(pan.attributes('disabled')).toBeUndefined()
+    await buttons[1]!.trigger('click')
+    const b = { ...a, fourDPhaseIndex: 1, fourDPhaseCache: { ...a.fourDPhaseCache, 1: { status: 'loading' as const } } }
+    await wrapper.setProps({ activeTab: b })
+    expect(wrapper.get('.viewer-stage-stub[data-viewport-key="mpr-ax"]').text()).toBe('ax-0')
+    expect(wrapper.text()).toContain('Showing phase 1; requested phase 2')
+    expect(buttons[0]!.classes()).toContain('four-d-phase-button--active')
+    expect(pan.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('button[aria-label="Play 4D playback"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.findComponent({ name: 'MprMipConfigPanel' }).exists()).toBe(false)
+    const mpr = wrapper.getComponent({ name: 'MprView' })
+    mpr.vm.$emit('viewportWheel', { viewportKey: 'mpr-ax', deltaY: 1 })
+    expect(wrapper.emitted('viewportWheel')).toBeUndefined()
+    await buttons[0]!.trigger('click')
+    expect(wrapper.emitted('phaseChange')).toEqual([[1], [0]])
+    await wrapper.setProps({ activeTab: a })
+    expect(pan.attributes('disabled')).toBeUndefined()
+
+    // Cache publication can precede the actual viewport binding.
+    const readyB = { ...b, fourDPhaseCache: { ...b.fourDPhaseCache, 1: { status: 'ready' as const } } }
+    await wrapper.setProps({ activeTab: { ...readyB, viewportViewIds: { ...idsB, 'mpr-sag': idsA['mpr-sag'] } } })
+    expect(wrapper.find('.four-d-phase-button--active').exists()).toBe(false)
+    expect(pan.attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ activeTab: { ...readyB, viewportViewIds: idsB, viewportImages: phaseItems[1]!.viewportImages } })
+    expect(buttons[1]!.classes()).toContain('four-d-phase-button--active')
+    expect(wrapper.get('.viewer-stage-stub[data-viewport-key="mpr-ax"]').text()).toBe('ax-50')
+    expect(pan.attributes('disabled')).toBeUndefined()
+    expect(wrapper.findComponent({ name: 'MprMipConfigPanel' }).exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('does not claim a pending request is displayed without view IDs, or enable editing just because IDs match', async () => {
+    const tab = createFourDTab({
+      fourDPhaseIndex: 1, fourDPhaseCache: { 1: { status: 'pending' } }
+    })
+    const wrapper = mount(FourDView, { props: createFourDProps({ activeTab: tab }), global: { stubs: globalStubs } })
+    expect(wrapper.find('.four-d-phase-button--active').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Requested phase 2; displayed phase unconfirmed')
+    await wrapper.setProps({ activeTab: { ...tab, fourDPhaseViewIds: { 1: idsB }, viewportViewIds: idsB } })
+    expect(wrapper.get('.four-d-phase-button--active').text()).toBe('50%')
+    expect(wrapper.get('button[title="Pan"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
   it('constrains only the imaging stage when window adaptation is disabled', () => {
     const wrapper = mount(FourDView, {
       props: {
@@ -390,7 +478,7 @@ describe('FourDView', () => {
       }
     })
 
-    expect(wrapper.findAll('.four-d-phase-button')[0]!.text()).toContain('01')
+    expect(wrapper.findAll('.four-d-phase-button')[0]!.text()).toBe('0%')
     expect(wrapper.findAll('.four-d-phase-button--unloaded').length).toBeGreaterThan(0)
     expect(wrapper.findAll('.four-d-phase-button--loaded').length).toBeGreaterThan(0)
     expect(wrapper.find('.four-d-phase-legend').exists()).toBe(true)

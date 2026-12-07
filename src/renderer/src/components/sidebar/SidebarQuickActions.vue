@@ -13,6 +13,7 @@ import type { WebUploadPickMode } from '../../platform/runtime'
 import { canInstall as pwaCanInstall, isInstalled as pwaIsInstalled, promptInstall } from '../../platform/pwaInstall'
 import { normalizeInlineSvg } from '../../utils/svg'
 import AppIcon from '../AppIcon.vue'
+import WorkspaceDocumentControls from './WorkspaceDocumentControls.vue'
 import fileIcon from '../../assets/dicom-action-icons/dicom-file.svg?raw'
 
 type QuickViewAction = {
@@ -240,6 +241,7 @@ async function handleInstallAppClick(): Promise<void> {
         </span>
       </VBtn>
     </div>
+    <WorkspaceDocumentControls :zh="isZh" :platform="viewerPlatform" />
   </VCard>
 </template>
 

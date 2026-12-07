@@ -14,7 +14,7 @@ export interface WorkspaceExportNoticeState {
 }
 
 export function normalizeExportFileNameStem(value: string, format: ViewerExportFormat): string {
-  const extensionPattern = getViewerExportFileExtension(format) === 'png' ? /\.png$/i : /\.(dcm|dicom)$/i
+  const extensionPattern = { png:/\.png$/i, csv:/\.csv$/i, dcm:/\.(dcm|dicom)$/i }[getViewerExportFileExtension(format)]
   return value
     .trim()
     .replace(extensionPattern, '')
@@ -56,14 +56,14 @@ export function useWorkspaceExportUi(copy: ComputedRef<WorkspaceExportCopy>, inp
     }
 
     const formatLabel = getViewerExportFormatLabel(format)
+    const message = result.mode === 'download'
+      ? copy.value.sentToDownloads(formatLabel)
+      : copy.value.exportedTo(result.locationDescription ?? result.directoryPath ?? 'the selected location')
     exportNotice.value = {
       canOpenLocation: viewerRuntime.platform === 'desktop' && Boolean(result.filePath || result.directoryPath),
       directoryPath: result.directoryPath,
       filePath: result.filePath,
-      message:
-        result.mode === 'download'
-          ? copy.value.sentToDownloads(formatLabel)
-          : copy.value.exportedTo(result.locationDescription ?? result.directoryPath ?? 'the selected location'),
+      message: result.revealFailed ? message + '\n' + copy.value.openLocationFailed : message,
       title: copy.value.exportComplete
     }
 
@@ -74,39 +74,40 @@ export function useWorkspaceExportUi(copy: ComputedRef<WorkspaceExportCopy>, inp
   }
 
   async function handleOpenExportLocation(): Promise<void> {
-    if (!exportNotice.value) {
+    const notice = exportNotice.value
+    if (!notice) {
       return
     }
 
     const opened = await openExportLocation({
-      directoryPath: exportNotice.value.directoryPath,
-      filePath: exportNotice.value.filePath
-    })
-    if (!opened) {
+      directoryPath: notice.directoryPath,
+      filePath: notice.filePath
+    }).catch(() => false)
+    if (!opened && exportNotice.value === notice) {
       exportNotice.value = {
-        ...exportNotice.value,
+        ...notice,
         canOpenLocation: false,
-        message: copy.value.openLocationFailed
+        message: copy.value.exportedTo(notice.filePath ?? notice.directoryPath ?? '') + '\n' + copy.value.openLocationFailed
       }
     }
   }
 
-  async function requestExportFileName(format: ViewerExportFormat, defaultFileNameStem: string): Promise<string | null> {
+  function requestExportFileName(format: ViewerExportFormat, defaultFileNameStem: string): Promise<string | null> {
     if (resolveExportNameDialog) {
       resolveExportNameDialog(null)
     }
 
-    exportNameDialogFormat.value = format
-    exportNameInput.value = defaultFileNameStem
-    exportNameError.value = ''
-    isExportNameDialogOpen.value = true
-
-    await nextTick()
-    inputRef.value?.focus()
-    inputRef.value?.select()
-
     return new Promise((resolve) => {
       resolveExportNameDialog = resolve
+      exportNameDialogFormat.value = format
+      exportNameInput.value = defaultFileNameStem
+      exportNameError.value = ''
+      isExportNameDialogOpen.value = true
+      void nextTick(() => {
+        if (resolveExportNameDialog !== resolve) return
+        inputRef.value?.focus()
+        inputRef.value?.select()
+      })
     })
   }
 
@@ -145,7 +146,7 @@ export function useWorkspaceExportUi(copy: ComputedRef<WorkspaceExportCopy>, inp
     clearExportNoticeTimer()
     exportNotice.value = {
       canOpenLocation: false,
-      message: detail || copy.value.exportFailedMessage,
+      message: detail ? copy.value.exportFailureDetails?.get(detail) ?? detail : copy.value.exportFailedMessage,
       title: copy.value.exportFailed
     }
   }

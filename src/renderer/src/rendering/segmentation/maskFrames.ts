@@ -7,9 +7,12 @@ export const sourceIdentity = (s: SourceKeyResponse): string => JSON.stringify([
 export interface MaskFrameKey { sourceIdentity: string; frameId: string; geometryRevision: number; collectionRevision: number }
 export interface MaskLayer { id: string; revision: number; pixels: Uint8Array }
 export interface MaskFrame extends MaskFrameKey {
-  sampleId: string; maskEpoch: number; width: number; height: number; layers: MaskLayer[]
+  sourceFingerprint?: string | null
+  stablePhaseKey?: string | null
+  sampleId: string; maskEpoch: number; width: number; height: number; layers: MaskLayer[]; pixelToLps?: number[][]
 }
 export interface PresentedMaskPlane {
+  imageSrc?: string
   viewId: string
   seriesId: string
   reference: MaskPlaneReference
@@ -34,8 +37,9 @@ export function decodeMaskFrame(r: MaskSliceResponse): MaskFrame {
     if (raw.length !== size) throw new Error('mask-slice-limit')
     return { id: layer.mask_id, revision: layer.mask_revision, pixels: Uint8Array.from(raw, c => c.charCodeAt(0)) }
   })
-  return { sourceIdentity: sourceIdentity(r.source_key), frameId: r.frame_id, geometryRevision: r.geometry_revision,
-    collectionRevision: r.collection_revision, sampleId: r.sample_id, maskEpoch: r.mask_epoch, width: r.width, height: r.height, layers }
+  return { sourceIdentity: sourceIdentity(r.source_key), sourceFingerprint:r.source_fingerprint, stablePhaseKey:r.stable_phase_key,
+    frameId: r.frame_id, geometryRevision: r.geometry_revision,
+    collectionRevision: r.collection_revision, sampleId: r.sample_id, maskEpoch: r.mask_epoch, width: r.width, height: r.height, layers, pixelToLps: r.pixel_to_lps }
 }
 
 export class ByteCache<T> {

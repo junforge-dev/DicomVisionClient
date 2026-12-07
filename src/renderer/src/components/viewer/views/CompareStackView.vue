@@ -248,6 +248,7 @@ function togglePaneSliceStar(pane: ComparePaneView): void {
           :is-active="activeViewportKey === pane.key"
           :render-surface-active="true"
           :image-src="pane.imageSrc"
+          :export-view-id="activeTab.compareViewIds?.[pane.key]"
           :render-revision="getPaneRenderRevision(pane.key)"
           :is-loading="Boolean(activeTab.compareViewIds?.[pane.key]) && !pane.imageSrc"
           :loading-label="compareLoadingLabel"

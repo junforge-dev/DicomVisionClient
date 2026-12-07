@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { MeasurementOverlay } from '../../types/viewer'
 import {
   createMeasurementDraft,
+  editedFreeformOutline,
   findHandleIndexAtPoint,
   findMeasurementAtPoint,
   getSmoothCurveSegments,
@@ -28,6 +29,17 @@ function createRect(left = 0, top = 0, width = 200, height = 100): DOMRect {
 }
 
 describe('measurementGeometry', () => {
+  it('keeps the VoxPlane tightened contour during edits under a flipped anisotropic projection', () => {
+    const map = (x:number,y:number) => ({x:.7+y/128,y:.6+x/256})
+    const points = [[0,0],[10,0],[10,10],[9.9,.1],[0,10]].map(([x,y])=>map(x,y))
+    const draft = {points, freeformMode:'smooth', pixelToViewport:[0,1/256,1/128,0,.7,.6]} as const
+    const path = editedFreeformOutline(draft)!
+    expect(path).toHaveLength(247)
+    expect(path[123].x).toBeCloseTo(map(10.119954967498778,.4296570777893066).x, 10)
+    expect(path[123].y).toBeCloseTo(map(10.119954967498778,.4296570777893066).y, 10)
+    expect(editedFreeformOutline({...draft,freeformMode:'polygon'})).toEqual(points)
+    expect(editedFreeformOutline({...draft,pixelToViewport:[0,0,0,0,0,0]})).toEqual([])
+  })
   it('validates line and angle measurements', () => {
     expect(
       isValidMeasurement('line', [
@@ -111,8 +123,8 @@ describe('measurementGeometry', () => {
     )
 
     expect(sampledPoints).toHaveLength(5)
-    expect(sampledPoints[1]?.x).toBeCloseTo(0.275)
-    expect(sampledPoints[1]?.y).toBeCloseTo(0.40625)
+    expect(sampledPoints[1]?.x).toBeCloseTo(0.3)
+    expect(sampledPoints[1]?.y).toBeCloseTo(0.3625)
   })
 
   it('finds handle hits before body hits', () => {

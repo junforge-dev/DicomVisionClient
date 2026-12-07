@@ -1,6 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import ViewerCanvasStage from './ViewerCanvasStage.vue'
+import CprWorkspace from './CprWorkspace.vue'
+import { confirmedCprPlanes } from '../../../rendering/slice/cpr'
+import { getSliceViewport } from '../../../rendering/slice/runtime'
+import type { WorkspaceDraft } from '../../../rendering/slice/cprCollection'
 import type {
   AnnotationDraft,
   AnnotationOverlay,
@@ -163,6 +167,14 @@ const viewportItems = computed(() => activeLayoutConfig.value.items)
 const isPetSegmentationContext = computed(() => props.activeTab.petInfo != null)
 
 const maximizedViewportKey = ref<MprDisplayViewportKey | null>(null)
+const cprOpen = ref(false)
+const cprDraft = shallowRef<WorkspaceDraft|null>(null)
+function closeCpr(draft: WorkspaceDraft|null) {
+  cprDraft.value = draft
+  cprOpen.value = false
+}
+watch([() => props.activeTab.key, () => props.activeTab.seriesId, () => props.activeTab.fourDPhaseIndex], () => closeCpr(null))
+const cprPlanes=computed(()=>confirmedCprPlanes(props.activeTab.viewportImages,getSliceViewport))
 
 const isViewportMaximized = computed(() => maximizedViewportKey.value != null)
 
@@ -511,6 +523,7 @@ watch(
   () => props.activeTab.key,
   () => {
     maximizedViewportKey.value = null
+    cprOpen.value = false
   }
 )
 
@@ -525,8 +538,12 @@ watch(
 </script>
 
 <template>
+  <div class="relative flex h-full min-h-0 w-full flex-col">
+  <div v-if="cprPlanes.length && !cprOpen" class="flex justify-end">
+    <button type="button" class="px-2 text-xs" aria-label="CPR" :title="isZh?'曲面重建':'Curved planar reformation'" @click="cprOpen=true">CPR</button>
+  </div>
   <div
-    class="grid h-full w-full gap-2"
+    class="grid min-h-0 w-full flex-1 gap-2"
     :class="isViewportMaximized ? 'grid-cols-1 grid-rows-1' : activeLayoutConfig.containerClass"
   >
     <ViewerCanvasStage
@@ -545,6 +562,7 @@ watch(
       :organ-series-id="activeTab.viewType === '4D' ? activeTab.fourDPhaseItems?.[activeTab.fourDPhaseIndex ?? 0]?.seriesId : activeTab.seriesId"
       :organ-mask-base="asMprViewportKey(item) ? activeTab.viewportMaskBases?.[asMprViewportKey(item)!] : null"
       :media-view-id="getItemMediaViewId(item)"
+      :export-view-id="asMprViewportKey(item) ? activeTab.viewportViewIds?.[asMprViewportKey(item)!] : getItemMediaViewId(item)"
       :render-revision="getItemMediaViewId(item) ? props.activeTab.imageUpdateRevisions?.[getItemMediaViewId(item) ?? ''] ?? null : null"
       :active-operation="props.activeOperation"
       :is-loading="isItemLoading(item)"
@@ -607,5 +625,7 @@ watch(
       @update-annotation-size="emit('updateAnnotationSize', $event)"
       @update-annotation-text="emit('updateAnnotationText', $event)"
     />
+  </div>
+  <CprWorkspace v-if="cprOpen" :key="activeTab.key" :planes="cprPlanes" :zh="isZh" :draft="cprDraft" @close="closeCpr"/>
   </div>
 </template>

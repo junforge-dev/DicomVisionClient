@@ -1,123 +1,50 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import type { ViewerMtfItem } from '../../../types/viewer'
+import { useQaNumberFormat } from '../../../composables/qa/useQaNumberFormat'
+import { computed, ref, watch } from 'vue'
+import MtfResponseChart from './MtfResponseChart.vue'
+import MtfSensitivityPanel from './MtfSensitivityPanel.vue'
+import type { MtfCommitPayload, ViewerMtfItem } from '../../../types/viewer'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
+import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
+import { presentMtf } from '../../../composables/qa/mtfPresentation'
 import DockInfoPopover from '../shell/DockInfoPopover.vue'
 
-const CHART_LEFT = 4
-const CHART_RIGHT = 98
-const CHART_TOP = 7
-const CHART_BOTTOM = 90
-const CHART_WIDTH = CHART_RIGHT - CHART_LEFT
-const CHART_HEIGHT = CHART_BOTTOM - CHART_TOP
+const formatNumber = useQaNumberFormat()
 
 const props = defineProps<{
   mtfItem: ViewerMtfItem | null
+  hideActions?: boolean
 }>()
 
 const emit = defineEmits<{
+  reanalyze: [payload: MtfCommitPayload]
   copy: []
   delete: []
 }>()
 
 const { locale, overlayCopy } = useUiLocale()
+function changeMethod(event: Event): void {
+  const method = (event.target as HTMLSelectElement).value
+  const item = props.mtfItem
+  if (!item?.sourceSopInstanceUid || (method !== 'direct_fft' && method !== 'legacy' && method !== 'tukey_fft' && method !== 'gaussian') ||
+      method === item.analysisMethod || item.status === 'calculating') return
+  emit('reanalyze', {
+    mtfId: item.mtfId, viewportKey: item.viewportKey, points: item.points,
+    sourceSliceIndex: item.sliceIndex, sourceSopInstanceUid: item.sourceSopInstanceUid, analysisMethod: method
+  })
+}
 const isZh = computed(() => locale.value === 'zh-CN')
-const metrics = computed(() => props.mtfItem?.metrics ?? null)
-const curve = computed(() => props.mtfItem?.curve ?? [])
+const {mtfFrequencyUnit,setMtfFrequencyUnit} = useUiPreferences()
+const showEquivalent=ref(false)
+watch(()=>props.mtfItem?.mtfId,()=>{showEquivalent.value=false})
+const hasDirections=computed(()=>Boolean(props.mtfItem?.curveW?.length || props.mtfItem?.curveH?.length))
+const fitted=computed(()=>props.mtfItem?.actualMethod==='gaussian')
+const model=computed(()=>showEquivalent.value && hasDirections.value && !fitted.value)
+const presented=computed(()=>presentMtf(props.mtfItem,model.value,mtfFrequencyUnit.value==='lp/cm'))
+const metrics = computed(() => presented.value?.metrics ?? null)
 const status = computed(() => props.mtfItem?.status ?? null)
 const isReady = computed(() => status.value === 'ready')
-const xAxisUnit = computed(() => metrics.value?.unit || 'lp/mm')
-const xAxisLabel = computed(() => `${isZh.value ? '空间频率' : 'Spatial Frequency'} (${xAxisUnit.value})`)
-const xMax = computed(() => {
-  const maximum = Math.max(...curve.value.map((point) => point.frequency).filter(Number.isFinite), 0)
-  return maximum > 0 ? maximum : 1
-})
-const yMax = computed(() => Math.max(...curve.value.map((point) => point.value), 1))
 const canUseSelectedMtf = computed(() => Boolean(props.mtfItem?.mtfId))
-
-function normalizeX(frequency: number): number {
-  return CHART_LEFT + (frequency / xMax.value) * CHART_WIDTH
-}
-
-function normalizeY(value: number): number {
-  return CHART_BOTTOM - (Math.max(0, value) / yMax.value) * CHART_HEIGHT
-}
-
-const chartPath = computed(() => {
-  if (!curve.value.length) {
-    return ''
-  }
-
-  return curve.value
-    .map((point, index) => {
-      const x = normalizeX(point.frequency)
-      const y = normalizeY(point.value)
-      return `${index === 0 ? 'M' : 'L'} ${x.toFixed(2)} ${y.toFixed(2)}`
-    })
-    .join(' ')
-})
-
-function findCurveY(targetFrequency: number | null | undefined): number | null {
-  if (targetFrequency == null || !curve.value.length) {
-    return null
-  }
-
-  const points = curve.value
-  if (targetFrequency <= points[0].frequency) {
-    return normalizeY(points[0].value)
-  }
-
-  for (let index = 1; index < points.length; index += 1) {
-    const previous = points[index - 1]
-    const current = points[index]
-    if (targetFrequency <= current.frequency) {
-      const delta = current.frequency - previous.frequency
-      const ratio = delta > 0 ? (targetFrequency - previous.frequency) / delta : 0
-      return normalizeY(previous.value + (current.value - previous.value) * ratio)
-    }
-  }
-
-  return normalizeY(points[points.length - 1].value)
-}
-
-const markerItems = computed(() => {
-  const candidates = [
-    {
-      key: 'mtf50',
-      label: 'MTF50',
-      frequency: metrics.value?.mtf50 ?? null,
-      color: 'var(--theme-accent-warm)',
-      softColor: 'color-mix(in srgb, var(--theme-accent-warm) 16%, transparent)'
-    },
-    {
-      key: 'mtf10',
-      label: 'MTF10',
-      frequency: metrics.value?.mtf10 ?? null,
-      color: 'var(--theme-status-danger)',
-      softColor: 'color-mix(in srgb, var(--theme-status-danger) 14%, transparent)'
-    }
-  ]
-
-  return candidates
-    .map((item) => {
-      if (item.frequency == null) {
-        return null
-      }
-
-      const x = normalizeX(item.frequency)
-      const y = findCurveY(item.frequency)
-      if (y == null) {
-        return null
-      }
-
-      return {
-        ...item,
-        x,
-        y
-      }
-    })
-    .filter((item): item is NonNullable<typeof item> => item != null)
-})
 
 const metricPresentation = computed(() => {
   const currentMetrics = metrics.value
@@ -126,16 +53,16 @@ const metricPresentation = computed(() => {
   }
 
   const frequencyUnit = currentMetrics.unit || 'lp/mm'
-  const fwhmUnit = frequencyUnit === 'lp/mm' ? 'mm' : 'px'
+  const fwhmUnit = frequencyUnit === 'lp/mm' || frequencyUnit === 'lp/cm' ? 'mm' : 'px'
 
   const warningCodes = new Set((props.mtfItem?.qualityWarnings ?? []).map((warning) => warning.code))
   const unavailable = isZh.value ? '不可测' : 'Not measurable'
   const formatFrequency = (value: number | null | undefined, nyquist: number | null | undefined, warningCode: string) => {
     if (value != null) {
-      return `${value.toFixed(3)} ${frequencyUnit}`
+      return `${formatNumber(value, 3)} ${frequencyUnit}`
     }
-    if (nyquist != null && warningCodes.has(warningCode)) {
-      return `> ${nyquist.toFixed(3)} ${frequencyUnit}`
+    if (!model.value && nyquist != null && warningCodes.has(warningCode)) {
+      return `> ${formatNumber(nyquist, 3)} ${frequencyUnit}`
     }
     return unavailable
   }
@@ -153,20 +80,22 @@ const metricPresentation = computed(() => {
     ],
     directional: [
       {
-        label: 'MTF50',
+        label: fitted.value ? (isZh.value?'拟合 MTF50':'Fitted MTF50') : model.value ? (isZh.value?'等效 MTF50':'Equivalent MTF50') : 'MTF50',
         w: formatFrequency(currentMetrics.mtf50W, currentMetrics.nyquistW, 'mtf50-w-beyond-nyquist'),
         h: formatFrequency(currentMetrics.mtf50H, currentMetrics.nyquistH, 'mtf50-h-beyond-nyquist')
       },
       {
-        label: 'MTF10',
+        label: fitted.value ? (isZh.value?'拟合 MTF10':'Fitted MTF10') : model.value ? (isZh.value?'实测 MTF10':'Measured MTF10') : 'MTF10',
         w: formatFrequency(currentMetrics.mtf10W, currentMetrics.nyquistW, 'mtf10-w-beyond-nyquist'),
         h: formatFrequency(currentMetrics.mtf10H, currentMetrics.nyquistH, 'mtf10-h-beyond-nyquist')
       },
       {
-        label: 'FWHM',
-        w: currentMetrics.fwhmW != null ? `${currentMetrics.fwhmW.toFixed(3)} ${fwhmUnit}` : unavailable,
-        h: currentMetrics.fwhmH != null ? `${currentMetrics.fwhmH.toFixed(3)} ${fwhmUnit}` : unavailable
-      }
+        label: fitted.value ? (isZh.value?'拟合 FWHM':'Fitted FWHM') : model.value ? (isZh.value?'实测 FWHM':'Measured FWHM') : 'FWHM',
+        w: currentMetrics.fwhmW != null ? `${formatNumber(currentMetrics.fwhmW, 3)} ${fwhmUnit}` : unavailable,
+        h: currentMetrics.fwhmH != null ? `${formatNumber(currentMetrics.fwhmH, 3)} ${fwhmUnit}` : unavailable
+      },
+      ...(fitted.value && currentMetrics.fitQuality ? [{label:'R²',w:formatNumber(currentMetrics.fitQuality[0], 3),
+        h:formatNumber(currentMetrics.fitQuality[1], 3)}] : [])
     ]
   }
 })
@@ -184,13 +113,27 @@ const directionalAssessment = computed(() => {
   }
 
   return isZh.value
-    ? `W/H 方向的 MTF50 相差 ${ratio.toFixed(1)} 倍，请检查点源是否完整、近似圆形且 ROI 四周留有背景。`
-    : `W/H MTF50 differs by ${ratio.toFixed(1)}x. Check that the point source is complete, approximately round, and surrounded by background.`
+    ? `W/H 方向的 MTF50 相差 ${formatNumber(ratio, 1)} 倍，请检查点源是否完整、近似圆形且 ROI 四周留有背景。`
+    : `W/H MTF50 differs by ${formatNumber(ratio, 1)}x. Check that the point source is complete, approximately round, and surrounded by background.`
 })
 
 const warningRows = computed(() => {
   const translations: Record<string, string> = {
-    'source-size-uncorrected': '未进行有限点源尺寸修正，结果为实测点源 MTF。',
+    'gaussian-poor-fit-w':'列向高斯拟合度较低，请核对 R²。',
+    'gaussian-poor-fit-h':'行向高斯拟合度较低，请核对 R²。',
+    'gaussian-fallback-w':'列向主峰附近有负旁瓣，两个方向均改用 Tukey 加权 FFT。',
+    'gaussian-fallback-h':'行向主峰附近有负旁瓣，两个方向均改用 Tukey 加权 FFT。',
+    'gaussian-negative-w':'列向剖面的负信号不能由高斯模型表示。',
+    'gaussian-negative-h':'行向剖面的负信号不能由高斯模型表示。',
+    'tukey-expanded':'已从原切片扩展背景取样，点源位置不变。',
+    'tukey-neighbor':'积分窗内可能包含另一处明显响应，请检查相邻点源。',
+    'tukey-taper-signal':'积分窗的衰减区仍有明显响应。',
+    'profile-edge-w': 'W 向剖面端点信号超过峰值的 5%，请检查选框是否完整覆盖点源。',
+    'profile-edge-h': 'H 向剖面端点信号超过峰值的 5%，请检查选框是否完整覆盖点源。',
+    'profile-baseline-w': 'W 向基线校正幅度超过校正后峰值的 10%。',
+    'profile-baseline-h': 'H 向基线校正幅度超过校正后峰值的 10%。',
+    'multiple-threshold-crossings': '曲线多次向下穿过同一阈值；MTF50/10 取首次向下穿越的频率。',
+    'source-size-uncorrected': '未进行有限点源尺寸修正。',
     'roi-auto-expanded': '所选 ROI 小于 9 × 9 像素，分析时已围绕其中心自动补足最小范围。',
     'unstable-dc-fallback': '有符号点扩散函数的零频响应不稳定，已使用峰值连通的正信号分量完成低置信度计算。',
     'roi-small': 'ROI 小于 21 × 21 像素，频率估计可能不稳定。',
@@ -258,6 +201,15 @@ const readingGuideText = computed(() => [
 <template>
   <div class="mtf-curve-panel-content">
     <div class="mtf-curve-panel-content__scroll">
+      <label v-if="mtfItem?.analysisMethod && mtfItem.sourceSopInstanceUid" class="mtf-method">
+        {{ isZh ? '点源分析方法' : 'Point-source method' }}
+        <select :value="mtfItem.analysisMethod" :disabled="mtfItem.status === 'calculating'" @change="changeMethod">
+          <option value="direct_fft">{{ isZh ? '直接 FFT' : 'Direct FFT' }}</option>
+          <option value="tukey_fft">{{ isZh ? 'Tukey 加权 FFT' : 'Tukey-weighted FFT' }}</option>
+          <option value="gaussian">{{ isZh ? '高斯 LSF 拟合' : 'Gaussian LSF fit' }}</option>
+          <option value="legacy">{{ isZh ? '拟合平面（原方法）' : 'Fitted plane (legacy)' }}</option>
+        </select>
+      </label>
       <section v-if="status === 'calculating'" class="mtf-curve-panel-content__state" aria-live="polite">
         <span class="mtf-curve-panel-content__spinner" aria-hidden="true" />
         <div>
@@ -274,76 +226,37 @@ const readingGuideText = computed(() => [
       </section>
 
       <section v-if="isReady" class="mtf-curve-panel-content__card">
-        <div class="mtf-curve-panel-content__section-header">
-          <div class="mtf-curve-panel-content__eyebrow">{{ overlayCopy.curvePlot }}</div>
-          <div class="mtf-curve-panel-content__legend">
-            <div
-              v-for="marker in markerItems"
-              :key="`${marker.key}-legend`"
-              class="mtf-curve-panel-content__legend-item"
-              :style="{ backgroundColor: marker.softColor }"
-            >
-              <span class="mtf-curve-panel-content__legend-dot" :style="{ backgroundColor: marker.color }" />
-              <span>{{ marker.label }}</span>
-            </div>
-          </div>
+        <p v-if="mtfItem?.analysisMethod==='gaussian' && mtfItem.actualMethod==='tukey_fft'" role="status">
+          {{isZh?'检测到负旁瓣，实际方法：Tukey 加权 FFT。':'Negative sidelobe detected. Actual method: Tukey-weighted FFT.'}}
+        </p>
+        <div class="mtf-presentation">
+          <label v-if="hasDirections && !fitted"><input v-model="showEquivalent" type="checkbox" />{{isZh?'高斯等效（基于 MTF10）':'Gaussian equivalent (from MTF10)'}}</label>
+          <label v-if="mtfItem?.metrics?.unit==='lp/mm'">{{isZh?'频率单位':'Frequency unit'}}
+            <select :value="mtfFrequencyUnit" @change="setMtfFrequencyUnit(($event.target as HTMLSelectElement).value==='lp/cm'?'lp/cm':'lp/mm')">
+              <option>lp/mm</option><option>lp/cm</option>
+            </select>
+          </label>
         </div>
-
-        <div class="mtf-curve-panel-content__chart">
-          <svg viewBox="0 0 100 100" class="mtf-curve-panel-content__svg">
-            <defs>
-              <linearGradient id="mtf-result-area-fill" x1="0%" x2="0%" y1="0%" y2="100%">
-                <stop offset="0%" stop-color="var(--theme-accent)" stop-opacity="0.22" />
-                <stop offset="100%" stop-color="var(--theme-accent)" stop-opacity="0" />
-              </linearGradient>
-            </defs>
-
-            <line :x1="CHART_LEFT" :y1="CHART_BOTTOM" :x2="CHART_RIGHT" :y2="CHART_BOTTOM" class="mtf-curve-panel-content__axis" />
-            <line :x1="CHART_LEFT" :y1="CHART_BOTTOM" :x2="CHART_LEFT" :y2="CHART_TOP" class="mtf-curve-panel-content__axis" />
-            <line :x1="CHART_LEFT" :y1="normalizeY(0.5)" :x2="CHART_RIGHT" :y2="normalizeY(0.5)" class="mtf-curve-panel-content__grid-line" />
-            <line :x1="CHART_LEFT" :y1="CHART_TOP" :x2="CHART_RIGHT" :y2="CHART_TOP" class="mtf-curve-panel-content__grid-line" />
-            <line x1="54" :y1="CHART_TOP" x2="54" :y2="CHART_BOTTOM" class="mtf-curve-panel-content__grid-line" />
-
-            <text x="0.8" :y="CHART_BOTTOM + 3.8" class="mtf-curve-panel-content__tick">0</text>
-            <text x="0.4" :y="normalizeY(0.5) + 1.8" class="mtf-curve-panel-content__tick">0.5</text>
-            <text x="0.4" :y="CHART_TOP + 2.8" class="mtf-curve-panel-content__tick">{{ yMax.toFixed(1) }}</text>
-            <text :x="CHART_LEFT" y="96.8" class="mtf-curve-panel-content__tick">0</text>
-            <text :x="CHART_RIGHT" y="96.8" text-anchor="end" class="mtf-curve-panel-content__tick">{{ xMax.toFixed(3) }}</text>
-            <text x="0.8" y="5.2" class="mtf-curve-panel-content__axis-label">MTF</text>
-            <text x="60" y="99" class="mtf-curve-panel-content__axis-label">{{ xAxisLabel }}</text>
-
-            <path
-              v-if="chartPath"
-              :d="`${chartPath} L ${CHART_RIGHT} ${CHART_BOTTOM} L ${CHART_LEFT} ${CHART_BOTTOM} Z`"
-              fill="url(#mtf-result-area-fill)"
-              stroke="none"
-            />
-            <path
-              v-if="chartPath"
-              :d="chartPath"
-              fill="none"
-              class="mtf-curve-panel-content__curve"
-            />
-
-            <g v-for="marker in markerItems" :key="marker.key">
-              <line :x1="marker.x" :y1="CHART_BOTTOM" :x2="marker.x" :y2="marker.y" class="mtf-curve-panel-content__marker-line" :style="{ stroke: marker.color }" />
-              <line :x1="CHART_LEFT" :y1="marker.y" :x2="marker.x" :y2="marker.y" class="mtf-curve-panel-content__marker-line" :style="{ stroke: marker.color }" />
-              <circle :cx="marker.x" :cy="marker.y" r="2.15" :style="{ fill: marker.color }" />
-            </g>
-          </svg>
-        </div>
+        <MtfResponseChart v-if="!model || presented?.curveW?.length || presented?.curveH?.length" :item="presented" :model="model" />
+        <p v-if="model && (!presented?.curveW?.length || !presented?.curveH?.length)" role="status">
+          {{isZh?'缺少有效实测 MTF10 的方向不生成等效曲线。':'No equivalent curve for a direction without a valid measured MTF10.'}}
+        </p>
       </section>
 
       <section v-if="isReady && metricPresentation" class="mtf-curve-panel-content__card mtf-curve-panel-content__card--metrics">
+        <MtfSensitivityPanel v-if="mtfItem?.actualMethod==='tukey_fft' && mtfItem.sourceSopInstanceUid" :item="mtfItem"
+          :zh="isZh" :equivalent="model" :unit="metrics?.unit || 'lp/pixel'"
+          @run="emit('reanalyze',{mtfId:mtfItem.mtfId,viewportKey:mtfItem.viewportKey,points:mtfItem.points,sourceSliceIndex:mtfItem.sliceIndex,
+            sourceSopInstanceUid:mtfItem.sourceSopInstanceUid,analysisMethod:mtfItem.analysisMethod,checkStability:true})"/>
         <div class="mtf-curve-panel-content__section-header">
           <div class="mtf-curve-panel-content__eyebrow">{{ overlayCopy.keyMetrics }}</div>
-          <div class="mtf-curve-panel-content__guide-heading">
+          <div v-if="!model && !fitted" class="mtf-curve-panel-content__guide-heading">
             <span>{{ overlayCopy.readingGuide }}</span>
             <DockInfoPopover :text="readingGuideText" />
           </div>
         </div>
 
-        <div class="mtf-curve-panel-content__radial" :aria-label="isZh ? '径向指标' : 'Radial metrics'">
+        <div v-if="!model && !fitted" class="mtf-curve-panel-content__radial" :aria-label="isZh ? '径向指标' : 'Radial metrics'">
           <div
             v-for="row in metricPresentation.radial"
             :key="row.label"
@@ -372,23 +285,30 @@ const readingGuideText = computed(() => [
           </div>
         </div>
 
-        <p v-if="directionalAssessment" class="mtf-curve-panel-content__direction-warning" role="status">
+        <p v-if="!model && directionalAssessment" class="mtf-curve-panel-content__direction-warning" role="status">
           {{ directionalAssessment }}
         </p>
       </section>
 
       <details v-if="isReady && warningRows.length" class="mtf-curve-panel-content__warnings">
         <summary>
-          <span>{{ isZh ? '质量提示' : 'Quality Notes' }}</span>
+          <span>{{ model ? (isZh?'实测质量提示':'Measured quality notes') : (isZh ? '质量提示' : 'Quality Notes') }}</span>
           <strong>{{ warningRows.length }}</strong>
         </summary>
         <ul>
           <li v-for="warning in warningRows" :key="warning.code">{{ warning.message }}</li>
+          <template v-if="metrics?.sampling">
+            <li v-for="[label,size] in [
+              [isZh?'积分范围':'Integration size',metrics.sampling.integrationSize],
+              [isZh?'背景内界':'Background inner size',metrics.sampling.backgroundInnerSize],
+              [isZh?'背景外界':'Background outer size',metrics.sampling.backgroundOuterSize]
+            ] as const" :key="label">{{label}}: {{size.map(v=>formatNumber(v, 2)).join(' × ')}} {{metrics.unit==='lp/pixel'?'px':'mm'}}</li>
+          </template>
         </ul>
       </details>
     </div>
 
-    <div class="mtf-curve-panel-content__actions">
+    <div v-if="!hideActions" class="mtf-curve-panel-content__actions">
       <button
         type="button"
         class="mtf-curve-panel-content__action-button"
@@ -410,6 +330,11 @@ const readingGuideText = computed(() => [
 </template>
 
 <style scoped>
+.mtf-presentation,.mtf-presentation label {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.mtf-presentation {justify-content:space-between;margin-bottom:6px;font-size:12px}
+.mtf-presentation select {appearance:auto;color:var(--theme-text-primary);background:var(--theme-surface-panel-strong-solid)}
+.mtf-method { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; }
+.mtf-method select { appearance: auto; color: var(--theme-text-primary); background: var(--theme-surface-panel-strong-solid); border: 1px solid var(--theme-border-soft); padding: 5px; }
 .mtf-curve-panel-content {
   display: flex;
   width: 100%;
@@ -554,81 +479,6 @@ const readingGuideText = computed(() => [
   font-weight: 800;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-}
-
-.mtf-curve-panel-content__legend {
-  display: flex;
-  flex: 0 0 auto;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 5px;
-}
-
-.mtf-curve-panel-content__legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 1px solid color-mix(in srgb, var(--theme-border-soft) 70%, transparent);
-  border-radius: 999px;
-  padding: 3px 7px;
-  color: var(--theme-text-secondary);
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.mtf-curve-panel-content__legend-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-}
-
-.mtf-curve-panel-content__chart {
-  margin-top: 10px;
-  overflow: hidden;
-  border: 0;
-  border-radius: 0;
-  background: color-mix(in srgb, var(--theme-surface-panel-strong-solid) 88%, transparent);
-  padding: 0;
-}
-
-.mtf-curve-panel-content__svg {
-  display: block;
-  width: 100%;
-  height: clamp(158px, 22vh, 208px);
-}
-
-.mtf-curve-panel-content__axis {
-  stroke: color-mix(in srgb, var(--theme-text-muted) 40%, transparent);
-  stroke-width: 0.8;
-}
-
-.mtf-curve-panel-content__grid-line {
-  stroke: color-mix(in srgb, var(--theme-accent) 14%, transparent);
-  stroke-width: 0.6;
-  stroke-dasharray: 2 2;
-}
-
-.mtf-curve-panel-content__tick,
-.mtf-curve-panel-content__axis-label {
-  fill: color-mix(in srgb, var(--theme-text-secondary) 84%, transparent);
-  font-size: 4.1px;
-  font-weight: 700;
-}
-
-.mtf-curve-panel-content__axis-label {
-  fill: color-mix(in srgb, var(--theme-text-secondary) 74%, transparent);
-}
-
-.mtf-curve-panel-content__curve {
-  stroke: var(--theme-accent);
-  stroke-width: 2.15;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
-.mtf-curve-panel-content__marker-line {
-  stroke-width: 0.9;
-  stroke-dasharray: 2 2;
 }
 
 .mtf-curve-panel-content__card--metrics {

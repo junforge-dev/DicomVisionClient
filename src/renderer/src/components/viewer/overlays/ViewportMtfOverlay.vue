@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import AppIcon from '../../AppIcon.vue'
+import type { MtfPlane } from '@shared/generated/backendApi'
+import { project2 } from '../../../rendering/slice/geometry'
 import type { DraftMeasurementMode, MeasurementDraftPoint, ViewerMtfItem } from '../../../types/viewer'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
 import {
@@ -17,6 +19,7 @@ interface RenderedMtfItem {
   mtfId: string | null
   rect: OverlayRectBounds
   handlePoints: OverlayScreenPoint[]
+  vertices?: string
   mode: MtfRenderMode
 }
 
@@ -38,7 +41,8 @@ const props = withDefaults(
       height: number
     }
     mtfDraftMode?: DraftMeasurementMode | null
-    mtfDraft?: { mtfId?: string; points: MeasurementDraftPoint[] } | null
+    mtfDraft?: { mtfId?: string; points: MeasurementDraftPoint[]; sourceSopInstanceUid?: string; sourceSliceIndex?: number | null } | null
+    mtfPlane?: MtfPlane | null
     mtfItems?: ViewerMtfItem[]
     selectedMtfId?: string | null
   }>(),
@@ -62,18 +66,38 @@ function buildRenderedMtfItem(
   key: string,
   points: MeasurementDraftPoint[],
   mode: MtfRenderMode,
-  source?: ViewerMtfItem | null
+  source?: ViewerMtfItem | null,
+  sourceUid = source?.sourceSopInstanceUid,
+  sourceIndex = source?.sliceIndex
 ): RenderedMtfItem | null {
   const rect = getOverlayRectBounds(props.imageFrame, points)
   if (!rect) {
     return null
   }
 
+  let bounds = rect
+  let handles = getOverlayHandlePointsFromRectBounds(rect)
+  let vertices: string | undefined
+  if (sourceUid) {
+    const plane = props.mtfPlane
+    if (plane?.sopInstanceUid !== sourceUid || plane.sliceIndex !== sourceIndex) return null
+    const [a,b] = points
+    const xs = [a.x,b.x].sort((l,r)=>l-r), ys = [a.y,b.y].sort((l,r)=>l-r)
+    handles = [[xs[0],ys[0]],[xs[1],ys[0]],[xs[1],ys[1]],[xs[0],ys[1]]].map(([u,v]) => {
+      const [x,y] = project2(plane.matrix,[u,v])
+      return {x:props.imageFrame.left+x*props.imageFrame.width,y:props.imageFrame.top+y*props.imageFrame.height}
+    })
+    const xx = handles.map(p=>p.x), yy = handles.map(p=>p.y)
+    const left = Math.min(...xx), top = Math.min(...yy)
+    bounds = {left,top,width:Math.max(...xx)-left,height:Math.max(...yy)-top}
+    vertices = handles.map(p=>p.x+','+p.y).join(' ')
+  }
   return {
     key,
     mtfId: source?.mtfId ?? (key === 'draft' ? props.mtfDraft?.mtfId ?? null : key),
-    rect,
-    handlePoints: getOverlayHandlePointsFromRectBounds(rect),
+    rect:bounds,
+    handlePoints:handles,
+    vertices,
     mode
   }
 }
@@ -123,7 +147,8 @@ const renderedDraftItem = computed(() => {
   const sourceItem =
     props.mtfDraft.mtfId != null ? props.mtfItems.find((item) => item.mtfId === props.mtfDraft?.mtfId) ?? null : null
 
-  return buildRenderedMtfItem('draft', props.mtfDraft.points, toMtfRenderMode(props.mtfDraftMode), sourceItem)
+  return buildRenderedMtfItem('draft', props.mtfDraft.points, toMtfRenderMode(props.mtfDraftMode), sourceItem,
+    props.mtfDraft.sourceSopInstanceUid, props.mtfDraft.sourceSliceIndex)
 })
 
 const allRenderedItems = computed(() =>
@@ -198,7 +223,13 @@ function getShapeFill(item: RenderedMtfItem): string {
   >
     <svg class="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true" shape-rendering="geometricPrecision">
       <g v-for="item in allRenderedItems" :key="item.key">
-        <rect
+        <template v-if="item.vertices">
+          <polygon :points="item.vertices" :fill="getShapeFill(item)" :stroke="getOuterStroke(item)" stroke-width="5"
+            stroke-linejoin="round" :stroke-dasharray="getOuterStrokeDasharray(item)" />
+          <polygon :points="item.vertices" :data-mtf-region="item.mtfId ?? 'draft'" fill="none" :stroke="getInnerStroke(item)"
+            stroke-width="2.5" stroke-linejoin="round" :stroke-dasharray="getInnerStrokeDasharray(item)" />
+        </template>
+        <rect v-if="!item.vertices"
           :x="item.rect.left"
           :y="item.rect.top"
           :width="item.rect.width"
@@ -209,7 +240,7 @@ function getShapeFill(item: RenderedMtfItem): string {
           stroke-linejoin="round"
           :stroke-dasharray="getOuterStrokeDasharray(item)"
         />
-        <rect
+        <rect v-if="!item.vertices"
           :x="item.rect.left"
           :y="item.rect.top"
           :width="item.rect.width"

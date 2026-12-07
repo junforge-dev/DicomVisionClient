@@ -9,10 +9,11 @@ const serverRoot = resolve(
 )
 const sampleDicomPath = resolve(clientRoot, 'test-results/e2e-dicom-series')
 const prepareDicomFixtureScript = resolve(clientRoot, 'e2e/prepare-dicom-fixture.mjs')
-const e2eBackendPort = 18080
+const e2eBackendPort = Number(process.env.DICOM_VISION_E2E_BACKEND_PORT ?? 18080)
 const e2eWebPort = 14173
 const e2eBackendOrigin = `http://127.0.0.1:${e2eBackendPort}`
 const e2eWebOrigin = `http://127.0.0.1:${e2eWebPort}`
+const radiomicsToken = process.env.DICOMVISION_E2E_RADIOMICS_TOKEN
 
 export default defineConfig({
   testDir: './e2e',
@@ -40,11 +41,13 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: `"${process.execPath}" "${prepareDicomFixtureScript}" && "${resolve(serverRoot, '.venv/bin/python')}" -m uvicorn app.main:app --host 127.0.0.1 --port ${e2eBackendPort} --lifespan off`,
+      command: `"${process.execPath}" "${prepareDicomFixtureScript}" && "${resolve(serverRoot, '.venv/bin/python')}" -m uvicorn app.main:app --host 127.0.0.1 --port ${e2eBackendPort} --lifespan ${radiomicsToken ? 'on' : 'off'}`,
       cwd: serverRoot,
       env: {
         ...process.env,
         LOG_LEVEL: 'WARNING',
+        ...(radiomicsToken ? { APP_PORT: String(e2eBackendPort), LOCAL_AI_CAPABILITY: radiomicsToken,
+          LOCAL_AI_ALLOWED_ORIGINS: JSON.stringify([e2eWebOrigin]) } : {}),
         VTK_RENDER_PROCESS_ENABLED: 'false',
         WEB_SAMPLE_DICOM_PATH: sampleDicomPath
       },

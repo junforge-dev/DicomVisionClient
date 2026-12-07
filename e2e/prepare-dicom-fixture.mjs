@@ -16,6 +16,7 @@ await mkdir(dirname(targetDirectory), { recursive: true })
 if (process.env.VITE_CLIENT_SLICE_RENDERING === '1') {
   execFileSync(resolve(serverRoot, '.venv/bin/python'), [resolve(clientRoot, 'e2e/prepare-numeric-fixture.py'), targetDirectory], { cwd: serverRoot, stdio: 'inherit' })
 } else {
+  execFileSync(resolve(serverRoot, '.venv/bin/python'), [resolve(clientRoot, 'e2e/prepare-numeric-fixture.py'), targetDirectory, '--qa-only'], { cwd: serverRoot, stdio: 'inherit' })
   await cp(sourceDirectory, targetDirectory, { recursive: true })
   const mprTarget = resolve(clientRoot, 'test-results/e2e-mpr-series')
   await rm(mprTarget, { recursive: true, force: true })

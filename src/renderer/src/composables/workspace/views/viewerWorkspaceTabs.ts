@@ -817,13 +817,17 @@ export function buildTabTitle(series: FolderSeriesItem | null, viewType: ViewTyp
   return `${getSeriesDisplayName(series, fallbackSeriesId)} · ${getViewTypeDisplayLabel(viewType)}`
 }
 
-export function createTab(series: FolderSeriesItem, viewType: ViewType): ViewerTabItem {
+export function createTab(series: FolderSeriesItem & { seriesNumber?: string | number | null }, viewType: ViewType): ViewerTabItem {
   const seriesTitle = getSeriesDisplayName(series, series.seriesId)
+  const number = String(series.seriesNumber ?? '').trim()
+  const description = series.seriesDescription?.trim()
 
   return {
     key: createTabKey(series.seriesId, viewType),
     seriesId: series.seriesId,
     seriesModality: series.modality,
+    seriesInstanceUid: series.seriesInstanceUid,
+    seriesDetail: [number && `#${number}`, description !== seriesTitle && description].filter(Boolean).join(' '),
     seriesTitle,
     title: `${seriesTitle} · ${getViewTypeDisplayLabel(viewType)}`,
     viewType,

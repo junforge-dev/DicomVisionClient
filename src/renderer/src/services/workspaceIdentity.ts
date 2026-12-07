@@ -1,5 +1,9 @@
 export const WORKSPACE_HEADER = 'X-DicomVision-Workspace-Id'
 
+export function pinWorkspaceRequest(owner: {origin:string;workspace:string}, signal?:AbortSignal) {
+  return {baseURL:owner.origin+'/api/v1',headers:{[WORKSPACE_HEADER]:owner.workspace},signal}
+}
+
 const WORKSPACE_STORAGE_KEY = 'dicomVision.workspaceId'
 const WORKSPACE_BROADCAST_CHANNEL = 'dicomvision-workspace-presence'
 

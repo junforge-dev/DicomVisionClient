@@ -3,8 +3,12 @@ import { nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SidebarSeriesList from './SidebarSeriesList.vue'
 import type { FolderSeriesItem } from '../../types/viewer'
+import { postDicomDeidentifyJob, getDicomDeidentifyJobArtifact } from '../../services/typedApi'
+import { getDicomJobProgress, waitForDicomJob } from '../../composables/workspace/tasks/dicomJobTask'
+import { saveBinaryFile } from '../../platform/exporting'
 
 const postApiMock = vi.hoisted(() => vi.fn())
+const copySettings = vi.hoisted(() => ({ locale: 'en-US', fields: [] as string[], directory: '' }))
 const dispatchWorkspaceStatusToastMock = vi.hoisted(() => vi.fn())
 const resolveBackendErrorDetailMock = vi.hoisted(() => vi.fn())
 const clearSeriesStarsMock = vi.hoisted(() => vi.fn())
@@ -101,12 +105,12 @@ vi.mock('../../composables/ui/useUiPreferences', async () => {
   return {
     useUiPreferences: () => ({
       dicomDeidentifyPreference: ref({
-        selectedFieldKeys: [],
+        selectedFieldKeys: copySettings.fields,
         replacementPrefix: 'anon'
       }),
       exportPreference: ref({
-        locationMode: 'default',
-        desktopDirectory: ''
+        locationMode: copySettings.directory ? 'custom' : 'default',
+        desktopDirectory: copySettings.directory
       })
     })
   }
@@ -116,7 +120,7 @@ vi.mock('../../composables/ui/useUiLocale', async () => {
   const { computed, ref } = await import('vue')
   return {
     useUiLocale: () => ({
-      locale: ref('en-US'),
+      locale: ref(copySettings.locale),
       t: (key: string) =>
         ({
           deleteSeries: 'Remove series from list',
@@ -242,6 +246,7 @@ async function openCompatibilityAction(wrapper: ReturnType<typeof mountSidebar>)
 }
 
 afterEach(() => {
+  Object.assign(copySettings, { locale: 'en-US', fields: [], directory: '' })
   delete (window as Window & { viewerApi?: unknown }).viewerApi
   vi.clearAllMocks()
   getStarredSliceIndexesMock.mockImplementation(() => [])
@@ -249,6 +254,47 @@ afterEach(() => {
   getStarredSliceCountMock.mockImplementation(() => 0)
   updateSliceStarLabelMock.mockReset()
   resolveBackendErrorDetailMock.mockReset()
+})
+
+describe('DICOM metadata copy action', () => {
+  it.each(['zh-CN', 'en-US'])('shows the pixel and sharing limitations before a one-field export (%s)', async locale => {
+    Object.assign(copySettings, { locale, fields: ['datesAndTimes'] })
+    const wrapper = mountSidebar()
+    try {
+      await wrapper.get('.series-card-stub').trigger('contextmenu')
+      const action = wrapper.get('[data-testid=series-context-deidentify]')
+      expect(action.attributes('disabled')).toBeUndefined()
+      expect(action.text()).toContain(locale === 'en-US' ? 'Only selected metadata fields' : '仅处理选中的元数据字段')
+      expect(action.text()).toContain(locale === 'en-US' ? 'including embedded text' : '包括嵌入的文字')
+      expect(action.text()).toContain(locale === 'en-US' ? 'not an anonymous sharing mode' : '不是匿名分享模式')
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['default', 'custom', 'download'])('finishes the one-field job without using a series-derived destination (%s)', async mode => {
+    const base = mode === 'custom' ? '/chosen/by-user' : '/default-export'
+    Object.assign(copySettings, { fields: ['datesAndTimes'], directory: mode === 'custom' ? base : '' })
+    if (mode !== 'download') Object.defineProperty(window, 'viewerApi', { configurable: true,
+      value: { saveExportFile: vi.fn(), getDefaultExportDirectory: async () => base } })
+    const job = { jobId: 'job', status: 'succeeded' as const, createdAt: '', statusUrl: '' }
+    vi.mocked(postDicomDeidentifyJob).mockResolvedValue(job)
+    vi.mocked(waitForDicomJob).mockResolvedValue(job)
+    vi.mocked(getDicomJobProgress).mockReturnValue({ label: '1/1', processed: 1, total: 1, percent: 100, isPackaging: false })
+    const fileName = 'instance-00001.dcm'
+    vi.mocked(getDicomDeidentifyJobArtifact).mockResolvedValue({ artifactKind: 'dicom', data: Uint8Array.of(42),
+      fileName, mediaType: 'application/dicom', modifiedCount: 1, seriesFolder: '' })
+    vi.mocked(saveBinaryFile).mockResolvedValue({ mode: 'download', locationDescription: null })
+    const wrapper = mountSidebar([createSeries({ seriesId: 'identifying-series-id' })])
+    try {
+      await wrapper.get('.series-card-stub').trigger('contextmenu')
+      await wrapper.get('[data-testid=series-context-deidentify]').trigger('click')
+      await flushPromises()
+      expect(postDicomDeidentifyJob).toHaveBeenCalledWith({ seriesId: 'identifying-series-id', replacementPrefix: 'anon', fieldKeys: ['datesAndTimes'] })
+      expect(saveBinaryFile).toHaveBeenCalledWith(expect.objectContaining({ fileName, data: Uint8Array.of(42),
+        preference: expect.objectContaining(mode === 'download' ? { locationMode: 'default' } : { desktopDirectory: base + '/dicom-metadata-copy' }) }))
+      expect(dispatchWorkspaceStatusToastMock).toHaveBeenCalledWith(expect.stringContaining('DICOM'), 'success',
+        expect.objectContaining({ detail: 'Browser download started: ' + fileName }))
+    } finally { wrapper.unmount() }
+  })
 })
 
 describe('SidebarSeriesList compatibility check', () => {

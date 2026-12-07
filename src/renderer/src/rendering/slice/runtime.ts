@@ -1,13 +1,19 @@
+import { watch } from 'vue'
+import { useUiPreferences } from '../../composables/ui/useUiPreferences'
 import type { ViewOperationPayload } from '../../services/socket'
-import type { CornerInfo, ViewHoverResponse, ViewImageResponse } from '../../types/viewer'
+import type { StackWorkspaceDisplay } from '../workspace/workspaceDocument'
+import { PSEUDOCOLOR_PRESET_OPTIONS } from '../../constants/pseudocolor'
+import type { CornerInfo, MeasurementDraftPoint, ViewHoverResponse, ViewImageResponse } from '../../types/viewer'
 import { mergeMprSegmentationPreviewConfig, normalizeMprSegmentationConfig } from '../../types/viewer'
 import { decodeHttpSlice, decodeSlice, type Point3, type SliceFrame, type SliceHeader, type SliceGeometry } from './protocol'
 import { api } from '../../services/api'
+import { mtfEdgeMatrix } from '../../composables/workspace/core/mtfAnalysisState'
 import { LatestSliceQueue, SliceCache } from './cache'
 import { localCrosshair, localOrientation, localScaleBar } from './overlays'
 import { initialDisplay, type LayerDisplay, type SliceDisplay } from './display'
 import { clearSliceRendererCache } from './renderer'
-import { applyNumericMeasurement, clearNumericMeasurements, numericMeasurementOverlays, onMeasurementStorageError } from './measurements'
+import { applyNumericMeasurement, cancelNumericMeasurementDraft, clearNumericMeasurements, editNumericStackMeasurement, hasStackWorkspaceMeasurements,
+  numericMeasurementOverlays, onMeasurementStorageError, republishNumericMeasurementDraft, type StackMeasurementEdit } from './measurements'
 import { defaultTransform, displayMatrix, invertDisplay, project2, retainPhysicalScale, roundTiesToEven, screenToPatient, type Affine2 } from './geometry'
 
 // Remains opt-in until every legacy measurement/export entry point is migrated.
@@ -24,6 +30,7 @@ export interface SliceViewport {
   renderRevision?: number
 }
 const viewports = new Map<string, SliceViewport>()
+const measurementDrafts = new Set<string>()
 const listeners = new Set<(view: SliceViewport) => void>()
 const sliceErrors = new Set<(error: { viewId: string; message: string }) => void>()
 onMeasurementStorageError((viewId, message) => sliceErrors.forEach(listener => listener({ viewId, message })))
@@ -57,6 +64,51 @@ function rejectSliceOperation(viewId: string, message: string): null {
 function isStack(view: SliceViewport): boolean { return ['Stack', 'PET'].includes(String(view.frame.header.metadata.viewType)) }
 function hasPendingSlice(view: SliceViewport): boolean {
   return isStack(view) && view.requestedIndex != null && view.requestedIndex !== view.frame.header.metadata.slice_info?.current
+}
+function canMoveStackLabel(view: SliceViewport): boolean {
+  const { header, layers } = view.frame, info = header.metadata.slice_info
+  return viewports.get(header.viewId) === view && isStack(view) && !view.drag && !hasPendingSlice(view) &&
+    !measurementDrafts.has(header.viewId) && !header.metadata.fusionInfo && layers.length === 1 &&
+    layers[0].descriptor.key === 'image' && view.source === `slice:${header.viewId}:${header.frameId}` &&
+    (header.metadata.viewId == null || header.viewId === header.metadata.viewId) &&
+    !!info && Number.isSafeInteger(info.current) && Number.isSafeInteger(info.total) && info.current >= 0 && info.current < info.total &&
+    [view.width,view.height].every(n => Number.isFinite(n) && n > 0)
+}
+const {linkMeasurementLabelToShape:labelLink, measurementDecimalPlaces} = useUiPreferences()
+let precisionRefresh:SliceViewport | undefined
+watch(() => measurementDecimalPlaces?.value ?? 'auto', () => {
+  const previous=precisionRefresh
+  try {
+    for (const view of [...viewports.values()]) {
+      if (viewports.get(view.frame.header.viewId)!==view) continue
+      precisionRefresh=view
+      publish(view)
+      if (viewports.get(view.frame.header.viewId)===view && !hasPendingSlice(view)) republishNumericMeasurementDraft(view)
+    }
+  } finally { precisionRefresh=previous }
+}, {flush:'sync'})
+let linkRevision = 0
+watch(() => labelLink?.value === true, () => {
+  linkRevision++
+  for (const view of viewports.values()) if (isStack(view)) publish(view)
+}, {flush:'sync'})
+
+function commitStackMeasurementEdit(viewId: string, measurementId: string, frameToken: string, edit: StackMeasurementEdit) {
+  const view = viewports.get(viewId)
+  if (!view || !canMoveStackLabel(view) || !frameToken) return false
+  try { return editNumericStackMeasurement(view, measurementId, frameToken, edit, labelLink?.value === true, linkRevision, measurementRefresh(view)) }
+  catch (error) {
+    rejectSliceOperation(viewId, `Unable to save measurement: ${error instanceof Error ? error.message : String(error)}`)
+    return false
+  }
+}
+export function moveStackMeasurementLabel(viewId: string, measurementId: string, frameToken: string,
+  target: MeasurementDraftPoint, start?: MeasurementDraftPoint): boolean {
+  return commitStackMeasurementEdit(viewId,measurementId,frameToken,{kind:'label',end:target,start})
+}
+export function editStackMeasurementGeometry(viewId: string, measurementId: string, frameToken: string,
+  points: MeasurementDraftPoint[], displayedStart: MeasurementDraftPoint): boolean {
+  return commitStackMeasurementEdit(viewId,measurementId,frameToken,{kind:'geometry',points,start:displayedStart})
 }
 function prepareMprRotation(view: SliceViewport, payload: ViewOperationPayload): ViewOperationPayload | null {
   if (payload.coordinateSpace === 'patient-lps') return payload
@@ -140,6 +192,7 @@ export function prepareSliceOperation(payload: ViewOperationPayload): ViewOperat
       expectedMprSamplingRevision: metadata.mprSamplingRevision ?? undefined }
   }
   if (view && payload.opType === 'crosshair') {
+    if (payload.subOpType === 'locatePatient') return payload
     const point = screenToPatient([payload.canvasX ?? (payload.x ?? 0) * view.width, payload.canvasY ?? (payload.y ?? 0) * view.height],
       view.frame.header.geometry, displayMatrix(view.frame.header.geometry, view.display.transform, view.width, view.height))
     if (point) return { ...payload, coordinateSpace: 'patient-lps', patientPoint: [...point], expectedMprRevision: view.frame.header.metadata.mprRevision ?? undefined }
@@ -150,8 +203,27 @@ export function subscribeSlices(listener: (view: SliceViewport) => void): () => 
   listeners.add(listener)
   return () => listeners.delete(listener)
 }
-const publish = (viewport: SliceViewport): void => listeners.forEach(listener => listener(viewport))
+function publish(viewport:SliceViewport):void {
+  const id=viewport.frame.header.viewId
+  for (const listener of listeners) {
+    // A previous listener can synchronously navigate or release the viewport.
+    if (viewports.get(id)!==viewport) break
+    listener(viewport)
+  }
+}
+function measurementRefresh(view:SliceViewport) {
+  const {layers,header:{viewId}}=view.frame
+  return () => {
+    const current=viewports.get(viewId)
+    if (current?.frame.layers===layers) publish(current)
+  }
+}
+export function clearStackWorkspaceMeasurementDraft(viewId: string): void {
+  measurementDrafts.delete(viewId)
+  cancelNumericMeasurementDraft(viewId)
+}
 export function releaseSliceViewport(viewId: string): void {
+  clearStackWorkspaceMeasurementDraft(viewId)
   clearNumericMeasurements(viewId)
   const group = viewports.get(viewId)?.frame.header.metadata.viewGroupId
   if (group) pendingBatches.delete(group)
@@ -161,6 +233,7 @@ export function releaseSliceViewport(viewId: string): void {
   if (viewports.size === 0) clearSliceRendererCache()
 }
 export function clearSliceViewports(): void {
+  measurementDrafts.clear()
   clearNumericMeasurements()
   viewports.clear()
   sliceQueues.forEach(queue => queue.dispose())
@@ -181,16 +254,29 @@ function requestStackIndex(view: SliceViewport, index: number): void {
   let queue = sliceQueues.get(viewId)
   if (!queue) {
     queue = new LatestSliceQueue(sliceCache, async (sliceIndex, generation) => {
+      const source = viewports.get(viewId)?.frame.header
+      if (!source) throw new Error('Stack view is no longer open.')
+      const requestId = crypto.randomUUID()
       const result = await api.post<ArrayBuffer>('/view/slice', {
-        protocol: 'slice-v1', viewId, requestId: crypto.randomUUID(), generation, sliceIndex
+        protocol: 'slice-v1', viewId, requestId, generation, sliceIndex
       }, { responseType: 'arraybuffer' })
-      return decodeHttpSlice(result.data)
+      const frame = decodeHttpSlice(result.data), h = frame.header, m = h.metadata
+      const current = viewports.get(viewId)?.frame.header
+      if (h.requestId !== requestId || h.generation !== generation || h.viewId !== viewId ||
+          (m.viewId != null && m.viewId !== viewId) || m.slice_info?.current !== sliceIndex ||
+          m.slice_info.total !== source.metadata.slice_info?.total || m.viewType !== source.metadata.viewType ||
+          m.seriesId !== source.metadata.seriesId || h.dataVersion !== source.dataVersion ||
+          current?.dataVersion !== source.dataVersion || current.metadata.seriesId !== source.metadata.seriesId) {
+        throw new Error('The slice response does not match the requested Stack frame.')
+      }
+      return frame
     }, frame => {
       const previous = viewports.get(viewId)
       if (!previous) return
       const rebound = { ...frame, header: { ...frame.header, viewId, metadata: { ...frame.header.metadata, viewId,
         viewGroupId: previous.frame.header.metadata.viewGroupId, viewType: previous.frame.header.metadata.viewType } } }
       const next = { ...previous, frame: rebound, source: `slice:${viewId}:${frame.header.frameId}`, requestedIndex: frame.header.metadata.slice_info?.current }
+      cancelNumericMeasurementDraft(viewId)
       viewports.set(viewId, next); publish(next)
     }, error => {
       const current = viewports.get(viewId)
@@ -199,6 +285,7 @@ function requestStackIndex(view: SliceViewport, index: number): void {
     })
     sliceQueues.set(viewId, queue)
   }
+  if (index !== view.frame.header.metadata.slice_info?.current) cancelNumericMeasurementDraft(viewId)
   view.requestedIndex = index
   view.navigationGeneration = (view.navigationGeneration ?? 0) + 1
   queue.request(stackKey(view.frame, index), index)
@@ -218,6 +305,7 @@ function isStale(header: SliceHeader): boolean {
 
 function commitSlice(frame: SliceFrame): SliceViewport {
   const header = frame.header, previous = viewports.get(header.viewId)
+  if (previous) cancelNumericMeasurementDraft(header.viewId)
   const viewport: SliceViewport = {
     frame, display: previous?.display ?? initialDisplay(frame),
     width: previous?.width ?? 1, height: previous?.height ?? 1,
@@ -274,6 +362,82 @@ export function resizeSliceViewport(viewId: string, width: number, height: numbe
   view.width = width; view.height = height; publish(view)
 }
 
+export function workspaceImageLayer(frame: SliceFrame): boolean {
+  if (frame.layers.length !== 1 || frame.header.metadata.fusionInfo) return false
+  const { descriptor, values } = frame.layers[0], { geometry, metadata } = frame.header
+  if (descriptor.key !== 'image' || descriptor.byteOffset !== 0 || descriptor.byteLength !== values.byteLength ||
+      values.length !== geometry.width * geometry.height * descriptor.channels) return false
+  const pet = metadata.viewType === 'PET' || ['PT', 'PET'].includes(metadata.modality?.trim().toUpperCase() ?? '') ||
+    !!metadata.petInfo || descriptor.unit === 'source'
+  if (descriptor.dtype === 'float32' && descriptor.channels === 1 && values instanceof Float32Array)
+    return !pet || (!!metadata.petInfo && descriptor.unit === 'source')
+  // Native RGB is already display color; no PET calibration or scalar LUT applies.
+  return !pet && descriptor.dtype === 'uint8' && descriptor.channels === 3 &&
+    values instanceof Uint8Array && !descriptor.monochrome1
+}
+
+type StackWorkspaceMode = 'strict' | 'editable'
+
+function confirmedStackIndex(view: SliceViewport, mode: StackWorkspaceMode): number | null {
+  const { header } = view.frame, meta = header.metadata, info = meta.slice_info
+  if (!isStack(view) || view.drag || hasPendingSlice(view) || !info ||
+      !Number.isSafeInteger(info.current) || !Number.isSafeInteger(info.total) || info.current < 0 || info.current >= info.total ||
+      view.source !== `slice:${header.viewId}:${header.frameId}` || (meta.viewId != null && meta.viewId !== header.viewId) ||
+      !workspaceImageLayer(view.frame) || view.display.fusion ||
+      meta.annotations?.length || meta.measurements?.length || meta.presentationPolylines?.length ||
+      measurementDrafts.has(header.viewId) || (mode !== 'editable' && hasStackWorkspaceMeasurements(view))) return null
+  const layer = view.display.layers.image
+  if (!layer || Object.keys(layer).some(key => !['width', 'center', 'scale', 'offset', 'preset', 'invert'].includes(key))) return null
+  return info.current
+}
+
+function stackUnitMapping(view: SliceViewport, unit: string) {
+  const pet = view.frame.header.metadata.petInfo
+  if (view.frame.layers[0].descriptor.unit !== 'source') {
+    return !pet && unit === 'source' ? { scale: 1, offset: 0, controlMax: undefined } : null
+  }
+  const option = pet?.unitOptions?.find(item => item.unit === unit && item.available)
+  if (!option || option.scale == null || !Number.isFinite(option.scale) || option.scale <= 0 ||
+      !Number.isFinite(option.offset ?? 0)) return null
+  const controlMax = (unit === pet?.petUnit ? pet.controlWindowMax : undefined) ?? option.controlWindowMax ?? undefined
+  if (controlMax != null && (!Number.isFinite(controlMax) || controlMax <= 0)) return null
+  return { scale: option.scale, offset: option.offset ?? 0, controlMax }
+}
+
+function validStackDisplay(d: StackWorkspaceDisplay): boolean {
+  return [d.width, d.center, d.zoom, d.panX, d.panY, d.rotation].every(Number.isFinite) &&
+    d.width > 0 && d.zoom >= .01 && d.zoom <= 1000 && [d.flipX, d.flipY, d.invert].every(v => typeof v === 'boolean') &&
+    (d.interpolation === 'nearest' || d.interpolation === 'linear') && PSEUDOCOLOR_PRESET_OPTIONS.some(o => o.key === d.preset)
+}
+
+export function captureStackWorkspace(viewId: string, mode: StackWorkspaceMode = 'strict'): { index: number; display: StackWorkspaceDisplay } | null {
+  const view = viewports.get(viewId)
+  if (!view) return null
+  const index = confirmedStackIndex(view, mode)
+  if (index === null) return null
+  const { transform, interpolation, petUnit } = view.display
+  const { width, center, invert, preset, scale, offset } = view.display.layers.image
+  const mapping = stackUnitMapping(view, petUnit)
+  if (!mapping || mapping.scale !== scale || mapping.offset !== offset ||
+      (view.display.petControlWindowMax != null && view.display.petControlWindowMax !== mapping.controlMax)) return null
+  const { zoom, rotation, flipX, flipY, pan: [panX, panY] } = transform
+  const display = { width, center, zoom, panX, panY, rotation, flipX, flipY, invert, preset, interpolation, petUnit }
+  return validStackDisplay(display) ? { index, display } : null
+}
+
+export function applyStackWorkspace(viewId: string, index: number, display: StackWorkspaceDisplay, mode: StackWorkspaceMode = 'strict'): boolean {
+  const view = viewports.get(viewId)
+  if (!view || !Number.isSafeInteger(index) || confirmedStackIndex(view, mode) !== index || !validStackDisplay(display)) return false
+  const { width, center, zoom, panX, panY, rotation, flipX, flipY, invert, preset, interpolation, petUnit } = display
+  const mapping = stackUnitMapping(view, petUnit)
+  if (!mapping) return false
+  view.display = { ...view.display, transform: { zoom, pan: [panX, panY], rotation, flipX, flipY },
+    layers: { image: { width, center, invert, preset, scale: mapping.scale, offset: mapping.offset } },
+    interpolation, petUnit, petControlWindowMax: mapping.controlMax }
+  publish(view)
+  return true
+}
+
 export function copySliceDisplays(
   sources: Partial<Record<string, string>>,
   targets: Partial<Record<string, string>>
@@ -326,10 +490,13 @@ export function slicePresentation(view: SliceViewport): Partial<ViewImageRespons
     cornerInfo.bottomLeft = cornerInfo.bottomLeft.map(line => /^W:/.test(line) ? cornerInfo.tags!.windowLevel[0] : line)
     cornerInfo.bottomRight = cornerInfo.bottomRight.map(line => /^Zoom:/.test(line) ? cornerInfo.tags!.zoom[0] : line)
   }
-  return { ...meta, viewId: frame.header.viewId, cornerInfo, mprPlane: plane, measurements: numericMeasurementOverlays(view, () => {
-    const current = viewports.get(frame.header.viewId)
-    if (current) publish(current)
-  }),
+  const {width:w, height:h} = frame.header.geometry
+  const mtfPlane: ViewImageResponse['mtfPlane'] = isStack(view) && meta.sourceSopInstanceUid && meta.slice_info
+    ? { sopInstanceUid:meta.sourceSopInstanceUid, sliceIndex:meta.slice_info.current, width:w, height:h,
+        spacingXyMm:frame.header.geometry.spacing ? [...frame.header.geometry.spacing] : undefined,
+        matrix:mtfEdgeMatrix(matrix,w,h,view.width,view.height) } : null
+  return { ...meta, viewId: frame.header.viewId, cornerInfo, mprPlane: plane, mtfPlane, measurements: numericMeasurementOverlays(view,
+    measurementRefresh(view), canMoveStackLabel(view), linkRevision, precisionRefresh === view),
     mpr_crosshair: localCrosshair(meta.crosshairPatient, frame.header.geometry, matrix, view.width, view.height),
     orientation: localOrientation(frame.header.geometry, matrix), scaleBar: localScaleBar(frame.header.geometry, matrix, view.width),
     petInfo: pet, fusionInfo: meta.fusionInfo && display.fusion ? { ...meta.fusionInfo, ...display.fusion,
@@ -418,10 +585,16 @@ export function applyLocalSliceOperation(payload: ViewOperationPayload): boolean
     return true
   }
   try {
-    if (view && applyNumericMeasurement(view, payload, () => {
-      const current = viewports.get(payload.viewId)
-      if (current) publish(current)
-    })) return true
+    if (view && isStack(view)) {
+      if (payload.opType === 'measurement') {
+        // The pointer ends the first leg of an angle before its third click.
+        if (payload.actionType === 'end' && payload.subOpType === 'angle' && !payload.measurementId && payload.points?.length === 2)
+          payload = { ...payload, actionType: 'move' }
+        if (payload.actionType === 'start' || payload.actionType === 'move') measurementDrafts.add(payload.viewId)
+        else if (payload.actionType === 'end' || payload.actionType === 'delete') measurementDrafts.delete(payload.viewId)
+      } else if (payload.opType === 'reset' && payload.subOpType === 'measurements') measurementDrafts.delete(payload.viewId)
+    }
+    if (view && applyNumericMeasurement(view, payload, measurementRefresh(view))) return true
   } catch (error) {
     rejectSliceOperation(payload.viewId, `Unable to save measurement: ${error instanceof Error ? error.message : String(error)}`)
     return true
@@ -539,14 +712,18 @@ export function hoverSlice(viewId: string, x: number, y: number): ViewHoverRespo
   const { geometry } = view.frame.header
   const pixel = project2(invertDisplay(displayMatrix(geometry, view.display.transform, view.width, view.height)), [x * view.width, y * view.height])
   const col = roundTiesToEven(pixel[0]), row = roundTiesToEven(pixel[1])
-  const layer = view.frame.layers.at(-1)!
-  const settings = view.display.layers[layer.descriptor.key]
   const inside = row >= 0 && col >= 0 && row < geometry.height && col < geometry.width
-  const raw = inside ? layer.values[(row * geometry.width + col) * layer.descriptor.channels] : NaN
-  const value = raw * settings.scale + settings.offset
-  const unit = (layer.descriptor.unit === 'source'
-    ? view.frame.header.metadata.petInfo?.unitOptions?.find(item => item.unit === view.display.petUnit)?.label
-    : undefined) ?? layer.descriptor.unit ?? ''
+  const samples = view.frame.layers.map(layer => {
+    const settings = view.display.layers[layer.descriptor.key]
+    const raw = inside ? layer.values[(row * geometry.width + col) * layer.descriptor.channels] : NaN
+    const value = raw * settings.scale + settings.offset
+    const unit = (layer.descriptor.unit === 'source'
+      ? view.frame.header.metadata.petInfo?.unitOptions?.find(item => item.unit === view.display.petUnit)?.label
+      : undefined) ?? layer.descriptor.unit ?? ''
+    const prefix = view.frame.layers.length > 1 ? layer.descriptor.key.toUpperCase() + ' ' : ''
+    return { value, unit, text: `${prefix}${Number.isFinite(value) ? value.toFixed(3) : '--'} ${unit}` }
+  })
+  const { value, unit } = samples.at(-1)!
   return { viewId, row, col, pixelValue: Number.isFinite(value) ? value : null, valueUnit: unit,
-    displayText: `X:${col} Y:${row} ${Number.isFinite(value) ? value.toFixed(3) : '--'} ${unit}` }
+    displayText: `X:${col} Y:${row} ${samples.map(sample => sample.text).join('  ')}` }
 }
