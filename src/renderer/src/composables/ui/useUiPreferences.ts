@@ -1,4 +1,5 @@
 import { computed, reactive, watch } from 'vue'
+import { imagingModeController, type ImagingMode } from '../../rendering/modes/imagingMode'
 import { PSEUDOCOLOR_PRESET_OPTIONS } from '../../constants/pseudocolor'
 import { DEFAULT_CUSTOM_PNG_LONG_EDGE, isPngLongEdge, normalizePngSizePreset, type PngSizePreset } from '../../constants/pngExportSize'
 import { loadUiPreferencesFromStorage, saveUiPreferencesToStorage } from '../../platform/preferencesStorage'
@@ -1653,6 +1654,12 @@ export function useUiPreferences() {
     removeHangingProtocolRule,
     systemWindowPresets,
     themeId,
-    windowPresets
+    windowPresets,
+    imagingMode: computed(() => imagingModeController.mode.value),
+    imagingModeSwitching: computed(() => imagingModeController.switching.value),
+    imagingModeLastError: computed(() => imagingModeController.lastError.value),
+    setImagingMode(mode: ImagingMode, snapshots = []) {
+      return imagingModeController.switchMode(mode, snapshots)
+    }
   }
 }

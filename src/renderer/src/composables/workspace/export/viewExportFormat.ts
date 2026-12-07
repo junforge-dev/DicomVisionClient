@@ -1,4 +1,5 @@
 import type { ViewerTabItem } from '../../../types/viewer'
+import { isClientSlicesEnabled } from '../../../rendering/slice/runtime'
 
 export type ViewerExportFormat = 'png' | 'dicom' | 'dicom-sr' | 'dicom-gsps' | 'measurement-csv'
 
@@ -15,7 +16,7 @@ export function supportsExportOption(format: string, tab: ViewerTabItem | null |
 }
 
 export function supportsMeasurementCsv(viewType?: string): boolean {
-  return import.meta.env.VITE_CLIENT_SLICE_RENDERING === '1' &&
+  return isClientSlicesEnabled() &&
     ['Stack','PET','MPR','CompareStack','Layout','PETCTFusion'].includes(viewType ?? '')
 }
 

@@ -14,10 +14,14 @@ import { initialDisplay, type LayerDisplay, type SliceDisplay } from './display'
 import { clearSliceRendererCache } from './renderer'
 import { applyNumericMeasurement, cancelNumericMeasurementDraft, clearNumericMeasurements, editNumericStackMeasurement, hasStackWorkspaceMeasurements,
   numericMeasurementOverlays, onMeasurementStorageError, republishNumericMeasurementDraft, type StackMeasurementEdit } from './measurements'
+import { imagingModeController } from '../modes/imagingMode'
 import { defaultTransform, displayMatrix, invertDisplay, project2, retainPhysicalScale, roundTiesToEven, screenToPatient, type Affine2 } from './geometry'
 
 // Remains opt-in until every legacy measurement/export entry point is migrated.
 export const clientSlicesEnabled = import.meta.env.VITE_CLIENT_SLICE_RENDERING === '1'
+export function isClientSlicesEnabled(): boolean {
+  return imagingModeController.isClientSliceModeActive()
+}
 export interface SliceViewport {
   frame: SliceFrame
   display: SliceDisplay

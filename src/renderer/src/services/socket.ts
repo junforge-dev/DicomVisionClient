@@ -2,7 +2,8 @@ import { io, type Socket } from 'socket.io-client'
 import type { DragActionType, ViewOperationType } from '@shared/viewerConstants'
 import { getWorkspaceId } from './workspaceIdentity'
 import type { SliceHeader, SliceRequest } from '../rendering/slice/protocol'
-import { applyLocalSliceOperation, clientSlicesEnabled, hoverSlice, prepareSliceOperation } from '../rendering/slice/runtime'
+import { imagingModeController } from '../rendering/modes/imagingMode'
+import { applyLocalSliceOperation, clientSlicesEnabled, hoverSlice, isClientSlicesEnabled, prepareSliceOperation } from '../rendering/slice/runtime'
 import { onLocalMeasurementDraft, offLocalMeasurementDraft } from '../rendering/slice/measurements'
 import type {
   FourDPlaybackFpsRequest,
@@ -283,7 +284,7 @@ export function bindView(viewId: string, imageFormat: ViewerImageTransportFormat
     return
   }
 
-  socket.emit('bind_view', { viewId, imageFormat, sliceProtocol: clientSlicesEnabled ? 'slice-v1' : undefined })
+  socket.emit('bind_view', { viewId, imageFormat, sliceProtocol: isClientSlicesEnabled() ? 'slice-v1' : undefined })
 }
 
 export function bindViewSilently(viewId: string, imageFormat: ViewerImageTransportFormat = VIEWER_IMAGE_TRANSPORT_FORMAT): void {
@@ -291,7 +292,7 @@ export function bindViewSilently(viewId: string, imageFormat: ViewerImageTranspo
     return
   }
 
-  socket.emit('bind_view', { viewId, render: false, imageFormat, sliceProtocol: clientSlicesEnabled ? 'slice-v1' : undefined })
+  socket.emit('bind_view', { viewId, render: false, imageFormat, sliceProtocol: isClientSlicesEnabled() ? 'slice-v1' : undefined })
 }
 
 export function bindViewSilentlyWithAck(
@@ -306,13 +307,33 @@ export function bindViewSilentlyWithAck(
   return new Promise((resolve) => {
     socket
       ?.timeout(timeoutMs)
-      .emit('bind_view', { viewId, render: false, imageFormat, sliceProtocol: clientSlicesEnabled ? 'slice-v1' : undefined }, (error: Error | null, response?: { ok?: boolean }) => {
+      .emit('bind_view', { viewId, render: false, imageFormat, sliceProtocol: isClientSlicesEnabled() ? 'slice-v1' : undefined }, (error: Error | null, response?: { ok?: boolean }) => {
+        resolve(!error && response?.ok !== false)
+      })
+  })
+}
+
+export function rebindViewTransport(
+  viewId: string,
+  sliceProtocol: 'slice-v1' | undefined,
+  timeoutMs = BIND_VIEW_ACK_TIMEOUT_MS,
+  imageFormat: ViewerImageTransportFormat = VIEWER_IMAGE_TRANSPORT_FORMAT
+): Promise<boolean> {
+  if (!socket || !viewId) {
+    return Promise.resolve(false)
+  }
+
+  return new Promise((resolve) => {
+    socket
+      ?.timeout(timeoutMs)
+      .emit('bind_view', { viewId, render: true, imageFormat, sliceProtocol }, (error: Error | null, response?: { ok?: boolean }) => {
         resolve(!error && response?.ok !== false)
       })
   })
 }
 
 export function emitViewOperation(payload: ViewOperationPayload): void {
+  if (imagingModeController.isViewportSuspended(payload.viewId)) return
   if (applyLocalSliceOperation(payload)) return
   const prepared = prepareSliceOperation(payload)
   if (!prepared) return
@@ -334,6 +355,7 @@ export function emitMprCrosshairState(payload: ViewOperationPayload): void {
 }
 
 export function emitViewOperationWithAck(payload: ViewOperationPayload, timeoutMs = VIEW_OPERATION_ACK_TIMEOUT_MS): Promise<boolean> {
+  if (imagingModeController.isViewportSuspended(payload.viewId)) return Promise.resolve(false)
   if (applyLocalSliceOperation(payload)) return Promise.resolve(true)
   const prepared = prepareSliceOperation(payload)
   if (!prepared) return Promise.resolve(false)
@@ -360,7 +382,12 @@ export function emitViewHover(payload: ViewHoverPayload): void {
   if (!socket || !payload.viewId) {
     return
   }
-  socket.emit('view_hover', payload)
+  const activeIdentity = imagingModeController.getRemoteFrameIdentity(payload.viewId)
+  socket.emit('view_hover', {
+    ...payload,
+    frameId: payload.frameId ?? activeIdentity?.frameId ?? undefined,
+    dataVersion: payload.dataVersion ?? activeIdentity?.dataVersion ?? undefined
+  })
 }
 
 export function emitFourDPlaybackStart(payload: FourDPlaybackStartRequest): void {

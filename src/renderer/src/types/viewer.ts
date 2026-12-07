@@ -1449,6 +1449,8 @@ export interface ViewColorInfo {
 }
 
 export interface ViewImageResponse {
+  frameId?: string | null
+  dataVersion?: string | null
   exportFrameToken?: string | null
   mtfPlane?: MtfPlane | null
   maskPlane?: MaskPlaneReference | null

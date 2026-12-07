@@ -1,6 +1,7 @@
 import type { ComputedRef } from 'vue'
 import throttle from 'lodash/throttle'
 import type { CornerInfo, ViewHoverResponse, ViewerTabItem } from '../../../types/viewer'
+import { imagingModeController } from '../../../rendering/modes/imagingMode'
 import { emitViewHover } from '../../../services/socket'
 import {
   isMprLikeViewType,
@@ -72,6 +73,9 @@ export function useViewerWorkspaceHover(options: ViewerWorkspaceHoverOptions) {
 
   function handleHoverInfo(payload: ViewHoverResponse | undefined): void {
     if (!payload?.viewId || !hoveredViewIds.has(payload.viewId)) {
+      return
+    }
+    if (!imagingModeController.shouldAcceptRemoteHover(payload.viewId, payload)) {
       return
     }
     const sample = normalizeHoverSample(payload)

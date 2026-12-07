@@ -5,7 +5,8 @@ import { WORKSPACE_DOCUMENT, useWorkspaceDocumentAccess } from './workspaceDocum
 import { createStackWorkspaceStaging } from './stackWorkspaceStaging'
 import { getWorkspaceId, pinWorkspaceRequest } from '../../../services/workspaceIdentity'
 import type { SliceHeader } from '../../../rendering/slice/protocol'
-import { acceptNumericMetrics, acceptSlice, applyLocalSliceOperation, clientSlicesEnabled, getSliceViewport, releaseSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from '../../../rendering/slice/runtime'
+import { imagingModeController } from '../../../rendering/modes/imagingMode'
+import { acceptNumericMetrics, acceptSlice, applyLocalSliceOperation, clientSlicesEnabled, getSliceViewport, isClientSlicesEnabled, releaseSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from '../../../rendering/slice/runtime'
 import {
   DRAG_ACTION_TYPES,
   STACK_DEFAULT_OPERATION,
@@ -480,7 +481,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   const socketMatchesOwner = () => socketOwner?.origin === backendOrigin.value && socketOwner.workspace === getWorkspaceId()
   const stackStaging = createStackWorkspaceStaging({
     owner: backendOwner, series: () => seriesList.value, tabs: () => viewerTabs.value,
-    enabled: () => clientSlicesEnabled,
+    enabled: () => isClientSlicesEnabled(),
     stageSize: () => {
       const bounds = (viewportElements.value.single ?? viewerStage.value)?.getBoundingClientRect()
       const width = Math.round(bounds?.width ?? 0), height = Math.round(bounds?.height ?? 0)
@@ -3849,6 +3850,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (shouldDropStaleRotate3dImageUpdate(tab, payload)) {
       return
     }
+    imagingModeController.recordRemoteFrameIdentity(viewId, payload.frameId, payload.dataVersion)
     applyThreeDFrameTransportUpdate(payload)
 
     logInteractivePreviewReceiveInterval(tab, payload, imageBinary)

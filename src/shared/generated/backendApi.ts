@@ -1718,6 +1718,8 @@ export interface ViewHoverRequest {
   viewId: string
   x: number
   y: number
+  frameId?: string | null
+  dataVersion?: string | null
 }
 
 export interface ViewHoverResponse {
@@ -1728,6 +1730,11 @@ export interface ViewHoverResponse {
   valueLabel?: string | null
   valueUnit?: string | null
   displayText?: string | null
+  frameId?: string | null
+  dataVersion?: string | null
+  mprRevision?: number | null
+  fusionRevision?: number | null
+  stale?: boolean
 }
 
 export interface ViewImageResponse {
@@ -1737,6 +1744,8 @@ export interface ViewImageResponse {
   window_info: WindowInfo
   imageFormat: 'png' | 'jpeg' | 'webp'
   viewId: string
+  frameId?: string | null
+  dataVersion?: string | null
   mpr_crosshair?: MprCrosshairInfo | null
   mprCursor?: MprCursorInfo | null
   mprFrame?: MprFrameInfo | null
