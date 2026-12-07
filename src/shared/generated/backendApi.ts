@@ -1925,6 +1925,26 @@ export interface VolumeClipState {
   points?: VolumeClipPointPayload[]
 }
 
+export interface VolumeHeader {
+  protocol?: 'volume-v1'
+  seriesId: string
+  dataVersion: string
+  byteOrder?: 'little'
+  dtype: 'float32' | 'int16'
+  shapeKji: [number, number, number]
+  fullShapeKji: [number, number, number]
+  lodStrideKji: [number, number, number]
+  kjiToPatient: [[number, number, number, number], [number, number, number, number], [number, number, number, number], [number, number, number, number]]
+  patientToKji: [[number, number, number, number], [number, number, number, number], [number, number, number, number], [number, number, number, number]]
+  frameOfReferenceUid?: string | null
+  unit?: string | null
+  rescaleSlope?: number
+  rescaleIntercept?: number
+  monochrome1?: boolean
+  byteLength: number
+  quantitativeFullResRequired: boolean
+}
+
 export interface VolumeLayerConfig {
   key: string
   label: string
@@ -1955,6 +1975,13 @@ export interface VolumeRenderConfig {
 export interface VolumeRenderOptions {
   removeBed?: boolean
   clip?: VolumeClipState | null
+}
+
+export interface VolumeRequest {
+  protocol?: 'volume-v1'
+  seriesId: string
+  maxBytes?: number
+  preferredDtype?: 'float32' | 'int16'
 }
 
 export interface WindowInfo {
@@ -2038,6 +2065,7 @@ export interface ApiOperations {
   AnalyzeQaWaterApiV1ViewQaWaterAnalyzePost: { method: 'POST'; path: '/api/v1/view/qa/water/analyze'; request: ViewQaWaterAnalyzeRequest; response: ViewQaWaterAnalyzeResponse }
   SetViewSizeApiV1ViewSetSizePost: { method: 'POST'; path: '/api/v1/view/setSize'; request: ViewSetSizeRequest; response: OperationAcceptedResponse }
   GetNumericSliceApiV1ViewSlicePost: { method: 'POST'; path: '/api/v1/view/slice'; request: SliceRequest; response: unknown }
+  GetNumericVolumeApiV1ViewVolumePost: { method: 'POST'; path: '/api/v1/view/volume'; request: VolumeRequest; response: unknown }
   FrameIndicesApiV1WorkspaceFrameIndicesPost: { method: 'POST'; path: '/api/v1/workspace/frame-indices'; request: FrameIndicesRequest; response: FrameIndicesResponse }
   ReleaseWorkspaceApiV1WorkspaceReleasePost: { method: 'POST'; path: '/api/v1/workspace/release'; request: never; response: Record<string, unknown> }
   SourceIdentitiesApiV1WorkspaceSourceIdentitiesPost: { method: 'POST'; path: '/api/v1/workspace/source-identities'; request: SourceIdentitiesRequest; response: SourceIdentitiesResponse }
