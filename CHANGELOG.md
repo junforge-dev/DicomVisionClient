@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.5.0 Pre-release - 2026-12-08
+
+- 后端核心算法与解析能力统一迁移至 `junforge-dev/isotome`（`v0.1.0`），与 VoxPlane 共享像素编解码、MPR/CPR、PET 定量、物理 QA、PACS 与本地 AI 校验逻辑。
+- 修复高斯 MTF 负旁瓣回退时背景不足返回错误码 `mtf-fallback-background-incomplete` 缺失的回归问题。
+- 新增运行时 `ImagingMode` 热切换控制器与 `Remote frameId` 一致性校验，并补充 `volume-v1` 与 Hybrid-Volume / Pure Client 底层提供器。
+- 完善容器构建与桌面端 PyInstaller 对 `isotome_*` 内核模块的打包及 `--self-test` 自检。
+- 发布范围与已知边界见 [发布说明](release-notes/v3.5.0.md)。
+
 ## v3.4.0 Pre-release - 2026-10-23
 
 - 新增本地 AI 自动分割、器官选择及结果叠加，改进环境检查和安全导入重试。

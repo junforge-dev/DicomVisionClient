@@ -1,7 +1,7 @@
 {
   "name": "dicom-vision",
   "productName": "DicomVision",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "release": {
     "prerelease": true,
     "numericSlices": true

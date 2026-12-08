@@ -58,11 +58,13 @@ for directory, ct_field, pet_field in (
 write_mr_series(target.parent / "e2e-mr-series", np.where(body, x + y + z, -32768),
                 window=(.12, 0), padding=-32768, photometric="MONOCHROME1")
 phases = target.parent / "e2e-four-d-series"
-study_uid = generate_uid()
+study_uid, frame_uid = generate_uid(), generate_uid()
 for index, percent in enumerate((0, 50)):
     root = phases / str(index)
-    write_ct_series(root, volume_hu=values[:16] + index * 100, series_description=f"4D E2E {percent}%")
-    for path in root.glob("*.dcm"):
-        dataset = pydicom.dcmread(path)
-        dataset.StudyInstanceUID = study_uid
-        dataset.save_as(path, enforce_file_format=True)
+    write_ct_series(
+        root,
+        volume_hu=values[:16] + index * 100,
+        study_uid=study_uid,
+        frame_of_reference_uid=frame_uid,
+        series_description=f"4D E2E {percent}%",
+    )
