@@ -1,63 +1,54 @@
+<p align="center">
+  <img src="src/renderer/src/assets/brand/dicomvision-mark.png" width="72" alt="DicomVision logo">
+</p>
+
 # DicomVision
 
-[English](./README.en.md)
+[简体中文](README.md) | [English](README.en.md)
 
-> **桌面端性能提示**：如果你使用桌面端应用，并希望获得更好的本地渲染与交互性能，建议使用 [Voxenra](https://github.com/l5769389/voxenra)。
+**面向桌面、Web 与移动端的混合渲染 DICOM 医学影像工作站**
 
-**面向桌面、Web 与移动端的远程渲染 DICOM 工作站**
+> **原生桌面性能推荐**：如果主要在桌面端本地阅片，并需要更完整的本地 OpenGL 渲染与高阶重建（含 Compare MPR、CT 灌注等），可以使用同生态的原生 Qt 6 桌面工作站 [VoxPlane](https://github.com/junforge-dev/voxplane)。
 
-DicomVision 是一套面向医学影像浏览、分析和教学验证场景的 DICOM Viewer。项目采用 C/S 架构：客户端基于 Vue、TypeScript 和 Electron 构建，后端基于 FastAPI、Socket.IO 和医学影像处理栈完成 DICOM 解析、渲染、重建、分析和导出，并将结果实时推送到桌面端、Web 端和移动端界面。
+DicomVision 是一套面向医学影像浏览、定量分析与跨端访问的 C/S 架构 DICOM 工作站。前端基于 Vue 3、TypeScript 与 Electron 构建，后端基于 FastAPI、Socket.IO、VTK 与共享医学影像内核 [Isotome](https://github.com/junforge-dev/isotome) 提供服务端计算，并在 Electron 桌面端、浏览器 Web 端与原生 [iOS 客户端](https://github.com/junforge-dev/DicomVisionIOS) 间保持一致的工作流体验。
 
-## 可以做什么
+## 生态与入口
 
-- 在线预览：[https://dicom.zhaolin.online/](https://dicom.zhaolin.online/)
-- 桌面版下载：[GitHub Releases](https://github.com/l5769389/DicomVisionClient/releases/latest)
-- Client 仓库：[https://github.com/l5769389/DicomVisionClient](https://github.com/l5769389/DicomVisionClient)
-- Server 仓库：[https://github.com/l5769389/DicomVisionServer](https://github.com/l5769389/DicomVisionServer)
+- **在线 Web 预览**：[https://dicom.zhaolin.online/](https://dicom.zhaolin.online/)
+- **安装包下载**：[GitHub Releases](https://github.com/junforge-dev/DicomVisionClient/releases)（`v3.2.5` 为正式版 Latest 通道；`v3.5.0` 等 `v3.3+` 版本为数值渲染与本地 AI 预发布 Pre-release 通道）
+- **仓库生态**：[DicomVisionClient](https://github.com/junforge-dev/DicomVisionClient) · [DicomVisionServer](https://github.com/junforge-dev/DicomVisionServer) · [DicomVisionIOS](https://github.com/junforge-dev/DicomVisionIOS) · [Isotome 内核](https://github.com/junforge-dev/isotome) · [VoxPlane 桌面工作站](https://github.com/junforge-dev/voxplane)
 
-DicomVision 覆盖从影像导入、序列浏览到重建、融合、定量分析和导出的完整工作流：
+## 架构亮点
 
-- 导入本地 DICOM、文件夹和压缩包，或通过 DICOMweb/DIMSE 从 PACS 查询和下载检查。
-- 使用 Stack、序列平铺、Compare 和 Layout 浏览 CT、MR、PET 等影像，并进行调窗、伪彩、缩放、平移和同步定位。
-- 创建正交或斜切 MPR、MIP、4D 时相播放、VR 体渲染和 Surface 表面重建。
-- 浏览 PET 定量影像，切换 SUV/SUL/%ID/g 等可用单位，控制强度范围，并完成 PET/CT 融合和手动配准。
-- 完成距离、角度、ROI、箭头和文本标注，以及阈值分割、VOI、MTF/FWHM 和水模 QA 分析。
-- 查看和编辑 DICOM Tag，执行批量修改、脱敏，并导出图像、DICOM、SR 和 GSPS。
-- 在 Electron 桌面端、浏览器和移动端使用一致的工作区；桌面安装包可直接携带后端服务。
+- **Hybrid-Plane 混合渲染架构（默认启用）**：自 v3.3.0 起默认采用客户端数值渲染（WebGL2 / Canvas）。服务端传输未加窗的原始数值切片，2D、MPR 与 PET/CT 融合中的调窗（WW/WL）、反白、伪彩、缩放与平移均在客户端即时完成，无需往返后端；3D 体绘制与面绘制保留后端 VTK GPU 渲染并通过 WebP 静帧或 WebRTC 低延迟视频流传输。
+- **状态一致与模式控制**：通过 `Remote frameId / dataVersion` 契约校验帧一致性，并内置运行时 `ImagingMode` 热切换控制器（同时已包含 `Hybrid-Volume` 与 `Pure Client` 底层提供器基础实现）。
+- **共享开源内核（Isotome）**：DicomVisionServer 的 23 项核心服务与 VoxPlane 共享 [Isotome](https://github.com/junforge-dev/isotome)（`isotome-core`、`isotome-ai`、`isotome-pacs`），确保像素解码、几何重采样、定量计算与物理 QA 口径一致。
+- **安全导入保护**：支持 DICOM 文件、目录与 ZIP / 7z / RAR 压缩包；压缩包在服务端临时工作区按路径安全、条目数、解压体积与压缩比阈值严格校验后导入。
 
-## 架构与适用范围
+## 功能矩阵
 
-- **统一渲染服务**：FastAPI、Socket.IO、VTK 与医学影像处理链路在服务端执行，客户端保持轻量。
-- **双端 3D 传输**：启动时可选择 WebP 静帧或 WebRTC 低延迟预览；交互稳定后保留高质量最终帧。
-- **多端一致工作流**：Electron 桌面端、浏览器和移动端共享视图、工具、PACS 与导出能力。
-- **安全导入**：支持 DICOM 文件、目录、ZIP、7z 与 RAR；压缩包在服务端临时目录中按路径、条目数、解压体积和压缩比限制处理。
+| 模块 | 核心能力 |
+| --- | --- |
+| **数据导入与 PACS** | 本地文件、目录、拖拽及 ZIP/7z/RAR 压缩包导入；PACS DICOMweb（QIDO-RS / WADO-RS）与传统 DIMSE（C-ECHO / C-FIND / C-GET）查询与拉取。 |
+| **2D 浏览与对比** | Stack 浏览、序列平铺（Montage）、多序列 Compare、多宫格 Layout；本地即时调窗、反白、伪彩 LUT、缩放、平移、旋转、翻转与同步浏览。 |
+| **MPR、CPR 与 4D** | 正交与斜切三平面 MPR、MIP/厚层投影、十字线联动旋转；曲面重建 CPR（路径绘制/编辑、展开图、垂直断面及导出）；多时相 4D 同步播放与 FPS 控制。 |
+| **3D 可视化** | 后端 VTK VR 体渲染与 Surface 面绘制，支持自适应预设（AAA/CT/CTA/MR/CBCT）、去床板、自由裁剪、标准解剖朝向与 WebP / WebRTC 双传输模式。 |
+| **PET/CT 融合** | CT、PET、融合及四宫格/单视口切换；SUV / SUL / %ID/g 等定量单位显示、强度范围调节、手动刚性配准及配准保存。 |
+| **测量、标注与工作区** | 线段、角度、曲线、矩形、椭圆、自由轮廓测量与文本/箭头标注；实时草稿与 ROI 统计；支持工作区文档保存、恢复与跨端布局。 |
+| **分割与 VOI** | MPR 阈值分割、球形 VOI、分割叠加层、区域管理及 DICOM SEG / NRRD 导出与导入。 |
+| **本地 AI（CT）** | 支持 TotalSegmentator CT 多器官与肾囊肿分割、MONAI 肺结节候选检测及 PyRadiomics 组学分析（需在本机单独配置兼容 Python 推理环境与模型，安装包不内置权重）。 |
+| **CT 物理 QA** | 点源 Bead MTF（高斯/Tukey 与斜坡/边缘分析）、斜坡线 Ramp FWHM 与层厚分析、CT 水模 QA（CT 值、噪声、均匀性与外部空气报告）。 |
+| **DICOM 与导出** | DICOM Tag 树查看、VR 感知编辑、批量修改与选择性元数据导出（不改变原始像素）；支持 PNG（原尺寸/HD/2K/4K/方向标/比例尺预览）、DICOM、DICOM SR 与 GSPS 导出。 |
 
-## 功能清单
+## 使用边界说明
 
-- **数据导入**：支持 DICOM 文件、文件夹、拖拽导入、浏览器上传，以及 ZIP、7z、RAR 压缩包；支持服务端样例数据与 PACS DICOMweb/DIMSE 查询和下载。
-- **2D 浏览**：支持窗宽窗位、缩放、平移、滚动、翻转、旋转、伪彩、同步浏览、Compare、Layout、多序列和多视图工作区。
-- **MPR 与 4D**：支持 AX/COR/SAG 三视图、斜切 MPR、十字线同步、MPR 播放、4D phase 播放、FPS 控制和时相同步。
-- **3D 可视化**：支持 VR 体渲染、Surface 渲染、MIP/XRay 类模板、AAA/CT/CTA/MR/CBCT 自适应预设、WebRTC 低延迟交互、3D 参数面板、去床板、自由形状裁剪、标准解剖朝向和移动端触控 3D。
-- **PET/CT Fusion**：支持 PET/CT 融合浏览、PET-only、SUV/强度范围控制、手动配准、配准保存、Fusion 四宫格和单视口切换。
-- **测量与标注**：支持线段、矩形、椭圆、角度、曲线、自由形状测量，箭头和文本标注，实时 draft 与 ROI 指标。
-- **分割与 QA**：支持 MPR 阈值分割、球形 VOI、分割 overlay、分割导入导出、MTF/FWHM、水模 QA 和结果报告。
-- **DICOM 与导出**：支持 DICOM Tag 树查看、VR 感知编辑、批量 Tag 修改，以及 PNG、DICOM、DICOM SR 和 DICOM GSPS 导出。PNG 默认保留当前尺寸，也可在导出设置中指定长边（HD、2K、4K 或自定义），并分别选择是否包含视口中可见的方向字母和比例尺。选择“预览 PNG”可在保存前确认图像和实际尺寸。
-- **DICOM 元数据副本**：只处理勾选的字段，不改动原图像素或其中的烧录文字，不能作为匿名分享模式。
-- **多端体验**：支持桌面端、Web 端和移动端响应式界面，提供深色、浅色和蓝色主题；桌面安装包内置后端服务。
+- **临床与研究边界**：本软件面向医学影像浏览、教学与科研验证，不替代临床诊断或合规医疗器械决策；自动分割与 AI 候选结果须由专业人员复核。
+- **元数据导出边界**：选择性 DICOM 元数据拷贝仅处理勾选字段，不会擦除像素内烧录文字（Burned-in Text），不可直接作为合规匿名化模式。
+- **架构与版本边界**：`Hybrid-Volume` 与 `Pure Client` 渲染提供器目前处于底层与单元测试就绪阶段，尚未接入默认主视口；`Compare MPR` 与 `CT Perfusion`（CT 灌注）仅在 [VoxPlane](https://github.com/junforge-dev/voxplane) 中提供。
 
-## 在线预览
-
-[https://dicom.zhaolin.online/](https://dicom.zhaolin.online/)
-
-公开 Web 预览适合体验 UI、基础流程和远程渲染能力。真实 PACS、本地大数据量、桌面端内置后端和隐私数据场景，建议使用本地部署或桌面端。
-
-## 演示
+## 演示与截图
 
 <img src="./screenshots/basic_operations_demo.gif" alt="DicomVision 基础操作演示" width="880">
-
-<img src="./screenshots/mobile_use_gif.gif" alt="DicomVision 移动端操作演示" width="420">
-
-## 截图
 
 | 工作区首页 | 已加载序列 |
 | --- | --- |
@@ -79,18 +70,6 @@ DicomVision 覆盖从影像导入、序列浏览到重建、融合、定量分�
 | --- | --- |
 | <img src="./screenshots/water_phantom_qa.png" alt="水模 QA" width="420"> | <img src="./screenshots/theme_light.png" alt="浅色主题" width="420"> |
 
-| 移动端首页 | 移动端 2D |
-| --- | --- |
-| <img src="./screenshots/mobile_home_page.png" alt="移动端首页" width="260"> | <img src="./screenshots/mobile_2d.png" alt="移动端 2D 浏览" width="260"> |
-
-| 移动端 MPR | 移动端 4D |
-| --- | --- |
-| <img src="./screenshots/mobile_mpr.png" alt="移动端 MPR" width="260"> | <img src="./screenshots/mobile_4D.png" alt="移动端 4D" width="260"> |
-
-| 移动端 PET/CT | 移动端设置 |
-| --- | --- |
-| <img src="./screenshots/mobile_pet_ct_fusion.png" alt="移动端 PET/CT 融合" width="260"> | <img src="./screenshots/mobile_setting.png" alt="移动端设置" width="260"> |
-
 | PACS 数据源 | PACS Browser |
 | --- | --- |
 | <img src="./screenshots/pacs_dicom_import.png" alt="PACS DICOMweb 和 DIMSE 设置" width="420"> | <img src="./screenshots/pacs_dicom_import_1.png" alt="PACS Browser 查询与导入" width="420"> |
@@ -103,9 +82,24 @@ DicomVision 覆盖从影像导入、序列浏览到重建、融合、定量分�
 | --- | --- |
 | <img src="./screenshots/drap_import.png" alt="拖拽导入 DICOM" width="420"> | <img src="./screenshots/deIndentifyExport.png" alt="选择 DICOM 元数据字段" width="420"> |
 
+<details>
+<summary>展开查看 Web 移动端响应式界面截图与演示</summary>
+
+<img src="./screenshots/mobile_use_gif.gif" alt="DicomVision 移动端操作演示" width="380">
+
+| 移动端首页 | 移动端 2D | 移动端 MPR |
+| --- | --- | --- |
+| <img src="./screenshots/mobile_home_page.png" alt="移动端首页" width="240"> | <img src="./screenshots/mobile_2d.png" alt="移动端 2D 浏览" width="240"> | <img src="./screenshots/mobile_mpr.png" alt="移动端 MPR" width="240"> |
+
+| 移动端 4D | 移动端 PET/CT | 移动端设置 |
+| --- | --- | --- |
+| <img src="./screenshots/mobile_4D.png" alt="移动端 4D" width="240"> | <img src="./screenshots/mobile_pet_ct_fusion.png" alt="移动端 PET/CT 融合" width="240"> | <img src="./screenshots/mobile_setting.png" alt="移动端设置" width="240"> |
+
+</details>
+
 ## 快速开始
 
-### 启动 Server
+### 1. 启动后端服务（DicomVisionServer）
 
 ```bash
 cd ../DicomVisionServer
@@ -113,72 +107,58 @@ uv sync
 uv run python run.py
 ```
 
-默认地址：
+默认服务地址：`http://127.0.0.1:8000`（OpenAPI 文档：`/docs`，Socket.IO：`/socket.io`）。
 
-- HTTP: `http://127.0.0.1:8000`
-- OpenAPI: `http://127.0.0.1:8000/docs`
-- Socket.IO: `http://127.0.0.1:8000/socket.io`
-
-### 启动桌面客户端
+### 2. 启动桌面端或 Web 端（DicomVisionClient）
 
 ```bash
 cd ../DicomVisionClient
 npm install
+
+# 启动 Electron 桌面开发模式
 npm run dev
-```
 
-如果需要指定后端：
-
-```powershell
-$env:DICOM_VISION_SERVER_ORIGIN = "http://127.0.0.1:8000"
-npm run dev
-```
-
-### 启动 Web 开发服务
-
-```bash
+# 或启动独立 Web 开发服务
 npm run dev:web
 ```
 
-### 构建 Web 静态包
+指定自定义后端地址示例：
 
 ```bash
-npm run build:web
+DICOM_VISION_SERVER_ORIGIN=http://127.0.0.1:8000 npm run dev
 ```
 
-生产环境变量示例：
+构建生产级 Web 静态资源：
 
-```env
-VITE_BACKEND_ORIGIN=https://your-backend.example.com
-VITE_WEB_APP_MODE=web
+```bash
+VITE_BACKEND_ORIGIN=https://your-backend.example.com VITE_WEB_APP_MODE=web npm run build:web
 ```
 
-## 开发
+## 开发脚本与发布流程
 
-常用脚本：
+### 常用脚本
 
-- `npm run dev`：启动 Electron 桌面开发运行时。
-- `npm run dev:web`：启动 Web Vite 开发服务。
-- `npm run build`：构建 Electron main、preload 和 renderer。
-- `npm run build:web`：构建独立 Web 前端到 `dist-web/`。
-- `npm run preview:web`：本地预览 Web 静态构建。
-- `npm run generate:api-types`：从 Server OpenAPI 重新生成前端 API 类型。
-- `npm run typecheck`：运行 TypeScript 类型检查。
-- `npm run test:run`：运行 Vitest。
-- `npm run release:win`：构建后端桌面 bundle 并打包 Windows 安装器。
-- `npm run release:mac`：在 macOS 上构建后端桌面 bundle 并打包 macOS 桌面端。
-- `npm run release:mac:publish -- --tag vX.Y.Z`：在 macOS 本地构建 DMG/ZIP、生成校验文件并上传到 GitHub Release。
+- `npm run dev`：启动 Electron 桌面开发运行时
+- `npm run dev:web`：启动 Web Vite 开发服务
+- `npm run build`：构建 Electron `main`、`preload` 与 `renderer`
+- `npm run build:web`：构建独立 Web 前端至 `dist-web/`
+- `npm run preview`：本地预览已构建的 Electron 产物
+- `npm run typecheck`：运行 `vue-tsc` 与 `tsc` 类型检查
+- `npm run test:run`：运行 Vitest 全量单元测试
+- `VITE_CLIENT_SLICE_RENDERING=1 npm run test:e2e`：运行 Playwright 端到端测试（默认数值切片管线）
+- `npm run generate:api-types`：从 `DicomVisionServer` OpenAPI 规范同步生成前端类型
+- `npm run release:win`：构建内置后端并打包 Windows 安装器
+- `npm run release:mac`：在 macOS 上构建内置后端并打包 DMG / ZIP
+- `npm run release:mac:publish -- --tag vX.Y.Z`：在 macOS 上生成校验文件并上传 DMG / ZIP 至对应 GitHub Release
 
-### 发布流程
+### 跨平台发版流程
 
-- **Windows / Web / Windows Server**：推送 `vX.Y.Z` 标签后，由 `.github/workflows/release-windows.yml` 自动构建并发布。
-- **macOS**：在 macOS 本地运行 `npm run release:mac:publish -- --tag vX.Y.Z`。脚本会使用官方 Electron Builder 二进制源，构建 DMG/ZIP，生成 `SHA256SUMS-macos.txt`，并将资产上传到同一个 GitHub Release。
-- 发布前需要先将 Client 和 Server 的同名版本标签推送到远端，并完成 `gh auth login`。macOS 也支持 `--skip-build`，用于上传已经生成的本地资产。
+1. 先确保 `DicomVisionServer` 与 `DicomVisionClient` 已将同名版本标签 `vX.Y.Z` 推送到 GitHub 远端。
+2. **Windows / Web / Windows Server**：推送 `vX.Y.Z` 标签后自动触发 `.github/workflows/release-windows.yml` 构建并发布产物。
+3. **macOS**：在本地 macOS 登录 `gh auth login` 后执行 `npm run release:mac:publish -- --tag vX.Y.Z`（若本地已完成构建可附加 `--skip-build`）。
 
-后端 API、Socket.IO 事件、部署和桌面 bundle 细节见：
-
-[DicomVisionServer README](https://github.com/l5769389/DicomVisionServer)
+服务端接口、部署与 PyInstaller 打包细节请参见 [DicomVisionServer README](https://github.com/junforge-dev/DicomVisionServer)。
 
 ## 联系与反馈
 
-如有问题、建议或希望参与改进，欢迎联系：5769389@qq.com
+如有问题、建议或希望参与改进，欢迎联系：`5769389@qq.com`
