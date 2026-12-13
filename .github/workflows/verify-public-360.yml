@@ -1,0 +1,49 @@
+name: Check DicomVision 3.6 public downloads and demo availability
+on:
+  push:
+    branches: [codex/dicomvision-3.6-public-checks]
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download 3.6.0 public assets without authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 --max-time 150 --output 'DicomVision-3.6.0-Setup.exe' 'https://github.com/junforge-dev/DicomVisionClient/releases/download/v3.6.0/DicomVision-3.6.0-Setup.exe'
+          echo 'd64437e13c6e209a5d8a007149f3dc706efc789a6b849a4354ad1cd372b4a0e0  DicomVision-3.6.0-Setup.exe' | sha256sum --check -
+          curl -fsSL --retry 2 --max-time 150 --output 'DicomVision-3.6.0-Setup.exe.blockmap' 'https://github.com/junforge-dev/DicomVisionClient/releases/download/v3.6.0/DicomVision-3.6.0-Setup.exe.blockmap'
+          echo 'd23c88d9bef25b51961176915e709d41d5a1a8bc81f1157460ee70f08e74b39f  DicomVision-3.6.0-Setup.exe.blockmap' | sha256sum --check -
+          curl -fsSL --retry 2 --max-time 150 --output 'DicomVision-web-v3.6.0.zip' 'https://github.com/junforge-dev/DicomVisionClient/releases/download/v3.6.0/DicomVision-web-v3.6.0.zip'
+          echo '76bb11f3004b374b62f82203a8484d68a54682c6a33ee912443e071364297562  DicomVision-web-v3.6.0.zip' | sha256sum --check -
+          curl -fsSL --retry 2 --max-time 150 --output 'DicomVisionServer-v3.6.0-win-x64.zip' 'https://github.com/junforge-dev/DicomVisionClient/releases/download/v3.6.0/DicomVisionServer-v3.6.0-win-x64.zip'
+          echo '87609f8afb7411b2be9e3846286a33b02942ac42d68775102d0771d10d38236c  DicomVisionServer-v3.6.0-win-x64.zip' | sha256sum --check -
+          curl -fsSL --retry 2 --max-time 150 --output 'latest.yml' 'https://github.com/junforge-dev/DicomVisionClient/releases/download/v3.6.0/latest.yml'
+          echo 'f66e98688ccab5f46e7dafe710344473b91c54ed97b6ee27f371677e7823e22b  latest.yml' | sha256sum --check -
+          curl -fsSL --retry 2 --max-time 150 --output 'SHA256SUMS-windows.txt' 'https://github.com/junforge-dev/DicomVisionClient/releases/download/v3.6.0/SHA256SUMS-windows.txt'
+          echo '41e5ec50e1fc506cca022b25bb4900558b921b59f50a3668ae9edbd58f4374a1  SHA256SUMS-windows.txt' | sha256sum --check -
+
+      - name: Check public web entry points and Render status
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import json, urllib.request, urllib.error
+          def read(name,url):
+              try:
+                  with urllib.request.urlopen(url, timeout=25) as res:
+                      data=res.read(160000)
+                      if name=="Render":
+                          assert json.loads(data)["status"]=="ok"
+                          print(name, res.status, "healthy")
+                      else:
+                          print(name, res.status, "app page", b"DICOM Vision" in data and b'id="app"' in data, "includes bundle", b'/assets/' in data)
+              except urllib.error.HTTPError as e:
+                  print(name,'HTTP',e.code)
+              except Exception as e:
+                  print(name, type(e).__name__)
+          read("Render","https://dicomvisionserver.onrender.com/health")
+          read("Public preview","https://dicom.zhaolin.online/")
+          read("Client production deployment","https://dvision-q4o5bjie0-5769389-3010s-projects.vercel.app/")
+          PYTHON
