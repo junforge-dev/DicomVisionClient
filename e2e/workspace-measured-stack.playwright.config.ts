@@ -1,4 +1,5 @@
 import { dirname, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, devices } from '@playwright/test'
 
@@ -11,7 +12,7 @@ const web = `http://127.0.0.1:${webPort}`
 // Playwright cleans outputDir at startup. Isolate every invocation's evidence.
 process.env.MEASURED_STACK_RUN ??= new Date().toISOString().replace(/:/g, '-')
 const run = resolve(process.env.DICOM_VISION_E2E_QA_ROOT ??
-  '/Users/jun/Documents/DicomVision-QA/2026-11-27/measured-stack', process.env.MEASURED_STACK_RUN)
+  resolve(tmpdir(), 'dicomvision-qa', 'measured-stack'), process.env.MEASURED_STACK_RUN)
 const dist = resolve(run, 'dist')
 const vite = `"${process.execPath}" "${resolve(client, 'node_modules/vite/bin/vite.js')}"`
 

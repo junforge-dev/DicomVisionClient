@@ -10,7 +10,7 @@ import SidebarSeriesList from './sidebar/SidebarSeriesList.vue'
 import SidebarStatusFooter from './sidebar/SidebarStatusFooter.vue'
 import { useUiPreferences } from '../composables/ui/useUiPreferences'
 import { useUiLocale } from '../composables/ui/useUiLocale'
-import { resolveInitialSeriesViewType } from '../composables/workspace/views/seriesViewSupport'
+import { isDicomSegSeries, resolveInitialSeriesViewType } from '../composables/workspace/views/seriesViewSupport'
 import { getSeriesMetaLabel } from './sidebar/seriesMetadata'
 import { getSeriesFallbackLabel, getSeriesThumbnailSrc } from './sidebar/seriesThumbnail'
 import type { WebUploadPickMode } from '../platform/runtime'
@@ -36,6 +36,7 @@ const emit = defineEmits<{
   openKeySlice: [seriesId: string, sliceIndex: number]
   openView: [viewType: ViewType]
   openPetCtFusion: [ctSeriesId: string, petSeriesId: string]
+  openSeg: [seriesId: string]
   openSeriesView: [seriesId: string, viewType: ViewType]
   removeSeries: [seriesId: string]
   pacsSeriesLoaded: [response: LoadFolderResponse]
@@ -97,9 +98,10 @@ function handleOpenSeriesView(seriesId: string, viewType: ViewType): void {
   emit('openSeriesView', seriesId, viewType)
 }
 
-function handleCollapsedOpenSeriesView(seriesId: string): void {
+function openDefaultSeries(seriesId: string): void {
   const series = props.seriesList.find((item) => item.seriesId === seriesId) ?? null
-  emit('openSeriesView', seriesId, resolveInitialSeriesViewType(series))
+  if (isDicomSegSeries(series)) emit('openSeg', seriesId)
+  else emit('openSeriesView', seriesId, resolveInitialSeriesViewType(series))
 }
 
 function handleCompareSeries(sourceSeriesId: string, targetSeriesId: string): void {
@@ -154,7 +156,7 @@ function hideSeriesHoverCard(): void {
 
 <template>
   <aside
-    class="sidebar-shell min-h-0 min-w-0 max-[900px]:max-h-[460px]"
+    class="sidebar-shell min-h-0 min-w-0"
     :class="{ 'sidebar-shell--mac-window-controls': hasMacWindowControls }"
   >
     <div class="flex h-full flex-col gap-2.5">
@@ -165,7 +167,7 @@ function hideSeriesHoverCard(): void {
           <div v-if="isPacsEntryVisible" class="sidebar-source-divider"></div>
           <SidebarPacsEntry v-if="isPacsEntryVisible" :pacs-preference="pacsPreference" @open="openPacsBrowser" />
         </div>
-        <SidebarSeriesList :is-loading-folder="isLoadingFolder" :selected-series-id="selectedSeriesId" :series-list="seriesList" :viewer-platform="viewerPlatform" @compare-series="handleCompareSeries" @open-key-slice="(seriesId, sliceIndex) => emit('openKeySlice', seriesId, sliceIndex)" @open-pet-ct-fusion="handleOpenPetCtFusion" @open-series-view="handleOpenSeriesView" @remove-series="emit('removeSeries', $event)" @select-series="emit('selectSeries', $event)" />
+        <SidebarSeriesList :is-loading-folder="isLoadingFolder" :selected-series-id="selectedSeriesId" :series-list="seriesList" :viewer-platform="viewerPlatform" @compare-series="handleCompareSeries" @open-key-slice="(seriesId, sliceIndex) => emit('openKeySlice', seriesId, sliceIndex)" @open-pet-ct-fusion="handleOpenPetCtFusion" @open-seg="emit('openSeg', $event)" @open-series-view="handleOpenSeriesView" @remove-series="emit('removeSeries', $event)" @select-series="emit('selectSeries', $event)" />
         <SidebarStatusFooter :connection-dot-class="connectionDotClass" :connection-icon="connectionIcon" :connection-state="connectionState" :connection-tone-class="connectionToneClass" @open-menu="openMenu" @toggle-sidebar="emit('toggleSidebar')" />
       </template>
 
@@ -179,7 +181,7 @@ function hideSeriesHoverCard(): void {
           :viewer-platform="viewerPlatform"
           @hide-series-hover-card="hideSeriesHoverCard"
           @open-menu="openMenu"
-          @open-series-view="handleCollapsedOpenSeriesView"
+          @open-series-view="openDefaultSeries"
           @select-series="emit('selectSeries', $event)"
           @show-series-hover-card="showSeriesHoverCard"
           @toggle-sidebar="emit('toggleSidebar')"

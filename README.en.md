@@ -14,8 +14,10 @@ DicomVision is a client/server DICOM viewer for medical image review, quantitati
 
 ## Ecosystem & Links
 
-- **Public Web Preview:** [https://dicom.zhaolin.online/](https://dicom.zhaolin.online/)
-- **Downloads:** [GitHub Releases](https://github.com/junforge-dev/DicomVisionClient/releases) (`v3.2.5` is the Latest stable channel; `v3.3+` including `v3.5.0` ships under Pre-release for client numeric rendering and local AI)
+- [Download the 3.6.0 prerelease](https://github.com/junforge-dev/DicomVisionClient/releases/tag/v3.6.0) · [Upgrade notes](release-notes/v3.6.0.md) · [Stable 3.2.5](https://github.com/junforge-dev/DicomVisionClient/releases/tag/v3.2.5)
+- Use matching Client and Server versions. The 3.6.0 assets include a Windows installer, a standalone Windows server and a static Web build for a [same-origin deployment](deploy/README.md).
+- Review, edit and export supported DICOM SEG masks on their source slices. Older measurements with unverifiable sources stay stored but hidden. Back up workspaces and keep the original images.
+- The [Web preview](https://dicom.zhaolin.online/) depends on a separate service. The desktop and self-hosted builds work independently of its availability.
 - **Repositories:** [DicomVisionClient](https://github.com/junforge-dev/DicomVisionClient) · [DicomVisionServer](https://github.com/junforge-dev/DicomVisionServer) · [DicomVisionIOS](https://github.com/junforge-dev/DicomVisionIOS) · [Isotome Kernel](https://github.com/junforge-dev/isotome) · [VoxPlane Workstation](https://github.com/junforge-dev/voxplane)
 
 ## Architecture Highlights
@@ -35,7 +37,7 @@ DicomVision is a client/server DICOM viewer for medical image review, quantitati
 | **3D Visualization** | Backend VTK Volume Rendering and Surface rendering with adaptive presets (AAA/CT/CTA/MR/CBCT), remove-bed, freeform clipping, standard anatomical orientations, and WebP / WebRTC transport. |
 | **PET/CT Fusion** | CT, PET, and fused views with four-pane/single-pane switching, SUV/SUL/%ID/g quantitative units, intensity range controls, manual rigid registration, and saved transforms. |
 | **Measurements & Workspaces** | Line, angle, curve, rectangle, ellipse, and freeform measurements plus text/arrow annotations, live drafts, ROI statistics, and workspace document save/restore. |
-| **Segmentation & VOI** | MPR threshold segmentation, spherical VOIs, mask overlays, region management, and DICOM SEG / NRRD import and export. |
+| **Segmentation & VOI** | MPR threshold segmentation, spherical VOIs, mask overlays, and region management. Load a binary DICOM SEG and its source images in the same workspace. Double-click the SEG to edit individual segments slice by slice and export a new DICOM SEG. |
 | **Local AI (CT)** | TotalSegmentator CT organ and renal cyst segmentation, MONAI lung nodule candidate detection, and PyRadiomics radiomics (requires separate local Python/model setup; weights are not bundled). |
 | **CT Physical QA** | Point-source Bead MTF, wire Ramp FWHM and slice thickness, and CT water phantom QA (CT number, noise, uniformity, and external air reports). |
 | **DICOM & Export** | DICOM tag tree inspection, VR-aware editing, batch tag edits, selective metadata copies (pixels unchanged), and PNG (native/HD/2K/4K/overlay preview), DICOM, DICOM SR, and GSPS export. |
@@ -154,8 +156,8 @@ VITE_BACKEND_ORIGIN=https://your-backend.example.com VITE_WEB_APP_MODE=web npm r
 ### Release Workflow
 
 1. Push matching `vX.Y.Z` tags to both `DicomVisionServer` and `DicomVisionClient`.
-2. **Windows / Web / Windows Server:** Pushing `vX.Y.Z` triggers `.github/workflows/release-windows.yml` automatically.
-3. **macOS:** On macOS with `gh auth login`, run `npm run release:mac:publish -- --tag vX.Y.Z` (pass `--skip-build` if artifacts are already built locally).
+2. The tag stages a draft with the Windows installer, static Web archive and Windows server. Verify both commits, assets and SHA-256 before publishing to the configured channel.
+3. Local macOS builds are for verification. Distribution requires signing and notarization.
 
 For backend APIs, configuration, Docker, and PyInstaller bundling details, see [DicomVisionServer README](https://github.com/junforge-dev/DicomVisionServer).
 

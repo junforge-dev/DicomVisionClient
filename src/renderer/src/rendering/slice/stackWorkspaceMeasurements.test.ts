@@ -58,6 +58,20 @@ it.each([[3,4,1],[1e30,4,0]])('refuses invalid portable label anchors (%j)',asyn
 const resolve=vi.fn(async(sops:string[])=>sops.map(s=>Number(s.split('.').at(-1))-1))
 afterEach(()=>{vi.restoreAllMocks();resolve.mockClear();clearSliceViewports();localStorage.clear()})
 
+it('binds restored vectors to the verified file and refuses to republish them on a replacement',async()=>{
+  const h=frame()
+  h.metadata.sourceInstanceContentKey='original'
+  const record=await vector(h)
+  const tx=await prepare(h,[record],current)
+  tx.commit()
+  expect(await capture(h,resolve)).toEqual([record])
+  const changed={...h,dataVersion:'other',metadata:{...h.metadata,sourceInstanceContentKey:'replacement'}}
+  const view=acceptSlice(changed,new Float32Array(2048).buffer)!
+  expect(numericMeasurementOverlays(view)).toEqual([])
+  await expect(capture(changed,resolve)).rejects.toThrow('workspace-measurement-conflict')
+  expect(await capture(h,resolve)).toEqual([record])
+})
+
 it('captures legacy vectors across slices, batches distinct SOPs, and exports only portable fields',async()=>{
   const a=line(), b={...line(frame(2),'secret uid'),scope:'series'}, c={...b,id:'another'}
   seed([a,b,c])

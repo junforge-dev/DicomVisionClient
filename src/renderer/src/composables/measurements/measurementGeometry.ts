@@ -12,7 +12,7 @@ import { isSimplePath, simpleContour } from '../../rendering/slice/simpleContour
 import { invertDisplay, project2 } from '../../rendering/slice/geometry'
 
 const DISTINCT_POINT_EPSILON = 0.001
-const MEASUREMENT_HIT_RADIUS_PX = 14
+export const MEASUREMENT_HIT_RADIUS_PX = 14
 const SMOOTH_CURVE_HIT_SAMPLES_PER_SEGMENT = 12
 
 export interface MeasurementHitResult {

@@ -60,19 +60,6 @@ function prioritizeSeedSlots(seedSlots: ViewerLayoutSlot[], preferredViewportKey
   ]
 }
 
-async function withClonedPreview(
-  slot: ViewerLayoutSlot,
-  imageSrc: string | null | undefined,
-  cloneImageSrc: CloneLayoutImageSrc
-): Promise<ViewerLayoutSlot> {
-  const clonedImage = await cloneImageSrc(imageSrc)
-  return {
-    ...slot,
-    imageSrc: clonedImage.imageSrc,
-    ownsImageSrc: clonedImage.ownsImageSrc
-  }
-}
-
 function createSeedSlot(overrides: Omit<ViewerLayoutSlot, 'row' | 'column' | 'rowSpan' | 'columnSpan'>): ViewerLayoutSlot {
   return {
     ...SEED_SLOT_GEOMETRY,
@@ -80,12 +67,46 @@ function createSeedSlot(overrides: Omit<ViewerLayoutSlot, 'row' | 'column' | 'ro
   }
 }
 
-async function createStackLayoutSeedSlot(
-  tab: ViewerTabItem,
-  cloneImageSrc: CloneLayoutImageSrc
-): Promise<ViewerLayoutSlot> {
-  return await withClonedPreview(
-    createSeedSlot({
+function createLayoutSeedSlots(tab: ViewerTabItem | null): ViewerLayoutSlot[] {
+  if (!tab) return []
+  if (tab.viewType === 'Layout') return tab.layoutSlots ?? []
+  if (tab.viewType === 'CompareStack') {
+    return COMPARE_LAYOUT_PANE_KEYS.map(paneKey => {
+      const modality = String(tab.compareSeriesModalities?.[paneKey] ?? '').trim().toUpperCase()
+      return createSeedSlot({
+        id: `seed-${paneKey}`,
+        seriesId: tab.compareSeriesIds?.[paneKey] ?? null,
+        seriesTitle: tab.compareSeriesTitles?.[paneKey] ?? null,
+        viewType: modality === 'PT' || modality === 'PET' ? 'PET' : 'Stack',
+        sourceViewType: 'CompareStack',
+        viewportKey: paneKey,
+        viewId: tab.compareViewIds?.[paneKey] ?? null,
+        imageSrc: tab.compareImages?.[paneKey],
+        sliceLabel: tab.compareSliceLabels?.[paneKey] ?? '',
+        windowLabel: tab.compareWindowLabels?.[paneKey] ?? '',
+        initialWindowInfo: tab.compareInitialWindowInfos?.[paneKey] ?? null,
+        currentWindowInfo: tab.compareCurrentWindowInfos?.[paneKey] ?? tab.compareInitialWindowInfos?.[paneKey] ?? null
+      })
+    })
+  }
+  if (tab.viewType === 'MPR' || tab.viewType === '4D') {
+    return MPR_LAYOUT_VIEWPORT_KEYS.map(viewportKey => createSeedSlot({
+      id: `seed-${viewportKey}`,
+      seriesId: tab.seriesId,
+      seriesTitle: tab.seriesTitle,
+      viewType: tab.viewType,
+      sourceViewType: tab.viewType,
+      viewportKey,
+      viewId: tab.viewportViewIds?.[viewportKey] ?? null,
+      imageSrc: tab.viewportImages?.[viewportKey],
+      sliceLabel: tab.viewportSliceLabels?.[viewportKey] ?? '',
+      windowLabel: tab.windowLabel,
+      initialWindowInfo: tab.viewportInitialWindowInfos?.[viewportKey] ?? null,
+      currentWindowInfo: tab.viewportCurrentWindowInfos?.[viewportKey] ?? tab.viewportInitialWindowInfos?.[viewportKey] ?? null
+    }))
+  }
+  if (tab.viewType === 'Stack' || tab.viewType === 'PET' || tab.viewType === '3D') {
+    return [createSeedSlot({
       id: 'seed-stack',
       seriesId: tab.seriesId,
       seriesTitle: tab.seriesTitle,
@@ -93,6 +114,7 @@ async function createStackLayoutSeedSlot(
       sourceViewType: tab.viewType,
       viewportKey: tab.viewType === '3D' ? 'volume' : 'single',
       viewId: tab.viewId,
+      imageSrc: tab.imageSrc,
       sliceLabel: tab.sliceLabel,
       windowLabel: tab.windowLabel,
       initialWindowInfo: tab.initialWindowInfo ?? null,
@@ -103,97 +125,7 @@ async function createStackLayoutSeedSlot(
       petInfo: tab.petInfo ?? null,
       pseudocolorPreset: tab.pseudocolorPreset,
       transformState: tab.transformState
-    }),
-    tab.imageSrc,
-    cloneImageSrc
-  )
-}
-
-async function createMprLayoutSeedSlots(
-  tab: ViewerTabItem,
-  cloneImageSrc: CloneLayoutImageSrc
-): Promise<ViewerLayoutSlot[]> {
-  return await Promise.all(
-    MPR_LAYOUT_VIEWPORT_KEYS.map(async (viewportKey) => {
-      return await withClonedPreview(
-        createSeedSlot({
-          id: `seed-${viewportKey}`,
-          seriesId: tab.seriesId,
-          seriesTitle: tab.seriesTitle,
-          viewType: tab.viewType,
-          sourceViewType: tab.viewType,
-          viewportKey,
-          viewId: tab.viewportViewIds?.[viewportKey] ?? null,
-          sliceLabel: tab.viewportSliceLabels?.[viewportKey] ?? '',
-          windowLabel: tab.windowLabel,
-          initialWindowInfo: tab.viewportInitialWindowInfos?.[viewportKey] ?? null,
-          currentWindowInfo:
-            tab.viewportCurrentWindowInfos?.[viewportKey] ??
-            tab.viewportInitialWindowInfos?.[viewportKey] ??
-            null
-        }),
-        tab.viewportImages?.[viewportKey],
-        cloneImageSrc
-      )
-    })
-  )
-}
-
-async function createCompareLayoutSeedSlots(
-  tab: ViewerTabItem,
-  cloneImageSrc: CloneLayoutImageSrc
-): Promise<ViewerLayoutSlot[]> {
-  return await Promise.all(
-    COMPARE_LAYOUT_PANE_KEYS.map(async (paneKey) => {
-      const modality = String(tab.compareSeriesModalities?.[paneKey] ?? '').trim().toUpperCase()
-      const viewType = modality === 'PT' || modality === 'PET' ? 'PET' : 'Stack'
-      return await withClonedPreview(
-        createSeedSlot({
-          id: `seed-${paneKey}`,
-          seriesId: tab.compareSeriesIds?.[paneKey] ?? null,
-          seriesTitle: tab.compareSeriesTitles?.[paneKey] ?? null,
-          viewType,
-          sourceViewType: 'CompareStack',
-          viewportKey: paneKey,
-          viewId: tab.compareViewIds?.[paneKey] ?? null,
-          sliceLabel: tab.compareSliceLabels?.[paneKey] ?? '',
-          windowLabel: tab.compareWindowLabels?.[paneKey] ?? '',
-          initialWindowInfo: tab.compareInitialWindowInfos?.[paneKey] ?? null,
-          currentWindowInfo:
-            tab.compareCurrentWindowInfos?.[paneKey] ??
-            tab.compareInitialWindowInfos?.[paneKey] ??
-            null
-        }),
-        tab.compareImages?.[paneKey],
-        cloneImageSrc
-      )
-    })
-  )
-}
-
-async function createLayoutSeedSlots(
-  tab: ViewerTabItem | null,
-  cloneImageSrc: CloneLayoutImageSrc
-): Promise<ViewerLayoutSlot[]> {
-  if (!tab) {
-    return []
-  }
-
-  if (tab.viewType === 'CompareStack') {
-    return await createCompareLayoutSeedSlots(tab, cloneImageSrc)
-  }
-  if (tab.viewType === 'MPR' || tab.viewType === '4D') {
-    return await createMprLayoutSeedSlots(tab, cloneImageSrc)
-  }
-  if (tab.viewType === 'Stack' || tab.viewType === 'PET' || tab.viewType === '3D') {
-    return [await createStackLayoutSeedSlot(tab, cloneImageSrc)]
-  }
-  if (tab.viewType === 'Layout') {
-    return await Promise.all(
-      (tab.layoutSlots ?? []).map(async (slot) => {
-        return await withClonedPreview(slot, slot.imageSrc, cloneImageSrc)
-      })
-    )
+    })]
   }
   return []
 }
@@ -205,13 +137,14 @@ export async function createSeededLayoutSlots(
   preferredViewportKey?: string | null
 ): Promise<ViewerLayoutSlot[]> {
   const baseSlots = template.slots.map((slot) => ({ ...slot }))
-  const rawSeedSlots = await createLayoutSeedSlots(sourceTab, cloneImageSrc)
+  const rawSeedSlots = createLayoutSeedSlots(sourceTab)
   const seedSlots =
     baseSlots.length < rawSeedSlots.length
       ? prioritizeSeedSlots(rawSeedSlots, preferredViewportKey)
       : rawSeedSlots
-  seedSlots.slice(0, baseSlots.length).forEach((seedSlot, index) => {
-    baseSlots[index] = mergeLayoutSlot(baseSlots[index]!, seedSlot)
-  })
+  await Promise.all(seedSlots.slice(0, baseSlots.length).map(async (slot, index) => {
+    const preview = await cloneImageSrc(slot.imageSrc)
+    baseSlots[index] = mergeLayoutSlot(baseSlots[index]!, { ...slot, ...preview })
+  }))
   return baseSlots
 }

@@ -26,7 +26,8 @@ import {
   createEmptyOrientationInfo,
   FUSION_OVERLAY_AXIAL_PANE_KEY,
   FUSION_CT_AXIAL_PANE_KEY,
-  FUSION_PET_AXIAL_PANE_KEY
+  FUSION_PET_AXIAL_PANE_KEY,
+  FUSION_PET_CORONAL_MIP_PANE_KEY
 } from './viewerWorkspaceTabs'
 
 const postApiMock = vi.hoisted(() => vi.fn())
@@ -600,6 +601,178 @@ function createPetHarness(pseudocolorPreset = 'bwinverse') {
 }
 
 describe('useViewerWorkspaceViews tab lifecycle', () => {
+  it('releases every fusion pane and its displayed images when the tab closes', async () => {
+    let sequence = 0
+    const revoke = vi.fn()
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:fusion-' + ++sequence, revokeObjectURL: revoke })
+    const tab = createFusionTab()
+    const panes = tab.fusionViewIds!
+    Object.assign(panes, {
+      [FUSION_CT_AXIAL_PANE_KEY]: 'ct-view',
+      [FUSION_PET_AXIAL_PANE_KEY]: 'pet-view',
+      [FUSION_PET_CORONAL_MIP_PANE_KEY]: 'mip-view'
+    })
+    const { views } = createLifecycleHarness([tab], tab.key)
+    views.updateTabImage(tab.key, { viewId: 'overlay-view', imageFormat: 'webp', fusionInfo: createFusionInfo(2) }, new Uint8Array([1]))
+    views.closeTab(tab.key)
+    await vi.waitFor(() => expect(postApiMock.mock.calls.filter(([name]) => name === 'CloseViewApiV1ViewClosePost')
+      .map(([, request]) => request.viewId).sort()).toEqual(['ct-view', 'mip-view', 'overlay-view', 'pet-view']))
+    expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:fusion-1')
+  })
+
+  it('rebinds the active 4D phase once when its view is also present in the phase cache', () => {
+    const tab = createMprTab()
+    tab.viewType = '4D'
+    tab.fourDPhaseViewIds = { '0': tab.viewportViewIds! }
+    const { views } = createLifecycleHarness([tab], tab.key)
+    views.rebindOpenViews()
+    expect(bindViewMock).toHaveBeenCalledExactlyOnceWith('mpr-ax-view')
+  })
+
+  it.each(['CompareStack', 'PETCTFusion'] as const)('retires the other %s panes after partial creation', async mode => {
+    const ct = createSeriesItem(), pet = { ...createSeriesItem('pet'), modality: 'PT' }
+    const { views, viewerTabs } = createLifecycleHarness([], '', [ct, pet])
+    const created: string[] = [], closed: string[] = []
+    postApiMock.mockImplementation(async (name, payload) => {
+      if (name === 'CreateViewApiV1ViewCreatePost') {
+        if (payload.viewType === 'PET' || payload.viewType === 'FusionPETAxial') throw new Error('Pane unavailable')
+        const viewId = 'view-' + created.length
+        created.push(viewId)
+        return { viewId }
+      }
+      if (name === 'CloseViewApiV1ViewClosePost') closed.push(payload.viewId)
+      return {}
+    })
+    if (mode === 'CompareStack') await views.openSeriesCompare(ct.seriesId, pet.seriesId)
+    else await views.openPetCtFusion(ct.seriesId, pet.seriesId)
+    expect(created).toHaveLength(mode === 'CompareStack' ? 1 : 3)
+    await vi.waitFor(() => expect(closed.sort()).toEqual(created.sort()))
+    expect(viewerTabs.value).toEqual([])
+  })
+
+  it.each(['failure', 'superseded', 'closed'] as const)('keeps layout slot ownership consistent after %s', async outcome => {
+    const a = createSeriesItem('a'), b = createSeriesItem('b'), original = createSeriesItem('original')
+    const tab: ViewerTabItem = { ...createStackTab(), key:'layout', viewType:'Layout', viewId:'', seriesId:original.seriesId,
+      layoutSlots: [{ id:'single', row:0, column:0, rowSpan:1, columnSpan:1, seriesId:original.seriesId,
+        viewType:'Stack', viewId:'original-view' }] }
+    const stage = document.createElement('div')
+    stage.appendChild(createSingleViewportStage())
+    document.body.appendChild(stage)
+    const { views, viewerTabs } = createLifecycleHarness([tab], tab.key, [original, a, b], original.seriesId, stage)
+    let finish!: (value: {viewId: string}) => void
+    let fail!: (error: Error) => void
+    const closed: string[] = []
+    postApiMock.mockImplementation((name, payload) => {
+      if (name === 'CreateViewApiV1ViewCreatePost') {
+        if (payload.seriesId === 'a') return new Promise((resolve, reject) => { finish = resolve; fail = reject })
+        return { viewId: 'b-view' }
+      }
+      if (name === 'CloseViewApiV1ViewClosePost') closed.push(payload.viewId)
+      return {}
+    })
+    try {
+      const changing = views.setLayoutSlotSeries({ tabKey:tab.key, slotId:'single', series:a })
+      await vi.waitFor(() => expect(finish).toBeDefined())
+      expect(closed).toEqual([])
+      if (outcome === 'failure') {
+        fail(new Error('Could not open a'))
+        await changing
+        expect(viewerTabs.value[0].layoutSlots![0].viewId).toBe('original-view')
+        expect(closed).toEqual([])
+      } else {
+        if (outcome === 'closed') views.closeTab(tab.key)
+        else await views.setLayoutSlotSeries({ tabKey:tab.key, slotId:'single', series:b })
+        finish({viewId:'a-view'})
+        await changing
+        expect(viewerTabs.value[0]?.layoutSlots?.[0].viewId).toBe(outcome === 'closed' ? undefined : 'b-view')
+        await vi.waitFor(() => expect(closed.sort()).toEqual(['a-view','original-view']))
+      }
+    } finally { stage.remove() }
+  })
+
+  it.each(['Stack', 'MPR', 'CompareStack', 'PETCTFusion'] as const)('releases %s panes created after a tab closes', async mode => {
+    const ct = createSeriesItem('ct'), pet = { ...createSeriesItem('pet'), modality: 'PT' }
+    const { views, viewerTabs, activeTabKey, isViewLoading } = createLifecycleHarness([], '', [ct, pet])
+    const completions: Array<() => void> = [], closed: string[] = []
+    postApiMock.mockImplementation((name, payload) => {
+      if (name === 'CreateViewApiV1ViewCreatePost') return new Promise(resolve => {
+        const viewId = 'late-' + completions.length
+        completions.push(() => resolve({ viewId }))
+      })
+      if (name === 'CloseViewApiV1ViewClosePost') closed.push(payload.viewId)
+      return {}
+    })
+    const count = mode === 'Stack' ? 1 : mode === 'MPR' ? 3 : mode === 'CompareStack' ? 2 : 4
+    const opening = mode === 'CompareStack' ? views.openSeriesCompare('ct', 'pet')
+      : mode === 'PETCTFusion' ? views.openPetCtFusion('ct', 'pet') : views.openSeriesView('ct', mode)
+    await vi.waitFor(() => expect(completions).toHaveLength(count))
+    views.closeTab(viewerTabs.value[0].key)
+    expect(isViewLoading.value).toBe(false)
+    completions.forEach(complete => complete())
+    await opening
+    expect(viewerTabs.value).toEqual([])
+    expect(activeTabKey.value).toBe('')
+    await vi.waitFor(() => expect(closed).toHaveLength(count))
+  })
+
+  it('keeps the requested source title and current focus when two stack views open concurrently', async () => {
+    const { views, viewerTabs, activeTabKey } = createLifecycleHarness([], '', [createSeriesItem('first'), createSeriesItem('second')])
+    let complete!: () => void
+    postApiMock.mockImplementation((name, payload) => {
+      if (name !== 'CreateViewApiV1ViewCreatePost') return {}
+      if (payload.seriesId === 'first') return new Promise(resolve => { complete = () => resolve({ viewId: 'first-view' }) })
+      return { viewId: 'second-view' }
+    })
+    const first = views.openSeriesView('first', 'Stack')
+    await vi.waitFor(() => expect(complete).toBeDefined())
+    await views.openSeriesView('second', 'Stack')
+    complete()
+    await first
+    expect(viewerTabs.value.find(tab => tab.seriesId === 'first')?.title).toContain('first')
+    expect(viewerTabs.value.find(tab => tab.key === activeTabKey.value)?.seriesId).toBe('second')
+  })
+
+  it('closes a late-created MPR volume pane and shares duplicate layout requests', async () => {
+    const tab = createMprTab()
+    tab.viewId = ''
+    const { views } = createLifecycleHarness([tab], tab.key)
+    let complete!: () => void
+    const creations: string[] = []
+    postApiMock.mockImplementation((name, body) => {
+      if (name !== 'CreateViewApiV1ViewCreatePost') return {}
+      creations.push(body.seriesId)
+      return new Promise(resolve => { complete = () => resolve({ viewId: 'late-volume' }) })
+    })
+    const a = views.ensureMprVolumeView(tab.key)
+    const b = views.ensureMprVolumeView(tab.key)
+    await vi.waitFor(() => expect(complete).toBeDefined())
+    expect(creations).toHaveLength(1)
+    views.closeTab(tab.key)
+    complete()
+    await Promise.all([a, b])
+    await vi.waitFor(() => expect(postApiMock).toHaveBeenCalledWith('CloseViewApiV1ViewClosePost', { viewId: 'late-volume' }))
+  })
+
+  it('retains the source layout and retires staged views if applying another template fails', async () => {
+    const slot = (id: string, viewId: string | null) => ({
+      id, row: 0, column: 0, rowSpan: 1, columnSpan: 1, seriesId: id, viewType: 'Stack' as const, viewId
+    })
+    const tab = { ...createStackTab(), viewId: '', viewType: 'Layout' as const,
+      layoutSlots: [slot('kept', 'existing-view'), slot('success', null), slot('failure', null)] }
+    const { views, viewerTabs } = createLifecycleHarness([tab], tab.key,
+      [createSeriesItem(tab.seriesId), ...tab.layoutSlots.map(s => createSeriesItem(s.id))])
+    const closed: string[] = []
+    postApiMock.mockImplementation((name, body) => {
+      if (name === 'CloseViewApiV1ViewClosePost') closed.push(body.viewId)
+      if (name !== 'CreateViewApiV1ViewCreatePost') return {}
+      if (body.seriesId === 'failure') return Promise.reject(new Error('no view'))
+      return { viewId: 'new-' + body.seriesId }
+    })
+    await views.openLayoutView(createUniformLayoutTemplate(2, 2)).catch(() => undefined)
+    expect(viewerTabs.value[0].layoutSlots).toEqual(tab.layoutSlots)
+    await vi.waitFor(() => expect(closed).toEqual(['new-success']))
+  })
+
   function delayedFourDOpen() {
     const series=createSeriesItem('temporal')
     const phases=[{phaseIndex:0,label:'A',seriesId:'a'},{phaseIndex:1,label:'B',seriesId:'b'}]
@@ -1001,6 +1174,14 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
 
       expect(readWindowLabel(viewerTabs.value[0]), label).toBe(expectedWindowLabel)
     })
+  })
+
+  it('preserves low-contrast MR window values on the stack frame label', () => {
+    const tab = createStackTab()
+    const { viewerTabs, views } = createLifecycleHarness([tab], tab.key)
+    views.updateTabImage(tab.key, { viewId: tab.viewId, imageFormat: 'png', renderIntent: 'pixel-only',
+      window_info: { ww: 0.0147, wl: 0.0075 } }, new Uint8Array([1]))
+    expect(viewerTabs.value[0].windowLabel).toBe('WW 0.0147  WL 0.0075')
   })
 
   it('opens a 3D tab by creating a backend view and selecting the volume viewport', async () => {
@@ -1990,7 +2171,7 @@ describe('useViewerWorkspaceViews overlay payload preservation', () => {
     expect(tab.initialWindowInfo).toEqual({ ww: 900, wl: 120 })
   })
 
-  it('rounds window labels and corner tags from decimal image updates', () => {
+  it('preserves decimal window labels and corner tags from image updates', () => {
     let urlIndex = 0
     vi.stubGlobal('URL', {
       createObjectURL: vi.fn(() => `blob:stack-${++urlIndex}`),
@@ -2010,8 +2191,8 @@ describe('useViewerWorkspaceViews overlay payload preservation', () => {
     )
 
     const tab = viewerTabs.value[0]
-    expect(tab.windowLabel).toBe('WW 889  WL 43')
-    expect(tab.cornerInfo.tags?.windowLevel).toEqual(['WW 889  WL 43'])
+    expect(tab.windowLabel).toBe('WW 888.6  WL 43.4')
+    expect(tab.cornerInfo.tags?.windowLevel).toEqual(['WW 888.6  WL 43.4'])
   })
 
   it('treats stack pixel-only updates as image/window changes without overlay or transform changes', () => {

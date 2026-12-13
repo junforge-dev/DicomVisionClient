@@ -8,7 +8,7 @@ import { ORGAN_MASKS } from '../../../composables/segmentation/useOrganMasks'
 import { SINGLE_CT_ACTIVITY } from '../../../composables/segmentation/singleCtActivity'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
 import { organLabel, reasonLabel } from '../../../composables/segmentation/localAiPresentation'
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; openSettings: [] }>()
 const props = defineProps<{ closable?: boolean }>()
 const state = inject(ORGAN_MASKS, null)
 const singleBusy = inject(SINGLE_CT_ACTIVITY, null)
@@ -70,6 +70,10 @@ const displayName = (mask: { label: string; organ_code: string }): string =>
     </template>
     <p v-if="state?.error.value" role="status">{{ reasonLabel(state.error.value, zh) }}</p>
     <p v-else-if="state && !state.canEdit.value && state.masks.value.length" role="status">{{ zh ? '等待确认切片' : 'Waiting for confirmed slice' }}</p>
+    <button v-if="closable && state?.error.value === 'local_ai_unavailable'" type="button"
+      class="measure" data-testid="organ-mask-open-ai-settings" @click="emit('openSettings')">
+      <AppIcon name="settings" :size="16" />{{ zh ? '打开本地 AI 设置' : 'Open local AI settings' }}
+    </button>
     <NoduleReviewPanel v-if="!closable"/>
   </section>
 </template>

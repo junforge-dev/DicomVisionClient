@@ -141,7 +141,7 @@ describe('ViewportMeasurementOverlay', () => {
     })
 
     const measurementSvg = wrapper.find('svg.absolute')
-    expect(wrapper.findAll('svg.absolute')).toHaveLength(1)
+    expect(wrapper.get('[data-measurement-handles]').findAll('[data-measurement-handle]')).toHaveLength(4)
     expect(measurementSvg.findAll('line')).toHaveLength(2)
     expect(measurementSvg.findAll('rect')).toHaveLength(2)
     expect(wrapper.text()).toContain('12.4 mm')

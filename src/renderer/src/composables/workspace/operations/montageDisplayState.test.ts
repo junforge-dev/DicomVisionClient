@@ -55,6 +55,14 @@ describe('montageDisplayState', () => {
     expect(next.montageDisplayRevision).toBe(4)
   })
 
+  it('preserves a low-contrast MR window in the rendered montage state and corner labels', () => {
+    const window = { ww: 0.0147, wl: 0.0075 }
+    const next = commitMontageWindowInfo(createMontageTab({ seriesModality: 'MR' }), window)
+    expect(next.currentWindowInfo).toEqual(window)
+    expect(next.windowLabel).toBe('WW 0.0147 / WL 0.0075')
+    expect(next.cornerInfo.tags?.windowLevel).toEqual(['W: 0.0147 L: 0.0075'])
+  })
+
   it('preserves fractional PET window widths instead of applying the CT minimum', () => {
     const next = commitMontageWindowInfo(
       createMontageTab({

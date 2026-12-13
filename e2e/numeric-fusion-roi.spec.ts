@@ -1,5 +1,5 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
-import { resolve } from 'node:path'
 import { setMeasurementPrecision } from './measurement-settings'
 
 async function openAndDraw(page: Page, folder: string) {
@@ -8,7 +8,7 @@ async function openAndDraw(page: Page, folder: string) {
   await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
   const picker = page.waitForEvent('filechooser')
   await page.getByRole('button', { name: /上传文件夹/ }).click()
-  await (await picker).setFiles(resolve('test-results', folder))
+  await (await picker).setFiles(fixturePath(folder))
   await page.getByText('Fusion CT truth', { exact: true }).click({ button: 'right' })
   await page.getByText('PET/CT 融合浏览', { exact: true }).click()
   const stage = page.locator('.viewer-viewport[data-viewport-key="fusion-overlay-ax"]')
@@ -44,7 +44,7 @@ test('fusion rectangle reports both calibrated modalities from the registered pl
     expect(box.x + box.width).toBeLessThanOrEqual(pane.x + pane.width)
     expect(box.y + box.height).toBeLessThanOrEqual(pane.y + pane.height)
   }
-  await page.screenshot({ path: 'test-results/fusion-dual-roi.png' })
+  await page.screenshot({ path: test.info().outputPath('fusion-dual-roi.png') })
   await page.getByTitle('导出 选项', { exact: true }).click()
   const response = page.waitForResponse(r => r.url().endsWith('/view/export'))
   const download = page.waitForEvent('download')
@@ -58,7 +58,7 @@ test('fusion rectangle reports both calibrated modalities from the registered pl
     expect.objectContaining({ name: 'CT mean', value: 30, unit: 'HU' }),
     expect.objectContaining({ name: 'PET mean', value: 7 })
   ]))
-  await (await download).saveAs('test-results/fusion-dual-roi-sr.dcm')
+  await (await download).saveAs(test.info().outputPath('fusion-dual-roi-sr.dcm'))
   expect(errors).toEqual([])
 })
 

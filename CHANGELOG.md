@@ -1,5 +1,12 @@
 # Changelog
 
+## v3.6.0 Pre-release
+
+- 修复桌面首次打开、连续打开文件和追加切片时的漏载，切换影像后重新核对旧测量的来源。
+- 新增标准 DICOM SEG 查看、编辑和导出，支持重开后核对分割。改进 MR 自动窗与 VOI LUT 显示。
+- Windows 安装包、Web 静态包和 Windows 服务端在同一草稿内核对。Web 压缩包默认连接同源后端。
+- 详见[升级说明](release-notes/v3.6.0.md)。
+
 ## v3.5.0 Pre-release - 2026-12-08
 
 - 后端核心算法与解析能力统一迁移至 `junforge-dev/isotome`（`v0.1.0`），与 VoxPlane 共享像素编解码、MPR/CPR、PET 定量、物理 QA、PACS 与本地 AI 校验逻辑。

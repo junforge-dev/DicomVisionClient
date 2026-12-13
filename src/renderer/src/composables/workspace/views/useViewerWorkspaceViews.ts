@@ -1,7 +1,9 @@
+import { formatWindowNumber } from '../../../utils/windowValue'
+import { imagingModeController } from '../../../rendering/modes/imagingMode'
 import { nextTick, watch, type ComputedRef, type Ref } from 'vue'
 import type { LocalAiTarget } from '../../segmentation/useLocalAi'
 import { VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
-import { copySliceDisplays, getSliceViewport, resizeSliceViewport } from '../../../rendering/slice/runtime'
+import { copySliceDisplays, getSliceViewport, invalidateCachedSeries, resizeSliceViewport } from '../../../rendering/slice/runtime'
 import { resolveBackendAssetUrl } from '../../../services/apiBase'
 import { getWorkspaceId, WORKSPACE_HEADER } from '../../../services/workspaceIdentity'
 import { stripVolumeCornerInfo } from '../../ui/viewportCornerInfo'
@@ -216,8 +218,10 @@ interface ViewerWorkspaceViewsOptions {
   isViewLoading: Ref<boolean>
   message: Ref<string>
   onViewUnavailable?: (notice: ViewUnavailableNotice) => void
-  // IDs released by their original owner still need ordinary local teardown.
-  onBeforeCloseTab?: (tab: ViewerTabItem) => ReadonlySet<string> | void
+  onBackgroundRenderError?: (message: string) => void
+  onBeforeCloseTab?: (tab: ViewerTabItem) => void
+  // A staged workspace view must be closed through the backend that created it.
+  onReleaseView?: (viewId: string) => boolean
   selectedSeries: ComputedRef<FolderSeriesItem | null>
   selectedSeriesId: Ref<string>
   seriesCornerInfoMap: Ref<Record<string, CornerInfo>>
@@ -256,6 +260,7 @@ interface ViewSizeUpdate {
 }
 
 interface MontageDisplayConfigPayload {
+  sourceVoiLut?: boolean
   seriesId: string
   modality: string
   windowInfo: WindowLevelInfo
@@ -411,7 +416,7 @@ function formatWindowInfoValue(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(Number(value))) {
     return '-'
   }
-  return String(Math.round(Number(value)))
+  return formatWindowNumber(Number(value))
 }
 
 function formatWindowInfoLabel(ww: number | null | undefined, wl: number | null | undefined): string | null {
@@ -718,17 +723,21 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     return session
   }
 
-  let fourDLoading: { session: FourDSession } | undefined
-  function beginViewLoading(owner?: { session: FourDSession }): void {
-    fourDLoading = owner
+  let loadingOwner: { tabKey: string } | undefined
+  function beginViewLoading(owner: { tabKey: string }): void {
+    loadingOwner = owner
     options.isViewLoading.value = true
   }
-  function finishFourDLoading(owner: { session: FourDSession }): void {
-    if (fourDLoading !== owner) return
-    fourDLoading = undefined
+  function finishViewLoading(owner: { tabKey: string }): void {
+    if (loadingOwner !== owner) return
+    loadingOwner = undefined
     options.isViewLoading.value = false
   }
   const fourDManifestRequests = new Map<string, Promise<FourDPhasesResponse | null>>()
+  const paneOpenRequests = createKeyedLatestRequestGuard<string>()
+  const mprVolumeRequests = new Map<string, Promise<void>>()
+  const layoutOpenRequests = createKeyedLatestRequestGuard<string>()
+  const layoutSlotRequests = createKeyedLatestRequestGuard<string>()
   const tagRequestGuard = createKeyedLatestRequestGuard<string>()
   const fourDPhaseRenderTracker = new FourDPhaseRenderTracker()
   let fourDSyncSequence = 0
@@ -799,7 +808,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     if (lock?.tabKey === batch.tabKey && lock.phaseKey === batch.phaseKey) {
       options.clearActiveMprCrosshairDragLock?.()
     }
-    void renderTab(batch.tabKey, true)
+    void renderTabInBackground(batch.tabKey, true)
   }
 
   async function presentMprFrameBatch(batch: PendingMprFrameBatch): Promise<void> {
@@ -1047,17 +1056,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   }
 
   function hasBackendViewForTab(tab: ViewerTabItem | null | undefined): boolean {
-    if (!tab) {
-      return false
-    }
-    return (
-      Boolean(tab.viewId) ||
-      Object.values(tab.compareViewIds ?? {}).some(Boolean) ||
-      Object.values(tab.fusionViewIds ?? {}).some(Boolean) ||
-      Object.values(tab.viewportViewIds ?? {}).some(Boolean) ||
-      getLayoutSlotViewIds(tab).length > 0 ||
-      getFourDPhaseBackendViewIds(tab).length > 0
-    )
+    return Boolean(tab && getTabViewIds(tab).length)
   }
 
   function closeIncompleteTab(tabKey: string): void {
@@ -1121,11 +1120,16 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       .filter((viewId): viewId is string => Boolean(viewId))
   }
 
-  function releaseLayoutSlotViewIds(viewIds: string[]): void {
-    releaseBackendViews(viewIds)
-    viewIds.forEach((viewId) => {
-      viewSizeCache.delete(viewId)
-    })
+  function getTabViewIds(tab: ViewerTabItem): string[] {
+    const ids = [
+      tab.viewId,
+      ...Object.values(tab.compareViewIds ?? {}),
+      ...Object.values(tab.fusionViewIds ?? {}),
+      ...Object.values(tab.viewportViewIds ?? {}),
+      ...getFourDPhaseBackendViewIds(tab),
+      ...getLayoutSlotViewIds(tab)
+    ]
+    return [...new Set(ids.filter((id): id is string => Boolean(id)))]
   }
 
   function releaseDiscardedLayoutSlotViews(
@@ -1141,44 +1145,11 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       .map((slot) => slot.viewId ?? '')
       .filter((viewId): viewId is string => Boolean(viewId) && !nextViewIds.has(viewId))
     if (discardedViewIds.length) {
-      releaseLayoutSlotViewIds(discardedViewIds)
+      releaseBackendViews(discardedViewIds)
     }
   }
 
-  function releaseTabRenderResources(tab: ViewerTabItem): void {
-    releaseBackendViews([
-      tab.viewId,
-      ...Object.values(tab.compareViewIds ?? {}),
-      ...Object.values(tab.fusionViewIds ?? {}),
-      ...Object.values(tab.viewportViewIds ?? {}),
-      ...getFourDPhaseBackendViewIds(tab),
-      ...getLayoutSlotViewIds(tab)
-    ])
-    if (tab.viewId) {
-      options.clearPendingVolumeConfig(tab.viewId)
-      viewSizeCache.delete(tab.viewId)
-    }
-    Object.values(tab.compareViewIds ?? {}).forEach((viewId) => {
-      if (viewId) {
-        viewSizeCache.delete(viewId)
-      }
-    })
-    Object.values(tab.fusionViewIds ?? {}).forEach((viewId) => {
-      if (viewId) {
-        viewSizeCache.delete(viewId)
-      }
-    })
-    Object.values(tab.viewportViewIds ?? {}).forEach((viewId) => {
-      if (viewId) {
-        viewSizeCache.delete(viewId)
-      }
-    })
-    getFourDPhaseBackendViewIds(tab).forEach((viewId) => {
-      viewSizeCache.delete(viewId)
-    })
-    getLayoutSlotViewIds(tab).forEach((viewId) => {
-      viewSizeCache.delete(viewId)
-    })
+  function revokeTabImages(tab: ViewerTabItem): void {
     revokeObjectUrlIfNeeded(tab.imageSrc)
     Object.values(tab.compareImages ?? {}).forEach(revokeObjectUrlIfNeeded)
     Object.values(tab.fusionImages ?? {}).forEach(revokeObjectUrlIfNeeded)
@@ -1197,38 +1168,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         .map((slot) => slot.viewId ?? '')
         .filter((viewId): viewId is string => Boolean(viewId))
     )
-    const sourceViewIds = [
-      tab.viewId,
-      ...Object.values(tab.compareViewIds ?? {}),
-      ...Object.values(tab.fusionViewIds ?? {}),
-      ...Object.values(tab.viewportViewIds ?? {}),
-      ...getFourDPhaseBackendViewIds(tab),
-      ...getLayoutSlotViewIds(tab)
-    ].filter((viewId): viewId is string => Boolean(viewId))
-    const discardedViewIds = [...new Set(sourceViewIds)].filter((viewId) => !retainedViewIds.has(viewId))
-    if (discardedViewIds.length) {
-      releaseBackendViews(discardedViewIds)
-      discardedViewIds.forEach((viewId) => viewSizeCache.delete(viewId))
-    }
-    revokeObjectUrlIfNeeded(tab.imageSrc)
-    Object.values(tab.compareImages ?? {}).forEach(revokeObjectUrlIfNeeded)
-    Object.values(tab.fusionImages ?? {}).forEach(revokeObjectUrlIfNeeded)
-    Object.values(tab.fusionLayerImages ?? {}).forEach((layerImages) => revokeObjectUrlIfNeeded(layerImages?.pet))
-    Object.values(tab.viewportImages ?? {}).forEach(revokeObjectUrlIfNeeded)
-    Object.values(tab.fourDPhaseCache ?? {}).forEach((phaseCache) => {
-      Object.values(phaseCache.viewportImages ?? {}).forEach(revokeObjectUrlIfNeeded)
-    })
-  }
-
-  function resolveSeriesLayoutPreviewSrc(series: FolderSeriesItem): string {
-    const phasePreview = series.fourDPhases?.find((phase) => phase.imageSrc || phase.viewportImages?.['mpr-ax'])
-    return resolveBackendAssetUrl(
-      series.thumbnailSrc ||
-        series.thumbnailUrl ||
-        phasePreview?.imageSrc ||
-        phasePreview?.viewportImages?.['mpr-ax'] ||
-        ''
-    )
+    releaseBackendViews(getTabViewIds(tab).filter((id) => !retainedViewIds.has(id)))
+    revokeTabImages(tab)
   }
 
   function getSeriesLayoutSliceLabel(series: FolderSeriesItem): string {
@@ -1305,8 +1246,15 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     }
   }
 
-  async function hydrateLayoutSlots(slots: ViewerLayoutSlot[], forceNewViews: boolean): Promise<ViewerLayoutSlot[]> {
-    return await Promise.all(slots.map((slot) => createLayoutSlotView(slot, forceNewViews)))
+  async function hydrateLayoutSlots(slots: ViewerLayoutSlot[]): Promise<ViewerLayoutSlot[]> {
+    const results = await Promise.allSettled(slots.map(slot => createLayoutSlotView(slot, false)))
+    const created = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+    const failure = results.find(result => result.status === 'rejected')
+    if (failure?.status === 'rejected') {
+      releaseDiscardedLayoutSlotViews(created, slots)
+      throw failure.reason
+    }
+    return created
   }
 
   async function emitLayoutPseudocolorOperations(slots: ViewerLayoutSlot[], presetOverride?: string): Promise<void> {
@@ -1402,6 +1350,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   ): Promise<{ windowInfo: WindowLevelInfo; petInfo: PetInfo | null }> {
     const workspaceId = getWorkspaceId()
     const params = new URLSearchParams({ seriesId, workspaceId })
+    const sourceRevision = options.seriesList.value.find(series => series.seriesId === seriesId)?.sourceRevision
+    if (sourceRevision) params.set('sourceRevision', sourceRevision)
     if (petUnit) {
       params.set('petUnit', petUnit)
     }
@@ -1426,7 +1376,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       throw new Error(viewMessage('后端返回了无效的平铺显示范围。', 'The backend returned an invalid montage display range.'))
     }
     return {
-      windowInfo: { ww, wl },
+      windowInfo: payload.sourceVoiLut ? { ww, wl, sourceVoiLut: true } : { ww, wl },
       petInfo: payload.petInfo
         ? normalizePetInfoPayload(payload.petInfo, createDefaultPetInfo(seriesId))
         : null
@@ -1609,66 +1559,38 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     return 'AX'
   }
 
-  async function createMprViewportViews(seriesId: string, viewGroupKey?: string,
-    phaseBinding?:{fourDSourceSeriesId:string;expectedStablePhaseKey:string}): Promise<Record<MprViewportKey, string>> {
-    const { postApi } = await loadTypedApi()
-    const responses = await Promise.allSettled(
-      MPR_VIEWPORT_KEYS.map(async (viewportKey) => {
-        const data = await postApi('CreateViewApiV1ViewCreatePost', {
-          seriesId,
-          viewType: getCreateViewTypeForViewport(viewportKey),
-          ...phaseBinding,
-          ...(viewGroupKey ? { viewGroupKey } : {})
-        })
-        return [viewportKey, data.viewId] as const
-      })
-    )
-
-    const createdViewIds = responses.flatMap((result) => result.status === 'fulfilled' ? [result.value[1]] : [])
-    const failedResponse = responses.find((result) => result.status === 'rejected')
-    if (failedResponse?.status === 'rejected') {
-      releaseBackendViews(createdViewIds)
-      throw failedResponse.reason
+  async function createPaneViewIds<K extends string>(
+    keys: readonly K[],
+    create: (key: K) => Promise<{ viewId: string }>
+  ): Promise<Record<K, string>> {
+    const results = await Promise.allSettled(keys.map(async key => [key, (await create(key)).viewId] as const))
+    const entries = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+    const failed = results.find(result => result.status === 'rejected')
+    if (failed?.status === 'rejected') {
+      releaseBackendViews(entries.map(([, id]) => id))
+      throw failed.reason
     }
+    return Object.fromEntries(entries) as Record<K, string>
+  }
 
-    return responses.reduce(
-      (accumulator, result) => {
-        if (result.status !== 'fulfilled') {
-          return accumulator
-        }
-        const [viewportKey, viewId] = result.value
-        return {
-          ...accumulator,
-          [viewportKey]: viewId
-        }
-      },
-      createEmptyMprViewIds()
-    )
+  async function createMprViewportViews(seriesId: string, viewGroupKey?: string,
+    phaseBinding?: { fourDSourceSeriesId: string; expectedStablePhaseKey: string }): Promise<Record<MprViewportKey, string>> {
+    const { postApi } = await loadTypedApi()
+    return createPaneViewIds(MPR_VIEWPORT_KEYS, viewportKey => postApi('CreateViewApiV1ViewCreatePost', {
+      seriesId,
+      viewType: getCreateViewTypeForViewport(viewportKey),
+      ...phaseBinding,
+      ...(viewGroupKey ? { viewGroupKey } : {})
+    }))
   }
 
   async function createCompareStackViewIds(sourceSeriesId: string, targetSeriesId: string): Promise<Record<CompareStackPaneKey, string>> {
-    const seriesByPane = createComparePaneRecord((paneKey) =>
-      paneKey === COMPARE_STACK_SOURCE_PANE_KEY ? sourceSeriesId : targetSeriesId
-    )
     const { postApi } = await loadTypedApi()
-    const entries = await Promise.all(
-      COMPARE_STACK_PANE_KEYS.map(async (viewportKey) => {
-        const series = options.seriesList.value.find((item) => item.seriesId === seriesByPane[viewportKey])
-        const data = await postApi('CreateViewApiV1ViewCreatePost', {
-          seriesId: seriesByPane[viewportKey],
-          viewType: isPetSeries(series) ? 'PET' : 'Stack'
-        })
-        return [viewportKey, data.viewId] as const
-      })
-    )
-
-    return entries.reduce(
-      (accumulator, [viewportKey, viewId]) => ({
-        ...accumulator,
-        [viewportKey]: viewId
-      }),
-      createEmptyCompareViewIds()
-    )
+    return createPaneViewIds(COMPARE_STACK_PANE_KEYS, paneKey => {
+      const seriesId = paneKey === COMPARE_STACK_SOURCE_PANE_KEY ? sourceSeriesId : targetSeriesId
+      const series = options.seriesList.value.find(item => item.seriesId === seriesId)
+      return postApi('CreateViewApiV1ViewCreatePost', { seriesId, viewType: isPetSeries(series) ? 'PET' : 'Stack' })
+    })
   }
 
   function getCreateViewTypeForFusionPane(paneKey: FusionPaneKey): BackendCreateViewType {
@@ -1690,26 +1612,13 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     viewGroupKey: string
   ): Promise<Record<FusionPaneKey, string>> {
     const { postApi } = await loadTypedApi()
-    const entries = await Promise.all(
-      FUSION_PANE_KEYS.map(async (paneKey) => {
-        const data = await postApi('CreateViewApiV1ViewCreatePost', {
-          seriesId: ctSeriesId,
-          secondarySeriesId: petSeriesId,
-          viewType: getCreateViewTypeForFusionPane(paneKey),
-          fusionPaneRole: paneKey,
-          viewGroupKey
-        })
-        return [paneKey, data.viewId] as const
-      })
-    )
-
-    return entries.reduce(
-      (accumulator, [paneKey, viewId]) => ({
-        ...accumulator,
-        [paneKey]: viewId
-      }),
-      createEmptyFusionViewIds()
-    )
+    return createPaneViewIds(FUSION_PANE_KEYS, paneKey => postApi('CreateViewApiV1ViewCreatePost', {
+      seriesId: ctSeriesId,
+      secondarySeriesId: petSeriesId,
+      viewType: getCreateViewTypeForFusionPane(paneKey),
+      fusionPaneRole: paneKey,
+      viewGroupKey
+    }))
   }
 
   function getFourDMprStateSourceViewId(tab: ViewerTabItem): string {
@@ -1964,32 +1873,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   }
 
   function rebindOpenViews(): void {
-    options.viewerTabs.value.forEach((tab) => {
-      if (tab.viewId) {
-        bindView(tab.viewId)
-      }
-      Object.values(tab.compareViewIds ?? {}).forEach((viewId) => {
-        if (viewId) {
-          bindView(viewId)
-        }
-      })
-      Object.values(tab.fusionViewIds ?? {}).forEach((viewId) => {
-        if (viewId) {
-          bindView(viewId)
-        }
-      })
-      Object.values(tab.viewportViewIds ?? {}).forEach((viewId) => {
-        if (viewId) {
-          bindView(viewId)
-        }
-      })
-      getLayoutSlotViewIds(tab).forEach((viewId) => {
-        bindView(viewId)
-      })
-      getFourDPhaseBackendViewIds(tab).forEach((viewId) => {
-        bindView(viewId)
-      })
-    })
+    const viewIds = new Set(options.viewerTabs.value.flatMap(getTabViewIds))
+    viewIds.forEach((viewId) => bindView(viewId))
   }
 
   async function ensureFourDPhaseCornerInfos(
@@ -2014,16 +1899,15 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       return existingRequest
     }
 
-    const request = (async () => {
-      const { postApi } = await loadTypedApi()
+    const request: Promise<FourDPhasesResponse | null> = loadTypedApi().then(async ({ postApi }) => {
       const data = await postApi('GetFourDPhasesApiV1DicomFourDPhasesPost', { seriesId })
       const manifest = normalizeFourDManifestResponse(data, seriesId)
-      if (!manifest) {
+      if (!manifest || fourDManifestRequests.get(seriesId) !== request) {
         return null
       }
       options.seriesList.value = mergeFourDManifestIntoSeriesList(options.seriesList.value, seriesId, manifest)
       return manifest
-    })()
+    })
 
     fourDManifestRequests.set(seriesId, request)
     try {
@@ -2035,7 +1919,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       }
       return null
     } finally {
-      fourDManifestRequests.delete(seriesId)
+      if (fourDManifestRequests.get(seriesId) === request) fourDManifestRequests.delete(seriesId)
     }
   }
 
@@ -2608,6 +2492,10 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         }
         if (incomingImageSrc == null) {
           incomingImageSrc = imageUrlRegistry.create(imageBinary, mimeType, finalExportFrame(payload))
+        }
+        if (payload.viewId) {
+          if (incomingImageSrc.startsWith('slice:')) imagingModeController.clearRemoteFrameIdentity(payload.viewId)
+          else imagingModeController.recordRemoteFrameIdentity(payload.viewId, payload.frameId, payload.dataVersion)
         }
         if (!exportMetadataMatches) invalidateRenderedExportToken(incomingImageSrc)
         return incomingImageSrc
@@ -4807,45 +4695,76 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     return renderTabScheduler.schedule(tabKey, force)
   }
 
+  async function renderTabInBackground(tabKey: string, force = false): Promise<void> {
+    const tab = options.viewerTabs.value.find(item => item.key === tabKey)
+    if (!tab) return
+    const viewIds = getTabViewIds(tab)
+    try {
+      await renderTab(tabKey, force)
+    } catch (error) {
+      const active = options.viewerTabs.value.find(item => item.key === options.activeTabKey.value)
+      if (!active || active.key !== tabKey || !getTabViewIds(active).some(id => viewIds.includes(id))) return
+      const detail = resolveBackendErrorDetail(error)
+      const title = viewMessage('影像渲染失败，请重试或重新加载序列。', 'Could not render the image. Retry or reload the series.')
+      const message = detail ? title + ' ' + detail : title
+      options.message.value = message
+      options.onBackgroundRenderError?.(message)
+    }
+  }
+
   async function ensureMprVolumeView(tabKey: string): Promise<void> {
     const tab = options.viewerTabs.value.find((item) => item.key === tabKey)
     if (!tab || tab.viewType !== 'MPR' || tab.viewId) {
       return
     }
 
-    const { postApi } = await loadTypedApi()
-    const data = await postApi('CreateViewApiV1ViewCreatePost', {
-      seriesId: tab.seriesId,
-      viewType: '3D'
-    })
-    const volumeConfig = tab.volumeRenderConfig ?? null
-    const volumePreset = tab.volumePreset
-    const surfaceConfig = tab.surfaceRenderConfig ?? createDefaultSurfaceRenderConfig()
+    const pending = mprVolumeRequests.get(tabKey)
+    if (pending) return pending
+    const request = loadTypedApi().then(async ({ postApi }) => {
+      const data = await postApi('CreateViewApiV1ViewCreatePost', {
+        seriesId: tab.seriesId,
+        viewType: '3D'
+      })
+      if (mprVolumeRequests.get(tabKey) !== request ||
+          !options.viewerTabs.value.some(item => item.key === tabKey && item.viewType === 'MPR')) {
+        releaseBackendViews([data.viewId])
+        return
+      }
+      const volumeConfig = tab.volumeRenderConfig ?? null
+      const volumePreset = tab.volumePreset
+      const surfaceConfig = tab.surfaceRenderConfig ?? createDefaultSurfaceRenderConfig()
 
-    options.viewerTabs.value = options.viewerTabs.value.map((item) =>
-      item.key === tabKey && item.viewType === 'MPR'
-        ? {
-            ...item,
-            viewId: data.viewId,
-            imageSrc: '',
-            loadingProgress: null,
-            orientation: createEmptyOrientationInfo(),
-            transformState: createDefaultTransformInfo(),
-            volumePreset,
-            volumeRenderConfig: volumeConfig,
-            render3dMode: tab.render3dMode ?? 'volume',
-            surfaceRenderConfig: surfaceConfig,
-            volumeRenderOptions: normalizeVolumeRenderOptions(tab.volumeRenderOptions, createDefaultVolumeRenderOptions())
-          }
-        : item
-    )
-    bindView(data.viewId)
+      options.viewerTabs.value = options.viewerTabs.value.map((item) =>
+        item.key === tabKey && item.viewType === 'MPR'
+          ? {
+              ...item,
+              viewId: data.viewId,
+              imageSrc: '',
+              loadingProgress: null,
+              orientation: createEmptyOrientationInfo(),
+              transformState: createDefaultTransformInfo(),
+              volumePreset,
+              volumeRenderConfig: volumeConfig,
+              render3dMode: tab.render3dMode ?? 'volume',
+              surfaceRenderConfig: surfaceConfig,
+              volumeRenderOptions: normalizeVolumeRenderOptions(tab.volumeRenderOptions, createDefaultVolumeRenderOptions())
+            }
+          : item
+      )
+      bindView(data.viewId)
+    })
+    mprVolumeRequests.set(tabKey, request)
+    try {
+      await request
+    } finally {
+      if (mprVolumeRequests.get(tabKey) === request) mprVolumeRequests.delete(tabKey)
+    }
   }
 
   async function openFourDSeriesView(seriesId: string): Promise<void> {
     const key = findTab(seriesId, '4D')?.key ?? createTabKey(seriesId, '4D')
     const session = fourDSession(key)
-    const loading = { session }
+    const loading = { tabKey: key }
     session.openRequests++
     let createdTab = false
     try {
@@ -4867,7 +4786,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       if (!session.current()) return
       const initialPhase = resolveFourDInitialPhaseIndex(seriesId, phaseItems, existing?.fourDPhaseIndex ?? 0)
       updateFourDTab(key, series, phaseCount, phaseItems, initialPhase)
-      finishFourDLoading(loading)
+      finishViewLoading(loading)
       await nextTick()
       if (session.current()) await setFourDPhase(key, initialPhase)
     } catch (error) {
@@ -4876,7 +4795,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       handleOpenSeriesViewFailure(error, seriesId, '4D', key)
       console.error(error)
     } finally {
-      finishFourDLoading(loading)
+      finishViewLoading(loading)
       session.openRequests--
       if (session.current() && !session.openRequests && !options.viewerTabs.value.some(tab => tab.key === key)) {
         fourDSessions.delete(key)
@@ -4894,7 +4813,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
     options.selectedSeriesId.value = seriesId
     if (viewType === '4D') return openFourDSeriesView(seriesId)
-    let targetSeries = options.seriesList.value.find((item) => item.seriesId === seriesId) ?? null
+    const targetSeries = options.seriesList.value.find((item) => item.seriesId === seriesId) ?? null
     const isPetBackedView =
       viewType === 'PET' ||
       ((viewType === 'Montage' || viewType === 'MPR' || viewType === '3D') && isPetSeries(targetSeries))
@@ -4904,7 +4823,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     ) {
       return
     }
-    targetSeries = options.seriesList.value.find((item) => item.seriesId === seriesId) ?? targetSeries
+    const registeredSeries = options.seriesList.value.find(item => item.seriesId === seriesId)
+    if (!registeredSeries || registeredSeries.sourceRevision !== targetSeries?.sourceRevision) return
     if (!isSeriesViewSupported(targetSeries, viewType)) {
       options.message.value = viewMessage(`当前序列不支持 ${viewType} 视图。`, `${viewType} view is not supported for this series.`)
       return
@@ -4937,13 +4857,16 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       return
     }
 
-    const tabKey = existingTab?.key ?? ensureTab(seriesId, viewType)
+    const tabKey = ensureTab(seriesId, viewType)
     if (!tabKey) {
       return
     }
 
 
-    beginViewLoading()
+    const request = paneOpenRequests.start(tabKey)
+    const current = () => paneOpenRequests.isCurrent(tabKey, request.token)
+    const loading = { tabKey }
+    beginViewLoading(loading)
 
     try {
       if (viewType === 'Tag') {
@@ -4981,19 +4904,20 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         options.activeTabKey.value = tabKey
         // Tag data is refreshed in place. Keep the current table mounted so switching
         // instances never replaces it with the workspace-wide loading screen.
-        options.isViewLoading.value = false
+        finishViewLoading(loading)
         await loadTagTab(tabKey, initialIndex)
         return
       }
 
       const defaultTransformState = createDefaultTransformInfo()
       const seriesCornerInfo = withRuntimeCornerInfo(
-        await options.ensureSeriesCornerInfo(options.selectedSeriesId.value),
+        await options.ensureSeriesCornerInfo(seriesId),
         defaultTransformState,
         null,
         null,
         viewType !== 'MPR' && viewType !== '3D'
       )
+      if (!current()) return
       const initialPseudocolorPreset = viewType === 'Montage' || viewType === 'MPR'
         ? resolveDerivedViewInitialPseudocolorPreset(seriesId, targetSeries)
         : normalizePseudocolorPresetKey(
@@ -5010,6 +4934,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
             : item
         )
         montageDisplayConfig = await loadMontageDisplayConfig(seriesId, sharedPetDisplayInfo?.petUnit)
+        if (!current()) return
       }
       const authoritativePetInfo = montageDisplayConfig?.petInfo ?? sharedPetDisplayInfo
       const initialPetInfo = isPetBackedView
@@ -5043,13 +4968,17 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         })
         nextViewId = data.viewId
       }
+      if (!current()) {
+        releaseBackendViews([nextViewId, ...Object.values(nextViewportViewIds)])
+        return
+      }
 
       options.viewerTabs.value = options.viewerTabs.value.map((item) =>
         item.key === tabKey
           ? {
               ...item,
               viewType,
-              title: buildTabTitle(options.selectedSeries.value, viewType, item.seriesId),
+              title: buildTabTitle(targetSeries, viewType, item.seriesId),
               viewId: nextViewId,
               imageSrc: '',
               loadingProgress: null,
@@ -5145,6 +5074,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
       if (viewType !== 'MPR' && nextViewId) {
         await bindViewSilentlyWithAck(nextViewId)
+        if (!current()) return
         if (isPetBackedView) {
           await emitInitialPetConfigOperation(
             nextViewId,
@@ -5156,12 +5086,13 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         }
       }
 
+      if (!current() || options.activeTabKey.value !== tabKey) return
       options.activeViewportKey.value = viewType === 'MPR' ? 'mpr-ax' : viewType === '3D' ? 'volume' : 'single'
-      options.activeTabKey.value = tabKey
       if (viewType === 'MPR') {
-        options.isViewLoading.value = false
+        finishViewLoading(loading)
         await bindMprViewIdsSilentlyWithAck(nextViewportViewIds)
         const hasInitialMprLayout = await waitForMprViewportLayout(nextViewportViewIds)
+        if (!current()) return
         await Promise.all(
           Object.values(nextViewportViewIds).map((viewId) =>
             isPetBackedView
@@ -5172,17 +5103,17 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         if (hasInitialMprLayout) {
           await renderMprViewIds(nextViewportViewIds, true, true)
         }
-      } else if (viewType === '3D') {
-        options.isViewLoading.value = false
       } else {
-        options.isViewLoading.value = false
+        finishViewLoading(loading)
       }
       await nextTick()
+      if (!current()) return
       if (viewType !== 'Montage') {
         await renderTab(tabKey)
       }
       options.message.value = ''
     } catch (error) {
+      if (!current()) return
       if (viewType === 'Montage') {
         const detail = resolveBackendErrorDetail(error) || viewMessage('平铺显示配置加载失败。', 'Failed to load montage display configuration.')
         options.viewerTabs.value = options.viewerTabs.value.map((item) =>
@@ -5194,14 +5125,14 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
               }
             : item
         )
-        options.activeTabKey.value = tabKey
         options.message.value = detail
         return
       }
       handleOpenSeriesViewFailure(error, seriesId, viewType, tabKey)
       console.error(error)
     } finally {
-      options.isViewLoading.value = false
+      paneOpenRequests.finish(tabKey, request.token)
+      finishViewLoading(loading)
     }
   }
 
@@ -5325,14 +5256,22 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
     options.activeTabKey.value = tabKey
     options.activeViewportKey.value = FUSION_OVERLAY_AXIAL_PANE_KEY
-    beginViewLoading()
+    const request = paneOpenRequests.start(tabKey)
+    const current = () => paneOpenRequests.isCurrent(tabKey, request.token)
+    const loading = { tabKey }
+    beginViewLoading(loading)
 
     try {
-      const [ctCornerInfo, petCornerInfo, nextFusionViewIds] = await Promise.all([
+      const [ctCornerInfo, petCornerInfo] = await Promise.all([
         options.ensureSeriesCornerInfo(ctSeriesId),
-        options.ensureSeriesCornerInfo(petSeriesId),
-        createFusionViewIds(ctSeriesId, petSeriesId, tabKey)
+        options.ensureSeriesCornerInfo(petSeriesId)
       ])
+      if (!current()) return
+      const nextFusionViewIds = await createFusionViewIds(ctSeriesId, petSeriesId, tabKey)
+      if (!current()) {
+        releaseBackendViews(Object.values(nextFusionViewIds))
+        return
+      }
       options.viewerTabs.value = options.viewerTabs.value.map((item) =>
         item.key === tabKey
           ? {
@@ -5378,13 +5317,17 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
           : item
       )
 
-      options.isViewLoading.value = false
+      finishViewLoading(loading)
       await nextTick()
       await waitForFusionViewportLayout(nextFusionViewIds)
+      if (!current()) return
       await bindFusionViewIdsSilentlyWithAck(nextFusionViewIds)
+      if (!current()) return
       await renderTab(tabKey, true)
       options.message.value = ''
     } catch (error) {
+      if (!current()) return
+      finishViewLoading(loading)
       closeIncompleteTab(tabKey)
       const detail = resolveBackendErrorDetail(error)
       options.message.value = detail
@@ -5392,7 +5335,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         : viewMessage('PET/CT 融合浏览打开失败。', 'Failed to open PET/CT fusion view.')
       console.error(error)
     } finally {
-      options.isViewLoading.value = false
+      finishViewLoading(loading)
+      paneOpenRequests.finish(tabKey, request.token)
     }
   }
 
@@ -5464,14 +5408,22 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
     options.activeTabKey.value = tabKey
     options.activeViewportKey.value = COMPARE_STACK_SOURCE_PANE_KEY
-    beginViewLoading()
+    const request = paneOpenRequests.start(tabKey)
+    const current = () => paneOpenRequests.isCurrent(tabKey, request.token)
+    const loading = { tabKey }
+    beginViewLoading(loading)
 
     try {
-      const [sourceCornerInfo, targetCornerInfo, nextCompareViewIds] = await Promise.all([
+      const [sourceCornerInfo, targetCornerInfo] = await Promise.all([
         options.ensureSeriesCornerInfo(sourceSeriesId),
-        options.ensureSeriesCornerInfo(targetSeriesId),
-        createCompareStackViewIds(sourceSeriesId, targetSeriesId)
+        options.ensureSeriesCornerInfo(targetSeriesId)
       ])
+      if (!current()) return
+      const nextCompareViewIds = await createCompareStackViewIds(sourceSeriesId, targetSeriesId)
+      if (!current()) {
+        releaseBackendViews(Object.values(nextCompareViewIds))
+        return
+      }
 
       options.viewerTabs.value = options.viewerTabs.value.map((item) =>
         item.key === tabKey
@@ -5521,8 +5473,9 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
           : item
       )
 
-      options.isViewLoading.value = false
+      finishViewLoading(loading)
       await waitForCompareViewportLayout(nextCompareViewIds)
+      if (!current()) return
       await renderTab(tabKey, true)
       const refreshedTab = options.viewerTabs.value.find((item) => item.key === tabKey)
       if (refreshedTab) {
@@ -5530,10 +5483,14 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       }
       options.message.value = ''
     } catch (error) {
+      if (!current()) return
+      finishViewLoading(loading)
+      closeIncompleteTab(tabKey)
       options.message.value = viewMessage('2D 对比视图打开失败。', 'Failed to open the 2D compare view.')
       console.error(error)
     } finally {
-      options.isViewLoading.value = false
+      finishViewLoading(loading)
+      paneOpenRequests.finish(tabKey, request.token)
     }
   }
 
@@ -5546,19 +5503,40 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     }
 
     const layoutTemplate = cloneViewerLayoutTemplate(template)
-    const seededLayoutSlots = await createSeededLayoutSlots(
-      layoutTemplate,
-      activeTab ?? null,
-      cloneLayoutImageSrc,
-      options.activeViewportKey.value
-    )
-    const layoutSlots = await hydrateLayoutSlots(seededLayoutSlots, false)
+    const sourceKey = activeTab?.key ?? ''
+    const request = layoutOpenRequests.start(sourceKey)
+    const current = () => layoutOpenRequests.isCurrent(sourceKey, request.token) && options.activeTabKey.value === sourceKey
+    for (const slot of activeTab?.layoutSlots ?? []) layoutSlotRequests.cancel(JSON.stringify([sourceKey, slot.id]))
+    let seeded: ViewerLayoutSlot[] = []
+    let layoutSlots: ViewerLayoutSlot[]
+    try {
+      seeded = await createSeededLayoutSlots(layoutTemplate, activeTab ?? null, cloneLayoutImageSrc, options.activeViewportKey.value)
+      if (!current()) {
+        revokeLayoutSlotImages(seeded)
+        return
+      }
+      layoutSlots = await hydrateLayoutSlots(seeded)
+      if (!current()) {
+        releaseDiscardedLayoutSlotViews(layoutSlots, seeded)
+        revokeLayoutSlotImages(seeded)
+        return
+      }
+    } catch (error) {
+      revokeLayoutSlotImages(seeded)
+      if (current()) options.message.value = resolveBackendErrorDetail(error) || viewMessage('布局窗口加载失败。', 'Failed to load the layout viewport.')
+      return
+    } finally {
+      layoutOpenRequests.finish(sourceKey, request.token)
+    }
     const title = `${getSeriesDisplayName(sourceSeries, sourceSeries.seriesId)} - Layout ${layoutTemplate.label}`
     let nextTabKey = ''
 
     if (activeTab) {
       nextTabKey = createInlineLayoutTabKey(activeTab)
       if (activeTab.viewType !== 'Layout') {
+        paneOpenRequests.cancel(sourceKey)
+        mprVolumeRequests.delete(sourceKey)
+        if (loadingOwner?.tabKey === sourceKey) finishViewLoading(loadingOwner)
         transferTabRenderResourcesToLayout(activeTab, layoutSlots)
       } else {
         releaseDiscardedLayoutSlotViews(activeTab.layoutSlots, layoutSlots)
@@ -5616,25 +5594,20 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     options.message.value = ''
   }
 
-  async function setLayoutSlotSeries(payload: { tabKey: string; slotId: string; series: FolderSeriesItem; activateSlot?: boolean }): Promise<void> {
+  async function setLayoutSlotSeries(payload: { tabKey: string; slotId: string; series: FolderSeriesItem; activateSlot?: boolean }): Promise<boolean> {
     const seriesTitle = getSeriesDisplayName(payload.series, payload.series.seriesId)
     const tab = options.viewerTabs.value.find((item) => item.key === payload.tabKey)
     const previousSlot = tab?.layoutSlots?.find((slot) => slot.id === payload.slotId)
-    const seriesCornerInfo = await options.ensureSeriesCornerInfo(payload.series.seriesId)
-    if (previousSlot?.viewId) {
-      releaseBackendViews([previousSlot.viewId])
-      viewSizeCache.delete(previousSlot.viewId)
-    }
-    const nextSlot = await createLayoutSlotView(
-      {
-        ...(previousSlot ?? {
-          id: payload.slotId,
-          row: 0,
-          column: 0,
-          rowSpan: 1,
-          columnSpan: 1,
-          viewType: 'Stack'
-        }),
+    if (tab?.viewType !== 'Layout' || !previousSlot) return false
+    layoutOpenRequests.cancel(tab.key)
+    const key = JSON.stringify([tab.key, previousSlot.id])
+    const request = layoutSlotRequests.start(key)
+    const current = () => layoutSlotRequests.isCurrent(key, request.token)
+    try {
+      const seriesCornerInfo = await options.ensureSeriesCornerInfo(payload.series.seriesId)
+      if (!current()) return false
+      const nextSlot = await createLayoutSlotView({
+        ...previousSlot,
         seriesId: payload.series.seriesId,
         seriesTitle,
         viewType: isPetSeries(payload.series) ? 'PET' : 'Stack',
@@ -5654,51 +5627,65 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
             ? defaultPetPseudocolorKey.value
             : defaultCtPseudocolorKey.value
         )
-      },
-      true
-    )
-
-    options.viewerTabs.value = options.viewerTabs.value.map((item) => {
-      if (item.key !== payload.tabKey || item.viewType !== 'Layout') {
-        return item
+      }, true)
+      if (!current()) {
+        releaseBackendViews([nextSlot.viewId])
+        return false
       }
 
-      return {
-        ...item,
-        viewportMeasurements: {
-          ...(item.viewportMeasurements ?? {}),
-          [payload.slotId]: []
-        },
-        mtfState: item.mtfState
-          ? {
-              items: item.mtfState.items.filter((mtfItem) => mtfItem.viewportKey !== payload.slotId),
-              selectedMtfId:
-                item.mtfState.selectedMtfId &&
-                item.mtfState.items.some((mtfItem) => mtfItem.viewportKey !== payload.slotId && mtfItem.mtfId === item.mtfState?.selectedMtfId)
-                  ? item.mtfState.selectedMtfId
-                  : null
+      options.viewerTabs.value = options.viewerTabs.value.map((item) => {
+        if (item.key !== payload.tabKey || item.viewType !== 'Layout') {
+          return item
+        }
+
+        return {
+          ...item,
+          viewportMeasurements: {
+            ...(item.viewportMeasurements ?? {}),
+            [payload.slotId]: []
+          },
+          mtfState: item.mtfState
+            ? {
+                items: item.mtfState.items.filter((mtfItem) => mtfItem.viewportKey !== payload.slotId),
+                selectedMtfId:
+                  item.mtfState.selectedMtfId &&
+                  item.mtfState.items.some((mtfItem) => mtfItem.viewportKey !== payload.slotId && mtfItem.mtfId === item.mtfState?.selectedMtfId)
+                    ? item.mtfState.selectedMtfId
+                    : null
+              }
+            : item.mtfState,
+          layoutSlots: (item.layoutSlots ?? []).map((slot) => {
+            if (slot.id !== payload.slotId) {
+              return slot
             }
-          : item.mtfState,
-        layoutSlots: (item.layoutSlots ?? []).map((slot) => {
-          if (slot.id !== payload.slotId) {
-            return slot
-          }
 
-          if (slot.ownsImageSrc) {
-            revokeObjectUrlIfNeeded(slot.imageSrc)
-          }
+            if (slot.ownsImageSrc) {
+              revokeObjectUrlIfNeeded(slot.imageSrc)
+            }
 
-          return nextSlot
-        })
+            return nextSlot
+          })
+        }
+      })
+      releaseBackendViews([previousSlot.viewId])
+      if (payload.activateSlot !== false && options.activeTabKey.value === tab.key) {
+        options.activeViewportKey.value = payload.slotId
       }
-    })
-    if (payload.activateSlot !== false) {
-      options.activeViewportKey.value = payload.slotId
+      await nextTick()
+      await waitForLayoutViewportLayout([nextSlot])
+      if (!current()) return false
+      await renderTab(tab.key, true)
+      if (!current()) return false
+      await emitLayoutPseudocolorOperations([nextSlot])
+      return current()
+    } catch (error) {
+      if (current()) {
+        options.message.value = resolveBackendErrorDetail(error) || viewMessage('布局窗口加载失败。', 'Failed to load the layout viewport.')
+      }
+      return false
+    } finally {
+      layoutSlotRequests.finish(key, request.token)
     }
-    await nextTick()
-    await waitForLayoutViewportLayout([nextSlot])
-    await renderTab(payload.tabKey, true)
-    await emitLayoutPseudocolorOperations([nextSlot])
   }
 
   async function openView(viewType: ViewType): Promise<void> {
@@ -5754,11 +5741,12 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   function releaseBackendViews(viewIds: Array<string | null | undefined>): void {
     const uniqueViewIds = Array.from(new Set(viewIds.filter((viewId): viewId is string => Boolean(viewId))))
     uniqueViewIds.forEach((viewId) => {
+      viewSizeCache.delete(viewId)
+      imagingModeController.clearRemoteFrameIdentity(viewId)
+      if (options.onReleaseView?.(viewId)) return
       void loadTypedApi()
         .then(({ postApi }) => postApi('CloseViewApiV1ViewClosePost', { viewId }))
-        .catch(() => {
-          viewSizeCache.delete(viewId)
-        })
+        .catch(() => undefined)
     })
   }
 
@@ -5769,7 +5757,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     }
 
     const closingTab = options.viewerTabs.value[currentIndex]
-    if (fourDLoading && fourDLoading.session === fourDSessions.get(tabKey)) finishFourDLoading(fourDLoading)
+    if (loadingOwner?.tabKey === tabKey) finishViewLoading(loadingOwner)
     for (const phaseKey of [null, ...Object.keys(closingTab.fourDPhaseViewIds ?? {})]) {
       const scopeKey = JSON.stringify([tabKey, phaseKey])
       const pending = pendingMprFrameBatches.get(latestMprFrameBatchIds.get(scopeKey) ?? '')
@@ -5777,54 +5765,20 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       latestMprFrameBatchIds.delete(scopeKey)
       latestMprFrameBatchOrder.delete(scopeKey)
     }
-    const handledBackendViewIds = options.onBeforeCloseTab?.(closingTab)
+    options.onBeforeCloseTab?.(closingTab)
 
     fourDPhaseRenderTracker.clearTab(tabKey)
+    paneOpenRequests.cancel(tabKey)
+    mprVolumeRequests.delete(tabKey)
+    layoutOpenRequests.cancel(tabKey)
+    for (const slot of closingTab.layoutSlots ?? []) layoutSlotRequests.cancel(JSON.stringify([tabKey, slot.id]))
     tagRequestGuard.cancel(tabKey)
     fourDSessions.get(tabKey)?.foreground?.cancel()
     fourDSessions.delete(tabKey)
-    releaseBackendViews([
-      closingTab.viewId,
-      ...Object.values(closingTab.compareViewIds ?? {}),
-      ...Object.values(closingTab.viewportViewIds ?? {}),
-      ...getFourDPhaseBackendViewIds(closingTab),
-      ...getLayoutSlotViewIds(closingTab)
-    ].filter(viewId => viewId && !handledBackendViewIds?.has(viewId)))
-    if (closingTab.viewId) {
-      options.clearPendingVolumeConfig(closingTab.viewId)
-      viewSizeCache.delete(closingTab.viewId)
-    }
-    Object.values(closingTab.compareViewIds ?? {}).forEach((viewId) => {
-      if (viewId) {
-        viewSizeCache.delete(viewId)
-      }
-    })
-    Object.values(closingTab.viewportViewIds ?? {}).forEach((viewId) => {
-      if (viewId) {
-        viewSizeCache.delete(viewId)
-      }
-    })
-    getFourDPhaseBackendViewIds(closingTab).forEach((viewId) => {
-      viewSizeCache.delete(viewId)
-    })
-    getLayoutSlotViewIds(closingTab).forEach((viewId) => {
-      viewSizeCache.delete(viewId)
-    })
-
-    const closingImageSrc = options.viewerTabs.value[currentIndex]?.imageSrc
-    revokeObjectUrlIfNeeded(closingImageSrc)
-    Object.values(closingTab.compareImages ?? {}).forEach((imageSrc) => {
-      revokeObjectUrlIfNeeded(imageSrc)
-    })
-    Object.values(closingTab.viewportImages ?? {}).forEach((imageSrc) => {
-      revokeObjectUrlIfNeeded(imageSrc)
-    })
+    releaseBackendViews(getTabViewIds(closingTab))
+    if (closingTab.viewId) options.clearPendingVolumeConfig(closingTab.viewId)
+    revokeTabImages(closingTab)
     revokeLayoutSlotImages(closingTab.layoutSlots)
-    Object.values(closingTab.fourDPhaseCache ?? {}).forEach((phaseCache) => {
-      Object.values(phaseCache.viewportImages ?? {}).forEach((imageSrc) => {
-        revokeObjectUrlIfNeeded(imageSrc)
-      })
-    })
 
     const nextTabs = options.viewerTabs.value.filter((item) => item.key !== tabKey)
     const recentFallbackTabKey = getMostRecentRemainingTabKey(nextTabs, tabKey)
@@ -5867,6 +5821,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
 
   function removeSeries(seriesId: string): void {
     petSeriesDisplayStates.delete(seriesId)
+    fourDManifestRequests.delete(seriesId)
+    invalidateCachedSeries(seriesId)
     const nextSeries = options.seriesList.value.filter((item) => item.seriesId !== seriesId)
     options.seriesList.value = nextSeries
 
@@ -5878,7 +5834,10 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       (item) =>
         item.seriesId === seriesId ||
         item.fusionSeriesIds?.ctSeriesId === seriesId ||
-        item.fusionSeriesIds?.petSeriesId === seriesId
+        item.fusionSeriesIds?.petSeriesId === seriesId ||
+        Object.values(item.compareSeriesIds ?? {}).includes(seriesId) ||
+        item.layoutSlots?.some(slot => slot.seriesId === seriesId) ||
+        item.fourDPhaseItems?.some(phase => phase.seriesId === seriesId)
     )
     relatedTabs.forEach((tab) => closeTab(tab.key))
 
@@ -5909,6 +5868,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     removeSeries,
     rememberPetSeriesDisplayInfo,
     renderTab,
+    renderTabInBackground,
     setFourDPhase,
     setLayoutSlotSeries,
     setTagTabIndex,

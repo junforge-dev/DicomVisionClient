@@ -90,7 +90,7 @@ function matchesFrame(h: SliceHeader, s: FolderSeriesItem, id: string, type: str
 
 function hasBackendOverlay(h: SliceHeader) {
   const m = h.metadata
-  return !!(m.annotations?.length || m.measurements?.length || m.presentationPolylines?.length)
+  return !!(m.annotations?.length || m.measurements?.length || m.presentationPolylines?.length || m.presentationAnnotations?.length)
 }
 
 function portableTab(tab: ViewerTabItem) {

@@ -1,4 +1,4 @@
-import type { ViewImageResponse } from '../../types/viewer'
+import type { AnnotationOverlay, ViewImageResponse } from '../../types/viewer'
 import type { CprGeometry } from './cpr'
 import type { CprPatientPlane } from '@shared/generated/backendApi'
 export type { CprPatientPlane } from '@shared/generated/backendApi'
@@ -30,6 +30,11 @@ export interface SliceLayer {
   unit: string | null
   monochrome1: boolean
 }
+export interface VoiLut {
+  first: number
+  values: readonly number[]
+}
+
 export interface SliceHeader {
   protocol: 'slice-v1'
   viewId: string
@@ -41,9 +46,14 @@ export interface SliceHeader {
   geometry: SliceGeometry
   layers: SliceLayer[]
   metadata: Partial<ViewImageResponse> & {
+    windowFunction?: 'LINEAR' | 'LINEAR_EXACT' | 'SIGMOID' | 'LUT'
+    voiLut?: VoiLut
     presentationPolylines?: { measurementId: string; pixelPoints: [number, number][]; labelLines: string[] }[]
+    presentationAnnotations?: (Pick<AnnotationOverlay, 'annotationId' | 'toolType' | 'text' | 'color' | 'size'> & {
+      pixelPoints: [number, number][]
+    })[]
     cprPixelFingerprint?: string
-    cprReference?: {offset:number; minOffset:number; maxOffset:number; spacingMm:number; centerPatient:Point3; pose?:CprPatientPlane}; cpr?: CprGeometry; fusionSourceUids?: { ct: string | null; pet: string | null }; studyInstanceUid?: string | null; seriesInstanceUid?: string | null; seriesId?: string; viewGroupId?: string; viewType?: string; sourceSopInstanceUid?: string | null; sourceFrameNumber?: number | null; referenceSopInstanceUid?: string | null; modality?: string; crosshairPatient?: PatientCrosshair | null; numericNavigationGeneration?: number; mprSamplingRevision?: number }
+    cprReference?: {offset:number; minOffset:number; maxOffset:number; spacingMm:number; centerPatient:Point3; pose?:CprPatientPlane}; cpr?: CprGeometry; fusionSourceUids?: { ct: string | null; pet: string | null }; studyInstanceUid?: string | null; seriesInstanceUid?: string | null; seriesId?: string; viewGroupId?: string; viewType?: string; sourceSopInstanceUid?: string | null; sourceInstanceContentKey?: string | null; quantitativeFullResRequired?: boolean; sourceFrameNumber?: number | null; referenceSopInstanceUid?: string | null; modality?: string; crosshairPatient?: PatientCrosshair | null; numericNavigationGeneration?: number; mprSamplingRevision?: number }
 }
 export interface SliceFrame {
   header: SliceHeader
@@ -96,6 +106,19 @@ export function decodeSlice(header: SliceHeader, payload: ArrayBuffer | Uint8Arr
     return { descriptor, values }
   })
   if (offset !== bytes.length) throw new Error('Unexpected slice trailing bytes')
+  const { voiLut, windowFunction, viewType } = header.metadata
+  if (voiLut !== undefined || windowFunction === 'LUT') {
+    if (!voiLut || viewType !== 'Stack' || layers.length !== 1 ||
+        layers[0].descriptor.key !== 'image' || layers[0].descriptor.channels !== 1 ||
+        layers[0].descriptor.unit === 'source' || !Number.isInteger(voiLut.first) ||
+        voiLut.first < -32768 || voiLut.first > 65535 ||
+        !Array.isArray(voiLut.values) || !voiLut.values.length || voiLut.values.length > 65536 ||
+        !voiLut.values.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
+      throw new Error('Invalid Stack VOI LUT')
+    }
+    // Include the retained JSON number array when enforcing the slice cache budget.
+    offset += voiLut.values.length * 8
+  }
   return { header, layers, byteLength: offset }
 }
 

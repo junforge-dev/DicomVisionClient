@@ -3,13 +3,17 @@ import { resolveBackendAssetUrl } from '../../services/apiBase'
 
 export function getSeriesThumbnailSrc(series: FolderSeriesItem): string {
   const phasePreview = series.fourDPhases?.find((phase) => phase.imageSrc || phase.viewportImages?.['mpr-ax'])
-  return resolveBackendAssetUrl(
+  const src = resolveBackendAssetUrl(
     series.thumbnailSrc ||
       series.thumbnailUrl ||
       phasePreview?.imageSrc ||
       phasePreview?.viewportImages?.['mpr-ax'] ||
       ''
   )
+  if (!series.sourceRevision || !/^https?:/i.test(src)) return src
+  const url = new URL(src)
+  url.searchParams.set('sourceRevision', series.sourceRevision)
+  return url.toString()
 }
 
 export function getSeriesFallbackLabel(series: FolderSeriesItem, fallback = 'DCM'): string {

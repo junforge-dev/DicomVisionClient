@@ -1,3 +1,4 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
@@ -10,7 +11,7 @@ test('mobile numeric Stack exports a touch-drawn ROI from the active slice', asy
   await page.goto('/m')
   const choose=page.waitForEvent('filechooser')
   await page.getByTestId('mobile-load-local').click()
-  await (await choose).setFiles(resolve('test-results/e2e-water-series'))
+  await (await choose).setFiles(fixturePath('e2e-water-series'))
   const canvas=page.locator('canvas.viewer-numeric-slice').first()
   await expect(canvas).toBeVisible()
   const close=page.locator('.mobile-shell__sheet-close')
@@ -34,6 +35,51 @@ test('mobile numeric Stack exports a touch-drawn ROI from the active slice', asy
   const csv=await readFile((await result.path())!,'utf8')
   expect(csv).toMatch(/M001,rect,image,mean,-?[0-9.e+-]+,HU,ok/)
   expect(csv).toMatch(/M001,rect,image,Sample count,[1-9]\d*,1,ok/)
+})
+
+test('a numeric ROI handle can be resized through an overlapping measurement label', async ({ page, isMobile }) => {
+  test.skip(isMobile || process.env.VITE_CLIENT_SLICE_RENDERING !== '1')
+  await page.goto('/')
+  await page.locator('.app-initial-locale').getByRole('button', { name: /简体中文/ }).click()
+  await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
+  const choose = page.waitForEvent('filechooser')
+  await page.getByRole('button', { name: /^上传文件 / }).click()
+  await (await choose).setFiles(fixturePath('e2e-water-series', 'IM0001.dcm'))
+  await page.locator('.series-list-card > button').first().dblclick()
+  const canvas = page.locator('canvas.viewer-numeric-slice').first()
+  await expect(canvas).toBeVisible()
+  await page.getByTitle('测量 选项', { exact: true }).click()
+  await page.getByText('矩形', { exact: true }).click()
+  const box = (await canvas.boundingBox())!
+  async function drag(x: number, y: number, endX: number, endY: number) {
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(endX, endY, { steps: 6 })
+    await page.mouse.up()
+  }
+  await drag(box.x + box.width * .32, box.y + box.height * .36,
+    box.x + box.width * .52, box.y + box.height * .56)
+  const label = page.locator('[data-measurement-label]')
+  await expect(label).toBeVisible()
+  await page.mouse.click(box.x + box.width * .40, box.y + box.height * .46)
+  const handle = page.locator('[data-measurement-handle]').first()
+  await expect(handle).toBeVisible()
+  const center = () => handle.evaluate(el => {
+    const r = el.getBoundingClientRect()
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+  })
+  const p = await center()
+  const labelBox = (await label.boundingBox())!
+  await drag(labelBox.x + labelBox.width / 2, labelBox.y + labelBox.height / 2, p.x, p.y)
+  expect(await label.evaluate((el, point) => {
+    const r = el.getBoundingClientRect()
+    return point.x > r.left && point.x < r.right && point.y > r.top && point.y < r.bottom
+  }, p)).toBe(true)
+  await drag(p.x, p.y, p.x + 12, p.y + 8)
+  await expect.poll(async () => {
+    const actual = await center()
+    return Math.hypot(actual.x - p.x - 12, actual.y - p.y - 8)
+  }).toBeLessThan(1)
 })
 
 for (const [tool, title] of [['RECT','矩形'], ['ELLIPSE','椭圆']]) {
@@ -117,7 +163,7 @@ print(json.dumps(dict(Area=m.area_mm2,mean=m.mean,sd=m.std,min=m.minimum,max=m.m
     const before = await screenCorners()
     before.forEach((p,i)=>expect(distance(p,expected[i])).toBeLessThan(1))
     await page.mouse.click((before[0].x+before[2].x)/2,(before[0].y+before[2].y)/2)
-    const handles=shape.locator('xpath=../..').locator('circle')
+    const handles=page.locator('[data-measurement-handle]')
     await expect(handles).toHaveCount(4)
     const centers = await handles.evaluateAll(nodes => nodes.map(node => {
       const r=node.getBoundingClientRect()

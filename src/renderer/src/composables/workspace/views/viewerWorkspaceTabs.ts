@@ -824,6 +824,7 @@ export function createTab(series: FolderSeriesItem & { seriesNumber?: string | n
 
   return {
     key: createTabKey(series.seriesId, viewType),
+    sourceRevision: series.sourceRevision,
     seriesId: series.seriesId,
     seriesModality: series.modality,
     seriesInstanceUid: series.seriesInstanceUid,

@@ -103,6 +103,10 @@ describe('useViewerWorkspaceConnection reconnect lifecycle', () => {
     expect(callbacks.onReconnecting).toHaveBeenCalledTimes(1)
 
     managerEvents.emit('reconnect')
+    expect(connection.connectionState.value).toBe('reconnecting')
+    expect(callbacks.onConnected).toHaveBeenCalledTimes(1)
+    // The Manager has recovered its transport. The namespace still has to receive CONNECT.
+    socketEvents.emit('connect')
     expect(connection.connectionState.value).toBe('connected')
     expect(callbacks.onConnected).toHaveBeenCalledTimes(2)
   })
@@ -116,10 +120,8 @@ describe('useViewerWorkspaceConnection reconnect lifecycle', () => {
 
     expect(socketEvents.listeners.get('connect')).toHaveLength(1)
     expect(socketEvents.listeners.get('image_update')).toHaveLength(1)
-    expect(managerEvents.listeners.get('reconnect')).toHaveLength(1)
-
     socketEvents.emit('connect')
     managerEvents.emit('reconnect')
-    expect(callbacks.onConnected).toHaveBeenCalledTimes(2)
+    expect(callbacks.onConnected).toHaveBeenCalledTimes(1)
   })
 })

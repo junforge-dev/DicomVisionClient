@@ -9,9 +9,12 @@ import {
   resolveRendererModulePreloadDependencies
 } from './vite.renderer.shared'
 
+const e2eRoot = process.env.DICOM_VISION_E2E_FIXTURE_ROOT
+
 export default defineConfig({
   root: 'src/renderer',
   envDir: resolve(__dirname),
+  ...(e2eRoot ? { cacheDir: resolve(e2eRoot, 'vite-cache') } : {}),
   build: {
     outDir: '../../dist-web',
     emptyOutDir: true,
@@ -27,7 +30,8 @@ export default defineConfig({
   },
   publicDir: 'public',
   server: {
-    allowedHosts: true
+    allowedHosts: true,
+    ...(e2eRoot ? { hmr: false, watch: null } : {})
   },
   preview: {
     allowedHosts: true

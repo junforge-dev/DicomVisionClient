@@ -1,8 +1,8 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
-import { resolve } from 'node:path'
 
 test('4D phase changes retain local windows on new and cached numeric frames', async ({ page, isMobile }) => {
-  test.skip(!process.env.VITE_CLIENT_SLICE_RENDERING || isMobile)
+  test.skip(process.env.VITE_CLIENT_SLICE_RENDERING !== '1' || isMobile)
   const navigations: string[] = []
   const errors: string[] = []
   page.on('framenavigated', frame => {
@@ -17,7 +17,7 @@ test('4D phase changes retain local windows on new and cached numeric frames', a
   await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
   const chooser = page.waitForEvent('filechooser')
   await page.getByRole('button', { name: /上传文件夹/ }).click()
-  await (await chooser).setFiles(resolve('test-results/e2e-four-d-series'))
+  await (await chooser).setFiles(fixturePath('e2e-four-d-series'))
   await page.getByText('4D E2E 0%', { exact: true }).click({ button: 'right' })
   await page.getByText('呼吸相位播放', { exact: true }).click()
   const canvases = page.locator('canvas.viewer-numeric-slice')
@@ -51,7 +51,7 @@ test('4D phase changes retain local windows on new and cached numeric frames', a
 })
 
 test('cold Compare mount renders both panes and window sync can be disabled', async ({ page, isMobile }) => {
-  test.skip(!process.env.VITE_CLIENT_SLICE_RENDERING || isMobile)
+  test.skip(process.env.VITE_CLIENT_SLICE_RENDERING !== '1' || isMobile)
   await page.route('**/CompareStackView.vue*', async route => {
     await new Promise(resolve => setTimeout(resolve, 1500))
     await route.continue()
@@ -61,7 +61,7 @@ test('cold Compare mount renders both panes and window sync can be disabled', as
   await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
   const chooser = page.waitForEvent('filechooser')
   await page.getByRole('button', { name: /上传文件夹/ }).click()
-  await (await chooser).setFiles(resolve('test-results/e2e-compare-series'))
+  await (await chooser).setFiles(fixturePath('e2e-compare-series'))
   await page.getByText('Comparison A', { exact: true }).click({ button: 'right' })
   await page.getByText('对比', { exact: true }).click()
   await page.getByText('Comparison B', { exact: true }).last().click()
@@ -93,7 +93,7 @@ test('cold Compare mount renders both panes and window sync can be disabled', as
 })
 
 test('numeric Stack renders and local display interactions send no operations', async ({ page, isMobile }) => {
-  test.skip(!process.env.VITE_CLIENT_SLICE_RENDERING, 'Numeric rendering is opt-in until migration acceptance')
+  test.skip(process.env.VITE_CLIENT_SLICE_RENDERING !== '1', 'Requires numeric rendering')
   const errors: string[] = [], operations: string[] = [], sliceRequests: string[] = []
   page.on('request', request => { if (request.url().endsWith('/view/slice')) sliceRequests.push(request.postData() ?? '') })
   page.on('pageerror', error => errors.push(error.message))
@@ -203,7 +203,7 @@ test('numeric Stack renders and local display interactions send no operations', 
     expect(await (await download).failure()).toBeNull()
   }
   expect(errors).toEqual([])
-  await page.screenshot({ path: `test-results/numeric-stack-${isMobile ? 'mobile' : 'desktop'}.png` })
+  await page.screenshot({ path: test.info().outputPath(`numeric-stack-${isMobile ? 'mobile' : 'desktop'}.png`) })
   if (isMobile) {
     await page.getByTestId('mobile-title-series-button').click()
     await page.getByTestId('mobile-open-mpr').click()
@@ -247,11 +247,11 @@ test('numeric Stack renders and local display interactions send no operations', 
     expect(operations.slice(sent)).toEqual([])
   }
   expect(errors).toEqual([])
-  await page.screenshot({ path: `test-results/numeric-mpr-${isMobile ? 'mobile' : 'desktop'}.png` })
+  await page.screenshot({ path: test.info().outputPath(`numeric-mpr-${isMobile ? 'mobile' : 'desktop'}.png`) })
 })
 
 test('GPU and Canvas paths agree for scalar, RGB, PET fusion and invalid samples', async ({ page }) => {
-  test.skip(!process.env.VITE_CLIENT_SLICE_RENDERING)
+  test.skip(process.env.VITE_CLIENT_SLICE_RENDERING !== '1')
   await page.goto('/')
   const result = await page.evaluate(async () => {
     const { decodeSlice } = await import('/src/rendering/slice/protocol.ts')

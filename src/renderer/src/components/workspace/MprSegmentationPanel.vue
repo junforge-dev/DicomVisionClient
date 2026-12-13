@@ -1207,7 +1207,7 @@ function getRegionStatsMessage(region: MprThresholdRegion): string {
     return statsCopy.value.calculating
   }
   if (status === 'empty') {
-    return region.stats?.message || statsCopy.value.empty
+    return statsCopy.value.empty
   }
   if (status === 'error') {
     return region.stats?.message || statsCopy.value.error

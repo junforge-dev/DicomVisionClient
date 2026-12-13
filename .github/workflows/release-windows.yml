@@ -9,7 +9,6 @@ on:
       tag:
         description: 'Release tag to publish'
         required: true
-        default: 'v3.3.0'
 
 permissions:
   contents: write
@@ -21,14 +20,12 @@ jobs:
       - name: Resolve release tag
         id: release
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.tag }}"
-          } else {
-            "${{ github.ref_name }}"
-          }
-          if ([string]::IsNullOrWhiteSpace($tag) -or !$tag.StartsWith("v")) {
-            throw "Release tag must use the vX.Y.Z format. Received: $tag"
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Release tag must use the vX.Y.Z format."
           }
           $version = $tag.Substring(1)
           "tag=$tag" >> $env:GITHUB_OUTPUT
@@ -44,21 +41,9 @@ jobs:
       - name: Checkout server
         uses: actions/checkout@v4
         with:
-          repository: l5769389/DicomVisionServer
+          repository: junforge-dev/DicomVisionServer
           ref: ${{ steps.release.outputs.tag }}
           path: DicomVisionServer
-
-      - name: Read release channel
-        id: channel
-        shell: pwsh
-        run: |
-          $package = Get-Content DicomVisionClient/package.json -Raw | ConvertFrom-Json
-          if ($package.version -ne "${{ steps.release.outputs.version }}") {
-            throw "Tag and package version do not match"
-          }
-          $prerelease = $package.release.prerelease -eq $true
-          "prerelease=$($prerelease.ToString().ToLower())" >> $env:GITHUB_OUTPUT
-          "latest=$((!$prerelease).ToString().ToLower())" >> $env:GITHUB_OUTPUT
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -71,6 +56,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+
+      - name: Verify versions and release channel
+        id: channel
+        run: python DicomVisionClient/scripts/check-release.py "${{ steps.release.outputs.tag }}"
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v6
@@ -93,6 +82,10 @@ jobs:
         run: npm run release:win
 
       - name: Build web package
+        env:
+          VITE_BACKEND_ORIGIN: same-origin
+          VITE_WEB_APP_MODE: web
+          VITE_WEB_USE_SERVER_SAMPLE: 'false'
         shell: pwsh
         working-directory: DicomVisionClient
         run: |
@@ -141,11 +134,12 @@ jobs:
           }
           $lines | Set-Content -Path SHA256SUMS-windows.txt -Encoding UTF8
 
-      - name: Publish GitHub Release
+      - name: Stage GitHub Release draft
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release.outputs.tag }}
           name: DicomVision ${{ steps.release.outputs.tag }}
+          draft: true
           body_path: DicomVisionClient/release-notes/${{ steps.release.outputs.tag }}.md
           prerelease: ${{ steps.channel.outputs.prerelease == 'true' }}
           make_latest: ${{ steps.channel.outputs.latest }}

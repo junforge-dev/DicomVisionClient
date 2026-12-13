@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { api } from '../../services/api'
 import { useUiPreferences } from '../../composables/ui/useUiPreferences'
+import { captureNumericExport } from './export'
 import { measurementSeriesKey } from './measurementStorage'
 import type { SliceHeader } from './protocol'
 import { acceptSlice, applyLocalSliceOperation, clearSliceViewports, editStackMeasurementGeometry, moveStackMeasurementLabel,
@@ -127,6 +128,18 @@ it('does not enable labels on imported polylines or local MPR geometry',()=>{
   const v=open(h);draw()
   expect(slicePresentation(v).measurements!.every(m=>m.labelMoveToken===undefined)).toBe(true)
   expect(moveStackMeasurementLabel('v','pr','unknown',target)).toBe(false)
+})
+
+it('re-exports imported GSPS text in native pixels after display changes', () => {
+  const h = header()
+  const note = { annotationId: 'gsps-note', toolType: 'arrow', pixelPoints: [[1, 2], [4, 3]],
+    text: 'Original GSPS note', color: '#ffd166', size: 'md' } satisfies NonNullable<SliceHeader['metadata']['presentationAnnotations']>[number]
+  h.metadata.presentationAnnotations = [note]
+  open(h)
+  applyLocalSliceOperation({ viewId: 'v', opType: 'transform2d', rotationDegrees: 90, zoom: 2 })
+  expect(captureNumericExport('v', 'dicom-gsps')?.annotations).toEqual([note])
+  open(header(1))
+  expect(captureNumericExport('v', 'dicom-gsps')?.annotations).toEqual([])
 })
 
 it.each(['missing','out of range'])('refuses an unconfirmed %s Stack index',kind=>{

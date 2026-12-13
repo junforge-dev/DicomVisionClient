@@ -573,6 +573,33 @@ describe('MontageView', () => {
     expect(wrapper.get('[data-slice-index="0"] img').attributes('src')).toBe(previousSource)
   })
 
+  it('omits the fallback window while showing the source VOI LUT', async () => {
+    const window = { ww: 7, wl: 3.5, sourceVoiLut: true }
+    const wrapper = mountMontage('stack:window', { currentWindowInfo: window, initialWindowInfo: window })
+    await vi.waitFor(() => expect(getTileRequests().length).toBeGreaterThan(0))
+    const request = new URL(getTileRequests()[0])
+    expect(request.searchParams.has('ww')).toBe(false)
+    expect(request.searchParams.has('wl')).toBe(false)
+    await vi.waitFor(() => expect(wrapper.find('.montage-view__subtitle').text()).toContain('VOI LUT'))
+  })
+
+  it('requests low-contrast MR tiles with the same fractional window shown in the header', async () => {
+    const window = { ww: 0.0147, wl: 0.0075 }
+    const wrapper = mountMontage('stack:window', { seriesModality: 'MR', currentWindowInfo: window, initialWindowInfo: window })
+    await vi.waitFor(() => expect(getTileRequests().length).toBeGreaterThan(0))
+    const request = new URL(getTileRequests()[0])
+    expect(request.searchParams.get('ww')).toBe('0.0147')
+    expect(request.searchParams.get('wl')).toBe('0.0075')
+    expect(wrapper.find('.montage-view__subtitle').text()).toContain('WW 0.0147 / WL 0.0075')
+  })
+
+  it('varies the HTTP cache key after replacing a source series with the same ID', async () => {
+    const wrapper = mountMontage('stack:window', { sourceRevision: 'updated-content' })
+    await vi.waitFor(() => expect(getTileRequests().length).toBeGreaterThan(0))
+    expect(new URL(getTileRequests()[0]).searchParams.get('sourceRevision')).toBe('updated-content')
+    wrapper.unmount()
+  })
+
   it('derives the title window values from the shared montage header metadata', async () => {
     const wrapper = mountMontage('stack:window', {
       windowLabel: '',

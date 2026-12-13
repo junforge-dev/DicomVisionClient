@@ -1,3 +1,4 @@
+import { formatWindowNumber } from '../../utils/windowValue'
 import { watch } from 'vue'
 import { useUiPreferences } from '../../composables/ui/useUiPreferences'
 import type { ViewOperationPayload } from '../../services/socket'
@@ -10,7 +11,7 @@ import { api } from '../../services/api'
 import { mtfEdgeMatrix } from '../../composables/workspace/core/mtfAnalysisState'
 import { LatestSliceQueue, SliceCache } from './cache'
 import { localCrosshair, localOrientation, localScaleBar } from './overlays'
-import { initialDisplay, type LayerDisplay, type SliceDisplay } from './display'
+import { initialDisplay, sourceWindowFunction, type LayerDisplay, type SliceDisplay } from './display'
 import { clearSliceRendererCache } from './renderer'
 import { applyNumericMeasurement, cancelNumericMeasurementDraft, clearNumericMeasurements, editNumericStackMeasurement, hasStackWorkspaceMeasurements,
   numericMeasurementOverlays, onMeasurementStorageError, republishNumericMeasurementDraft, type StackMeasurementEdit } from './measurements'
@@ -29,6 +30,7 @@ export interface SliceViewport {
   height: number
   source: string
   drag?: { operation: string; display: SliceDisplay }
+  windowEdited?: boolean
   requestedIndex?: number
   navigationGeneration?: number
   renderRevision?: number
@@ -253,6 +255,10 @@ function stackKey(frame: SliceFrame, index: number): string {
   return JSON.stringify([frame.header.dataVersion, frame.header.metadata.seriesId, index])
 }
 
+export function invalidateCachedSeries(seriesId: string): void {
+  sliceCache.removeSeries(seriesId)
+}
+
 function requestStackIndex(view: SliceViewport, index: number): void {
   const viewId = view.frame.header.viewId
   let queue = sliceQueues.get(viewId)
@@ -279,7 +285,7 @@ function requestStackIndex(view: SliceViewport, index: number): void {
       if (!previous) return
       const rebound = { ...frame, header: { ...frame.header, viewId, metadata: { ...frame.header.metadata, viewId,
         viewGroupId: previous.frame.header.metadata.viewGroupId, viewType: previous.frame.header.metadata.viewType } } }
-      const next = { ...previous, frame: rebound, source: `slice:${viewId}:${frame.header.frameId}`, requestedIndex: frame.header.metadata.slice_info?.current }
+      const next = { ...previous, frame: rebound, display: displayForFrame(rebound, previous), source: `slice:${viewId}:${frame.header.frameId}`, requestedIndex: frame.header.metadata.slice_info?.current }
       cancelNumericMeasurementDraft(viewId)
       viewports.set(viewId, next); publish(next)
     }, error => {
@@ -293,6 +299,26 @@ function requestStackIndex(view: SliceViewport, index: number): void {
   view.requestedIndex = index
   view.navigationGeneration = (view.navigationGeneration ?? 0) + 1
   queue.request(stackKey(view.frame, index), index)
+}
+
+function displayForFrame(frame: SliceFrame, previous?: SliceViewport): SliceDisplay {
+  if (!previous) return initialDisplay(frame)
+  const display = previous.display
+  if (frame.header.metadata.viewType !== 'Stack' || !display.layers.image ||
+      frame.layers[0].descriptor.unit === 'source') return display
+  const image = { ...display.layers.image }
+  if (previous.frame.layers[0].descriptor.monochrome1 !== frame.layers[0].descriptor.monochrome1)
+    image.invert = !image.invert
+  if (!previous.windowEdited) {
+    const next = sourceWindowFunction(frame)
+    if (next === 'LUT' || image.windowFunction === 'LUT') {
+      const { width, center } = initialDisplay(frame).layers.image
+      image.width = width
+      image.center = center
+    }
+    image.windowFunction = next
+  }
+  return { ...display, layers: { ...display.layers, image } }
 }
 
 function isStale(header: SliceHeader): boolean {
@@ -311,7 +337,7 @@ function commitSlice(frame: SliceFrame): SliceViewport {
   const header = frame.header, previous = viewports.get(header.viewId)
   if (previous) cancelNumericMeasurementDraft(header.viewId)
   const viewport: SliceViewport = {
-    frame, display: previous?.display ?? initialDisplay(frame),
+    frame, display: displayForFrame(frame, previous), windowEdited: previous?.windowEdited,
     width: previous?.width ?? 1, height: previous?.height ?? 1,
     source: `slice:${header.viewId}:${header.frameId}`, drag: previous?.drag,
     requestedIndex: header.metadata.slice_info?.current,
@@ -388,10 +414,10 @@ function confirmedStackIndex(view: SliceViewport, mode: StackWorkspaceMode): num
       !Number.isSafeInteger(info.current) || !Number.isSafeInteger(info.total) || info.current < 0 || info.current >= info.total ||
       view.source !== `slice:${header.viewId}:${header.frameId}` || (meta.viewId != null && meta.viewId !== header.viewId) ||
       !workspaceImageLayer(view.frame) || view.display.fusion ||
-      meta.annotations?.length || meta.measurements?.length || meta.presentationPolylines?.length ||
+      meta.annotations?.length || meta.measurements?.length || meta.presentationPolylines?.length || meta.presentationAnnotations?.length ||
       measurementDrafts.has(header.viewId) || (mode !== 'editable' && hasStackWorkspaceMeasurements(view))) return null
   const layer = view.display.layers.image
-  if (!layer || Object.keys(layer).some(key => !['width', 'center', 'scale', 'offset', 'preset', 'invert'].includes(key))) return null
+  if (!layer || Object.keys(layer).some(key => !['width', 'center', 'scale', 'offset', 'preset', 'invert', 'windowFunction'].includes(key))) return null
   return info.current
 }
 
@@ -420,12 +446,13 @@ export function captureStackWorkspace(viewId: string, mode: StackWorkspaceMode =
   const index = confirmedStackIndex(view, mode)
   if (index === null) return null
   const { transform, interpolation, petUnit } = view.display
-  const { width, center, invert, preset, scale, offset } = view.display.layers.image
+  const { width, center, invert, preset, scale, offset, windowFunction } = view.display.layers.image
   const mapping = stackUnitMapping(view, petUnit)
   if (!mapping || mapping.scale !== scale || mapping.offset !== offset ||
       (view.display.petControlWindowMax != null && view.display.petControlWindowMax !== mapping.controlMax)) return null
   const { zoom, rotation, flipX, flipY, pan: [panX, panY] } = transform
-  const display = { width, center, zoom, panX, panY, rotation, flipX, flipY, invert, preset, interpolation, petUnit }
+  const display = { width, center, zoom, panX, panY, rotation, flipX, flipY, invert, preset, interpolation, petUnit,
+    ...(windowFunction && windowFunction !== 'LINEAR_EXACT' ? { windowFunction } : {}) }
   return validStackDisplay(display) ? { index, display } : null
 }
 
@@ -434,9 +461,11 @@ export function applyStackWorkspace(viewId: string, index: number, display: Stac
   if (!view || !Number.isSafeInteger(index) || confirmedStackIndex(view, mode) !== index || !validStackDisplay(display)) return false
   const { width, center, zoom, panX, panY, rotation, flipX, flipY, invert, preset, interpolation, petUnit } = display
   const mapping = stackUnitMapping(view, petUnit)
-  if (!mapping) return false
+  if (!mapping || (display.windowFunction === 'LUT' && !view.frame.header.metadata.voiLut)) return false
+  view.windowEdited = display.windowFunction !== 'LUT'
   view.display = { ...view.display, transform: { zoom, pan: [panX, panY], rotation, flipX, flipY },
-    layers: { image: { width, center, invert, preset, scale: mapping.scale, offset: mapping.offset } },
+    layers: { image: { width, center, invert, preset, scale: mapping.scale, offset: mapping.offset,
+      ...(display.windowFunction ? { windowFunction: display.windowFunction } : {}) } },
     interpolation, petUnit, petControlWindowMax: mapping.controlMax }
   publish(view)
   return true
@@ -451,7 +480,8 @@ export function copySliceDisplays(
     const source = viewports.get(sources[key] ?? ''), target = viewports.get(targetId ?? '')
     if (!source || !target || source === target) continue
     // Phase changes share display settings, never pixels, geometry or measurements.
-    target.display = structuredClone(source.display)
+    target.windowEdited = source.windowEdited
+    target.display = structuredClone(displayForFrame(target.frame, source))
     target.drag = undefined
     changed.push(target)
   }
@@ -489,8 +519,7 @@ export function slicePresentation(view: SliceViewport): Partial<ViewImageRespons
   const cornerInfo = meta.cornerInfo ? structuredClone(meta.cornerInfo) as CornerInfo : undefined
   if (cornerInfo?.tags) {
     cornerInfo.tags.zoom = [`Zoom: ${transform.zoom.toFixed(2)}x`]
-    const decimals = view.frame.header.metadata.modality?.toUpperCase() === 'MR' ? 3 : 2
-    cornerInfo.tags.windowLevel = [`W: ${Number(state.width.toFixed(decimals))} L: ${Number(state.center.toFixed(decimals))}`]
+    cornerInfo.tags.windowLevel = [state.windowFunction === 'LUT' ? 'VOI LUT' : `W: ${formatWindowNumber(state.width)} L: ${formatWindowNumber(state.center)}`]
     cornerInfo.bottomLeft = cornerInfo.bottomLeft.map(line => /^W:/.test(line) ? cornerInfo.tags!.windowLevel[0] : line)
     cornerInfo.bottomRight = cornerInfo.bottomRight.map(line => /^Zoom:/.test(line) ? cornerInfo.tags!.zoom[0] : line)
   }
@@ -604,6 +633,15 @@ export function applyLocalSliceOperation(payload: ViewOperationPayload): boolean
     return true
   }
   if (view && payload.opType === 'reset') {
+    if (payload.subOpType === 'window') {
+      if (view.frame.header.metadata.viewType !== 'Stack' || view.frame.layers[0].descriptor.unit === 'source') return false
+      const { width, center, windowFunction } = initialDisplay(view.frame).layers.image
+      Object.assign(view.display.layers.image, { width, center, windowFunction })
+      view.windowEdited = false
+      view.drag = undefined
+      publish(view)
+      return true
+    }
     const group = view.frame.header.metadata.viewGroupId
     for (const [id, peer] of viewports) {
       if (id === payload.viewId || (group && peer.frame.header.metadata.viewGroupId === group)) mprRotationDrags.delete(id)
@@ -653,6 +691,7 @@ export function applyLocalSliceOperation(payload: ViewOperationPayload): boolean
     } else {
       const mr = view.frame.header.metadata.modality?.toUpperCase() === 'MR'
       const sensitivity = Math.max(mr ? .0000025 : .01, Math.min(2, original.width / 400))
+      layer.windowFunction = 'LINEAR_EXACT'
       layer.width = Math.max(payload.ww != null ? 1e-8 : mr ? .001 : 1, payload.ww ?? original.width + dx * sensitivity)
       layer.center = payload.wl ?? original.center - dy * sensitivity
     }
@@ -687,8 +726,9 @@ export function applyLocalSliceOperation(payload: ViewOperationPayload): boolean
     const group = view.frame.header.metadata.viewGroupId
     const peers = group ? [...viewports.values()].filter(peer => peer !== view && peer.frame.header.metadata.viewGroupId === group) : []
     for (const peer of [view, ...peers]) {
+      peer.windowEdited = true
       const target = peer.display.layers[layerKey]
-      if (target) { target.width = layer.width; target.center = layer.center }
+      if (target) { target.width = layer.width; target.center = layer.center; target.windowFunction = layer.windowFunction }
       if (peer.display.fusion) {
         if (layerKey === 'pet') {
           peer.display.fusion.petWindowMin = 0; peer.display.fusion.petWindowMax = layer.width
@@ -706,6 +746,7 @@ export function resetLocalSliceDisplay(viewId: string): boolean {
   const view = viewports.get(viewId)
   if (!view) return false
   mprRotationDrags.delete(viewId)
+  view.windowEdited = false
   view.display = initialDisplay(view.frame); view.display.transform = defaultTransform(); view.drag = undefined
   publish(view); return true
 }

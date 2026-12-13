@@ -1,3 +1,4 @@
+import type { SliceHeader } from '../slice/protocol'
 import type { ImagingProvider, ViewportSemanticSnapshot } from '../modes/imagingMode'
 import { parsePureClientDicom, type ParsePureClientDicomOptions, type PureClientSliceDocument } from './dicomReader'
 
@@ -15,9 +16,22 @@ export interface PureClientProviderOptions {
 export function loadLocalDicomBuffer(
   viewId: string,
   buffer: ArrayBuffer,
-  options: ParsePureClientDicomOptions & { documents?: Map<string, PureClientSliceDocument> } = {}
+  options: ParsePureClientDicomOptions & { documents?: Map<string, PureClientSliceDocument>; sourceFrame?: SliceHeader } = {}
 ): PureClientSliceDocument {
   const doc = parsePureClientDicom(buffer, { ...options, viewId })
+  const source = options.sourceFrame
+  if (source) {
+    const local = doc.frame.header.metadata
+    if (source.viewId !== viewId || !source.dataVersion || !source.metadata.seriesId ||
+        !source.metadata.slice_info || source.metadata.sourceFrameNumber !== 1 ||
+        !local.sourceInstanceContentKey || source.metadata.sourceInstanceContentKey !== local.sourceInstanceContentKey ||
+        source.metadata.sourceSopInstanceUid !== doc.sopInstanceUid) {
+      throw new Error('Local DICOM file does not match the confirmed source frame')
+    }
+    doc.frame.header.dataVersion = source.dataVersion
+    local.seriesId = source.metadata.seriesId
+    local.slice_info = { ...source.metadata.slice_info }
+  }
   options.documents?.set(viewId, doc)
   return doc
 }
@@ -44,6 +58,11 @@ export function createPureClientProvider(options: PureClientProviderOptions = {}
       const doc = documents.get(snapshot.viewId)
       if (!doc) {
         return { ok: false, reason: `no local DICOM document loaded for ${snapshot.viewId}` }
+      }
+      const sourceIndex = doc.frame.header.metadata.slice_info?.current ?? 0
+      if (snapshot.sliceIndex !== sourceIndex || snapshot.seriesId !== doc.frame.header.metadata.seriesId ||
+          (snapshot.sourceInstanceContentKey && snapshot.sourceInstanceContentKey !== doc.frame.header.metadata.sourceInstanceContentKey)) {
+        return { ok: false, reason: `source-mismatch:${snapshot.viewId}` }
       }
       return {
         ok: true,

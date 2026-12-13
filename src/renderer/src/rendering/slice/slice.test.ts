@@ -393,3 +393,93 @@ describe('local display state isolation', () => {
     expect(hoverSlice('test', screen[0]/400, screen[1]/400)?.pixelValue).toBe(.25)
   })
 })
+
+it('applies the declared DICOM source VOI before quantizing gray levels', () => {
+  const h = header()
+  h.metadata.window_info = { ww: 4, wl: 0 }
+  h.metadata.windowFunction = 'SIGMOID'
+  const display = initialDisplay(decodeSlice(h, samples())).layers.image
+  expect([-2, 0, 2].map(x => windowIndex(x, display))).toEqual([30, 127, 224])
+  h.metadata.window_info = { ww: 1, wl: 1 }
+  h.metadata.windowFunction = 'LINEAR'
+  const threshold = initialDisplay(decodeSlice(h, samples())).layers.image
+  expect([0, 0.5, 1, 2].map(x => windowIndex(x, threshold))).toEqual([0, 0, 255, 255])
+})
+
+it('uses the next stack frame VOI until the reader chooses a custom window', () => {
+  clearSliceViewports()
+  try {
+    const frame = header()
+    frame.metadata.viewType = 'Stack'
+    frame.metadata.window_info = { ww: 4, wl: 0 }
+    frame.metadata.windowFunction = 'SIGMOID'
+    acceptSlice(frame, samples())
+    const next = structuredClone(frame)
+    next.frameId = 'next'
+    next.metadata.windowFunction = 'LINEAR'
+    const state = () => getSliceViewport(frame.viewId)!.display.layers.image
+    acceptSlice(next, samples())
+    expect(state().windowFunction).toBe('LINEAR')
+    applyLocalSliceOperation({ viewId: frame.viewId, opType: 'window', ww: 5, wl: 1 })
+    acceptSlice(frame, samples())
+    expect(state().windowFunction).toBe('LINEAR_EXACT')
+    expect(state().width).toBe(5)
+  } finally {
+    clearSliceViewports()
+  }
+})
+
+describe('Stack VOI LUT', () => {
+  const stack = () => {
+    const h = header()
+    h.metadata.viewType = 'Stack'
+    h.metadata.windowFunction = 'LINEAR_EXACT'
+    h.metadata.voiLut = { first: -1, values: [9, 43, 81] }
+    return h
+  }
+
+  it('uses modality samples, floors and clips indices, then inverts only valid pixels', () => {
+    const h = stack()
+    h.layers[0].monochrome1 = true
+    const frame = decodeSlice(h, new Float32Array([-20, .875, 100, NaN]).buffer)
+    const display = initialDisplay(frame)
+    const levels = [0, 1, 2, 3].map(i => colorAt(frame, display, i % 2, i >> 1)[0])
+    expect(levels).toEqual([246, 212, 174, 0])
+    expect([...frame.layers[0].values]).toEqual([-20, .875, 100, NaN])
+  })
+
+  it('follows each slice until manual windowing, then resets to the current LUT', () => {
+    clearSliceViewports()
+    try {
+      const h = stack(), next = stack(), plain = stack()
+      next.frameId = 'next'
+      next.metadata.voiLut = { first: 0, values: [11] }
+      plain.frameId = 'plain'
+      delete plain.metadata.voiLut
+      const draw = (frame: SliceHeader) => {
+        const view = acceptSlice(frame, samples())!
+        return colorAt(view.frame, view.display, 1, 0)[0]
+      }
+      expect([draw(h), draw(next), draw(plain), draw(h)]).toEqual([43, 11, 63, 43])
+      applyLocalSliceOperation({ viewId: 'test', opType: 'window', ww: 1, wl: .25 })
+      expect(draw(next)).toBe(127)
+      applyLocalSliceOperation({ viewId: 'test', opType: 'zoom', zoom: 2 })
+      applyLocalSliceOperation({ viewId: 'test', opType: 'reset', subOpType: 'window' })
+      expect(getSliceViewport('test')!.display.transform.zoom).toBe(2)
+      expect(draw(h)).toBe(43)
+      applyLocalSliceOperation({ viewId: 'test', opType: 'window', ww: 1, wl: .25 })
+      expect(draw(next)).toBe(127)
+      applyLocalSliceOperation({ viewId: 'test', opType: 'reset', subOpType: 'view' })
+      const current = getSliceViewport('test')!
+      expect(colorAt(current.frame, current.display, 1, 0)[0]).toBe(11)
+    } finally {
+      clearSliceViewports()
+    }
+  })
+
+  it.each([[], [-1], [256], [.5], [NaN], Array<number>(65537).fill(0)].map(values => ({ values })))('rejects invalid LUT entries', ({ values }) => {
+    const h = stack()
+    h.metadata.voiLut = { first: 0, values }
+    expect(() => decodeSlice(h, samples())).toThrow(/VOI LUT/)
+  })
+})

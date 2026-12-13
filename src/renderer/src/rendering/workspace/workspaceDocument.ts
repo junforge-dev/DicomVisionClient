@@ -4,6 +4,7 @@ import type { MeasurementToolType } from '../../types/viewer'
 import type { Point3 } from '../slice/protocol'
 
 export interface StackWorkspaceDisplay {
+  windowFunction?: 'SIGMOID' | 'LINEAR' | 'LINEAR_EXACT' | 'LUT'
   width: number
   center: number
   zoom: number
@@ -97,8 +98,9 @@ function finite(value: unknown): number {
 }
 
 function stackDisplay(value: unknown): StackWorkspaceDisplay {
-  const { width, center, zoom, panX, panY, rotation, flipX, flipY, invert, preset, interpolation, petUnit } =
-    record(value, ['width', 'center', 'zoom', 'panX', 'panY', 'rotation', 'flipX', 'flipY', 'invert', 'preset', 'interpolation', 'petUnit'])
+  const { width, center, zoom, panX, panY, rotation, flipX, flipY, invert, preset, interpolation, petUnit, windowFunction } =
+    record(value, ['width', 'center', 'zoom', 'panX', 'panY', 'rotation', 'flipX', 'flipY', 'invert', 'preset', 'interpolation', 'petUnit'], ['windowFunction'])
+  check(windowFunction === undefined || windowFunction === 'LINEAR' || windowFunction === 'SIGMOID' || windowFunction === 'LINEAR_EXACT' || windowFunction === 'LUT')
   check(typeof width === 'number' && Number.isFinite(width) && width > 0)
   check(typeof zoom === 'number' && zoom >= 0.01 && zoom <= 1000)
   check(typeof flipX === 'boolean' && typeof flipY === 'boolean' && typeof invert === 'boolean')
@@ -106,7 +108,7 @@ function stackDisplay(value: unknown): StackWorkspaceDisplay {
   check(interpolation === 'nearest' || interpolation === 'linear')
   check(typeof petUnit === 'string' && petUnits.has(petUnit))
   return { width, center: finite(center), zoom, panX: finite(panX), panY: finite(panY), rotation: finite(rotation),
-    flipX, flipY, invert, preset, interpolation, petUnit }
+    flipX, flipY, invert, preset, interpolation, petUnit, ...(windowFunction === undefined ? {} : { windowFunction }) }
 }
 
 function digest(value: unknown): string {

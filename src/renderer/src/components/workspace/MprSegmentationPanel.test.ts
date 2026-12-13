@@ -183,6 +183,14 @@ describe('MprSegmentationPanel', () => {
     expect(wrapper.find('[data-testid="mpr-threshold-status-r1"]').exists()).toBe(false)
   })
 
+  it('localizes the empty result when the server supplies its default English message', () => {
+    const region = createRegion()
+    Object.assign(region.stats!, { status: 'empty', sampleCount: 0, message: 'No voxels satisfy the current threshold' })
+    const wrapper = mount(MprSegmentationPanel, { props: { config: createConfig(region) } })
+    expect(wrapper.get('[data-testid="mpr-threshold-status-r1"]').text()).toBe('没有体素满足当前阈值。')
+    wrapper.unmount()
+  })
+
   it('reformats existing segmentation statistics without editing the region or its voxel count', async () => {
     const pref = useUiPreferences().measurementDecimalPlaces
     const previous = pref.value

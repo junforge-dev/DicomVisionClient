@@ -153,6 +153,10 @@ export function isTagPreferredSeries(series: FolderSeriesItem | null | undefined
   return String(series?.preferredViewType ?? '').trim().toLowerCase() === 'tag'
 }
 
+export function isDicomSegSeries(series: FolderSeriesItem | null | undefined): boolean {
+  return series?.standardObjectType?.trim().toUpperCase() === 'DICOM_SEG' || series?.modality?.trim().toUpperCase() === 'SEG'
+}
+
 export function isPetSeries(series: FolderSeriesItem | null | undefined): boolean {
   const modality = String(series?.modality ?? '').trim().toUpperCase()
   return modality === 'PT' || modality === 'PET'

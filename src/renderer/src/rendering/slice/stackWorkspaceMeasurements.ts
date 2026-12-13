@@ -2,7 +2,7 @@ import { freeformBoundary, openCurvePixelPath } from '../../composables/measurem
 import { hasRequiredMeasurementPoints, isMeasurementToolType } from '../../composables/measurements/measurementToolRules'
 import type { StackWorkspaceMeasurement } from '../workspace/workspaceDocument'
 import { project3, type Point2 } from './geometry'
-import { reloadMeasurementScope, stackMeasurementSnapshot, type StoredMeasurement } from './measurements'
+import { reloadMeasurementScope, stackMeasurementSnapshot, stackMeasurementSource, type StoredMeasurement } from './measurements'
 import { measurementFrameKey, measurementSeriesKey } from './measurementStorage'
 import { isReachableLabelPixel } from './measurementLabelAnchor'
 import type { Point3, SliceGeometry, SliceHeader } from './protocol'
@@ -32,7 +32,7 @@ function equivalent(a: Vector, b: Vector) {
   return normalized(a) === normalized(b)
 }
 
-type Anchor = {key: string; sop: string; geometry: SliceGeometry; channels: number; plane: string}
+type Anchor = {key: string; sop: string; geometry: SliceGeometry; channels: number; plane: string; source?: StoredMeasurement['source']}
 function validGeometry(g: SliceGeometry) {
   check(g && Number.isSafeInteger(g.width) && g.width > 0 && Number.isSafeInteger(g.height) && g.height > 0 &&
     (g.spacing === null || Array.isArray(g.spacing) && g.spacing.length === 2 && g.spacing.every(n => Number.isFinite(n) && n > 0)))
@@ -89,6 +89,7 @@ class Anchors {
       measurementSeriesKey(h) === measurementSeriesKey(this.header) && h.dataVersion === this.header.dataVersion &&
       h.metadata.seriesId === this.header.metadata.seriesId)
     const anchor = await this.parse(measurementFrameKey(h))
+    anchor.source = stackMeasurementSource(h)
     this.bind(index, anchor)
     return anchor
   }
@@ -239,7 +240,7 @@ export async function prepareStackMeasurementMerge(header: SliceHeader, records:
         check(old.anchor === a && equivalent(old.row,v),'conflict')
       } else {
         validate(v,a,cost)
-        additions.push({id:'ws3-'+v.id,frameId:'',frameKey:a.key,layer:'image',seriesId:key,
+        additions.push({id:'ws3-'+v.id,frameId:'',frameKey:a.key,source:a.source,layer:'image',seriesId:key,
           frameOfReferenceUid:a.geometry.frameOfReferenceUid,...vectors(v)})
       }
     }

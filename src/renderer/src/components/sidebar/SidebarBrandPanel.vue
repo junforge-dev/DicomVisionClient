@@ -8,7 +8,7 @@ defineProps<{
   viewerPlatform: 'desktop' | 'web'
 }>()
 
-const GITHUB_REPOSITORY_URL = 'https://github.com/l5769389/DicomVisionClient'
+const GITHUB_REPOSITORY_URL = 'https://github.com/junforge-dev/DicomVisionClient'
 const { t } = useUiLocale()
 </script>
 

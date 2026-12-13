@@ -79,6 +79,7 @@ describe('ViewUnavailableDialog', () => {
     ['non-hu-ct', '可在 2D 视图中查看源数值'],
     ['missing-image-size', '缺少有效的行列尺寸'],
     ['mixed-image-size', '切片行列尺寸不一致'],
+    ['mixed-frame-of-reference', '参考坐标系不一致'],
     ['missing-pixel-spacing', '缺少有效的 PixelSpacing'],
     ['mixed-pixel-spacing', 'PixelSpacing 不一致'],
     ['invalid-spatial-geometry', '无效的空间坐标或方向信息']

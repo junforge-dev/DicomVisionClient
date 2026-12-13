@@ -1,5 +1,5 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
-import { resolve } from 'node:path'
 import { readFile } from 'node:fs/promises'
 
 async function openVolume(page: Page, folder: string) {
@@ -20,7 +20,7 @@ async function openVolume(page: Page, folder: string) {
 }
 
 const fixtures=[
-  ['synthetic MR', resolve('test-results/e2e-mr-series')],
+  ['synthetic MR', fixturePath('e2e-mr-series')],
   ...(process.env.CPR_LOCAL_PHANTOM ? [['local phantom', process.env.CPR_LOCAL_PHANTOM]] : [])
 ]
 for (const [label, folder] of fixtures) test('draw, edit and navigate a curved patient path in MPR: '+label, async ({ page, isMobile, browser, baseURL }) => {
@@ -90,7 +90,7 @@ for (const [label, folder] of fixtures) test('draw, edit and navigate a curved p
     })
     expect(range).toBeGreaterThan(2)
   }
-  if (label==='synthetic MR') await page.screenshot({path:'test-results/numeric-cpr.png'})
+  if (label==='synthetic MR') await page.screenshot({path:test.info().outputPath('numeric-cpr.png')})
   await page.getByRole('button',{name:'返回 MPR'}).click()
   await expect(open).toBeVisible()
   function stripResponse() {
@@ -381,7 +381,7 @@ for(const [label,folder] of fixtures) test('CPR reading split persists without r
   await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(x-90,y,{steps:4});await page.mouse.up()
   expect(Math.abs((await strip.boundingBox())!.width-(s.width-90))).toBeLessThan(2)
   const split=await divider.getAttribute('aria-valuenow')
-  if(label==='synthetic MR') await grid.screenshot({path:'test-results/cpr-result-split.png'})
+  if(label==='synthetic MR') await grid.screenshot({path:test.info().outputPath('cpr-result-split.png')})
   await cross.dblclick();await expect(strip).toBeHidden();await expect(divider).toBeHidden()
   await cross.dblclick();await expect(divider).toHaveAttribute('aria-valuenow',split!)
   await back.click();await expect(source).toBeVisible();await finish.click()
@@ -428,6 +428,7 @@ for(const [label,folder] of fixtures) test('CPR reading split persists without r
 
 for(const [label,folder] of fixtures) test('CPR calibrated plane measurements persist on the sampled station: '+label,async ({page,browser,baseURL,isMobile})=>{
   test.skip(isMobile || process.env.VITE_CLIENT_SLICE_RENDERING!=='1')
+  test.slow()
   await openVolume(page,folder)
   const source=page.getByTestId('cpr-source'),section=page.getByTestId('cpr-section')
   const b=(await source.boundingBox())!
@@ -502,7 +503,7 @@ for(const [label,folder] of fixtures) test('CPR calibrated plane measurements pe
   const png=page.waitForEvent('download')
   await page.getByTitle('导出 CPR PNG').click()
   const savedPng=await png
-  if(label==='synthetic MR')await savedPng.saveAs('test-results/cpr-measured-mr.png')
+  if(label==='synthetic MR')await savedPng.saveAs(test.info().outputPath('cpr-measured-mr.png'))
   const ink=await page.evaluate(async ({data,l,r,row,edge,bottom,top})=>{
     const im=new Image();im.src='data:image/png;base64,'+data;await im.decode()
     const canvas=document.createElement('canvas');canvas.width=im.width;canvas.height=im.height

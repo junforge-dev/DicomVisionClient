@@ -21,6 +21,14 @@ export class SliceCache {
     this.frames.set(key, frame); this.size += frame.byteLength
   }
   clear(): void { this.frames.clear(); this.size = 0 }
+  removeSeries(seriesId: string): void {
+    for (const [key, frame] of this.frames) {
+      if (frame.header.metadata.seriesId === seriesId) {
+        this.frames.delete(key)
+        this.size -= frame.byteLength
+      }
+    }
+  }
 }
 
 /** One running request and one replaceable pending request per viewport. */

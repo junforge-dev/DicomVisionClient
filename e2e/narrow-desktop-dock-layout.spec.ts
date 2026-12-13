@@ -63,7 +63,8 @@ test('short expanded dock scrolls crosshair options and reset without overlappin
   expect(scrolling.top).toBeGreaterThan(0)
 })
 
-test('narrow dock expansion preserves viewport position and dimensions inside the stacked app grid', async ({ page }) => {
+test('narrow desktop preserves the full reading height while expanding the tool dock', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
   await page.setContent(`
     <style>
       * { box-sizing: border-box; }
@@ -106,7 +107,7 @@ test('narrow dock expansion preserves viewport position and dimensions inside th
   const axial = page.getByTestId('axial')
   const before = await axial.boundingBox()
   expect(before).not.toBeNull()
-  expect(before!.height).toBeGreaterThan(100)
+  expect(before!.height).toBeGreaterThan(350)
   await page.getByTestId('toggle').click()
   await expect(page.getByTestId('dock')).toHaveClass(/--overlay/)
   await expect.poll(() => axial.boundingBox()).toEqual(before)

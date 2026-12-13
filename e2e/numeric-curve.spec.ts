@@ -1,3 +1,4 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
@@ -10,7 +11,7 @@ test('mobile curve requires three controls and finishes on the last double tap',
   await page.goto('/m')
   const choose = page.waitForEvent('filechooser')
   await page.getByTestId('mobile-load-local').tap()
-  await (await choose).setFiles(resolve('test-results/e2e-water-series'))
+  await (await choose).setFiles(fixturePath('e2e-water-series'))
   const canvas = page.locator('canvas.viewer-numeric-slice').first()
   await expect(canvas).toBeVisible()
   const close = page.locator('.mobile-shell__sheet-close')
@@ -38,7 +39,7 @@ for (const realSource of [false,true]) test('freeform cancellation and closure: 
   await page.getByRole('button', {name:'上传 DICOM', exact:true}).click()
   const choose = page.waitForEvent('filechooser')
   await page.getByRole('button', {name:/^上传文件 /}).click()
-  const files = ['IM0001.dcm', 'IM0002.dcm'].map(f => resolve('test-results/e2e-water-series', f))
+  const files = ['IM0001.dcm', 'IM0002.dcm'].map(f => fixturePath('e2e-water-series', f))
   const source = realSource
     ? execFileSync('unzip',['-p',archive!,execFileSync('unzip',['-Z1',archive!],{encoding:'utf8'})
       .split('\n').filter(s => s.endsWith('.dcm')).sort()[1]],{maxBuffer:2*1024*1024})
@@ -136,10 +137,10 @@ for obj in [next(n for n in walk(sr) if n.ValueType=='SCOORD'),gsps.GraphicAnnot
   }
 })
 
-test('imported open path follows its referenced source, not the active tool or adjacent slice', async ({ page, isMobile }) => {
+test('imported GSPS measurements and text follow their referenced source', async ({ page, isMobile }) => {
   test.skip(isMobile)
   const server = resolve(process.env.DICOM_VISION_E2E_SERVER_ROOT ?? '../DicomVisionServer')
-  const directory = resolve('test-results/e2e-water-series')
+  const directory = fixturePath('e2e-water-series')
   const first = resolve(directory, 'IM0001.dcm'), second = resolve(directory, 'IM0002.dcm')
   const gsps = execFileSync(resolve(server, '.venv/bin/python'), ['-c', `
 import sys, pydicom
@@ -147,8 +148,16 @@ from app.models.viewer import ViewRecord
 from app.schemas.view import ViewExportOverlaysPayload
 from app.services.dicom_gsps_export_service import build_gsps_dicom_bytes
 source = pydicom.dcmread(sys.argv[1])
-overlays = ViewExportOverlaysPayload(measurements=[dict(measurementId="fixture", toolType="polyline", points=[],
-    graphicPoints=[[10.5,20.5],[18.5,36.5],[38.5,18.5],[54.5,31.5]], labelLines=["GSPS-REFERENCE"])])
+overlays = ViewExportOverlaysPayload(
+    measurements=[
+        dict(measurementId="fixture", toolType="polyline", points=[],
+             graphicPoints=[[10.5,20.5],[18.5,36.5],[38.5,18.5],[54.5,31.5]], labelLines=["GSPS-REFERENCE"]),
+        dict(measurementId="line", toolType="line", points=[],
+             graphicPoints=[[100.5,150.5],[200.5,150.5]], labelLines=["GSPS-LENGTH"]),
+    ],
+    annotations=[dict(annotationId="note", toolType="arrow", points=[],
+                      graphicPoints=[[250.5,250.5],[300.5,300.5]], text="GSPS-NOTE")],
+)
 sys.stdout.buffer.write(build_gsps_dicom_bytes(ViewRecord(view_id="v",series_id="s",view_type="Stack"), overlays, source))
 `, first], { cwd: server })
   await page.goto('/')
@@ -163,13 +172,17 @@ sys.stdout.buffer.write(build_gsps_dicom_bytes(ViewRecord(view_id="v",series_id=
   ])
   await page.locator('.series-list-card > button').first().dblclick()
   const slider = page.getByRole('slider', { name: '切换切片' })
-  const path = page.locator('svg polyline[data-presentation-path]')
+  const paths = page.locator('svg polyline[data-presentation-path]')
+  const path = paths.first()
   await expect(page.locator('canvas.viewer-numeric-slice:visible, img.viewer-image:visible').first()).toBeVisible()
   await expect(slider).toHaveAttribute('max', '2')
   await slider.press('Home')
   await expect(slider).toHaveValue('1')
   await expect(path).toBeVisible()
   await expect(page.getByText('GSPS-REFERENCE', { exact: true })).toBeVisible()
+  await expect(page.getByText('GSPS-LENGTH', { exact: true })).toBeVisible()
+  await expect(page.getByText('GSPS-NOTE', { exact: true })).toBeVisible()
+  if (process.env.VITE_CLIENT_SLICE_RENDERING === '1') await expect(paths).toHaveCount(2)
   const vertices = await path.getAttribute('points')
   await page.getByTitle('测量 选项', { exact: true }).click()
   await page.getByText('曲线', { exact: true }).click()
@@ -185,8 +198,11 @@ sys.stdout.buffer.write(build_gsps_dicom_bytes(ViewRecord(view_id="v",series_id=
   await expect(slider).toHaveValue('2')
   await expect(path).toHaveCount(0)
   await expect(page.getByText('GSPS-REFERENCE', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('GSPS-LENGTH', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('GSPS-NOTE', { exact: true })).toHaveCount(0)
   await slider.press('Home')
   await expect(path).toHaveAttribute('points', vertices!)
+  await expect(page.getByText('GSPS-NOTE', { exact: true })).toBeVisible()
 })
 
 test('open CT curve length and both DICOM paths agree with VoxPlane', async ({ page, browser, isMobile }) => {

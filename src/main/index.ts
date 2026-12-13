@@ -583,7 +583,8 @@ function createWindow(): BrowserWindow {
     win.show()
   })
 
-  win.webContents.on('did-finish-load', () => {
+  // did-finish-load can fire while isLoading() still blocks pending file delivery.
+  win.webContents.on('did-stop-loading', () => {
     flushPendingOpenFilePaths()
   })
 

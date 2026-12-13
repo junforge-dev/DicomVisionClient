@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatWindowNumber } from '../../utils/windowValue'
 import { ctAiEnabled } from '../../composables/ui/ctAiPreference'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, provide, ref, useTemplateRef, watch } from 'vue'
 import { AIR_PLACEMENT } from '../../composables/qa/airPlacement'
@@ -436,7 +437,7 @@ const activeMobilePseudocolorKey = computed(() => {
   return normalizePseudocolorPresetKey(selectedPseudocolorKey.value)
 })
 const selectedSeries = computed(() => viewer.seriesList.value.find((series) => series.seriesId === viewer.selectedSeriesId.value) ?? null)
-const mobileSeriesList = computed(() => viewer.seriesList.value.filter((series) => series.isImageSeries !== false))
+const mobileSeriesList = computed(() => viewer.seriesList.value)
 const hasLoadedSeries = computed(() => mobileSeriesList.value.length > 0)
 const seriesActionSeries = computed(() => {
   const explicit = seriesActionSeriesId.value
@@ -2315,7 +2316,7 @@ function formatWindowPresetValue(preset: WindowTemplatePreset): string {
 }
 
 function formatWindowPresetDetail(preset: WindowTemplatePreset): string {
-  return `WW ${Math.round(preset.ww)} / WL ${Math.round(preset.wl)}`
+  return `WW ${formatWindowNumber(preset.ww)} / WL ${formatWindowNumber(preset.wl)}`
 }
 
 function applyWindowPreset(preset: WindowTemplatePreset): void {
@@ -4330,6 +4331,13 @@ onBeforeUnmount(() => {
                 <span class="mobile-shell__series-meta">{{ formatSeriesMeta(series) }}</span>
               </span>
               <span v-if="isSeriesSelected(series.seriesId)" class="mobile-shell__series-actions" @click.stop>
+                <button
+                  v-if="canOpenTag && resolveInitialSeriesViewType(series) === 'Tag'"
+                  type="button"
+                  class="mobile-shell__series-view-button"
+                  data-testid="mobile-series-open-tag"
+                  @click="openSeriesTag(series.seriesId)"
+                >DICOM Tag</button>
                 <button
                   v-if="!isPetSeries(series) && isSeriesActionSupported(series, 'Stack')"
                   type="button"

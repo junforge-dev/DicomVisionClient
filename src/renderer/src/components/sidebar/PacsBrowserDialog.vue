@@ -534,13 +534,16 @@ async function previewSeries(series: PacsSeriesItem): Promise<void> {
 
 function buildDownloadedLoadResponse(job: PacsSeriesDownloadJob): LoadFolderResponse | null {
   const seriesList = job.seriesList ?? []
-  if (!seriesList.length) {
+  if (!seriesList.length && !job.removedSeriesIds?.length && !job.retiredMaskSeriesIds?.length) {
     return null
   }
 
   return {
     seriesId: job.seriesId ?? seriesList[0]?.seriesId ?? null,
-    seriesList
+    seriesList,
+    changedSeriesIds: job.changedSeriesIds,
+    removedSeriesIds: job.removedSeriesIds,
+    retiredMaskSeriesIds: job.retiredMaskSeriesIds
   }
 }
 

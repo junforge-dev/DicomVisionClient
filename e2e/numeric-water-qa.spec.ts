@@ -1,3 +1,4 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -29,7 +30,7 @@ async function openWaterQa(page: Page, input: string | { name: string; mimeType:
 
 test('water report follows the visible numeric CT slice', async ({ page, isMobile }, testInfo) => {
   test.skip(isMobile || process.env.VITE_CLIENT_SLICE_RENDERING !== '1')
-  const { report, canvas } = await openWaterQa(page, resolve('test-results/e2e-water-series'))
+  const { report, canvas } = await openWaterQa(page, fixturePath('e2e-water-series'))
   const value = report.locator('tr').filter({ hasText: '准确性' }).locator('td')
   await expect(value).toHaveText(/^(2|22)\.00 HU$/)
   const first = await value.innerText()
@@ -87,7 +88,7 @@ test('water report follows the visible numeric CT slice', async ({ page, isMobil
 test.describe('local water QA reference pair', () => {
   test('a rejected saved layout leaves automatic measurements and other open views intact', async ({page,isMobile}) => {
     test.skip(isMobile)
-    const file = resolve('test-results/e2e-water-series')
+    const file = fixturePath('e2e-water-series')
     const {report} = await openWaterQa(page,file)
     await report.getByText('取样几何',{exact:true}).click()
     await report.getByRole('button',{name:'保存本层水模布局'}).click()
@@ -118,7 +119,7 @@ test.describe('local water QA reference pair', () => {
 
   test('water and noise circles are edited independently in source coordinates', async ({page,isMobile}) => {
     test.skip(isMobile)
-    const {report} = await openWaterQa(page,resolve('test-results/e2e-water-series'))
+    const {report} = await openWaterQa(page,fixturePath('e2e-water-series'))
     await expect(report.getByText('准确性',{exact:true})).toBeVisible()
     await report.getByText('取样几何',{exact:true}).click()
     const select = report.getByLabel('编辑取样圆')
@@ -176,7 +177,7 @@ test.describe('local water QA reference pair', () => {
   })
   test('only the final pending geometry is sampled after a slow response', async ({page,isMobile}) => {
     test.skip(isMobile)
-    const {report} = await openWaterQa(page,resolve('test-results/e2e-water-series'))
+    const {report} = await openWaterQa(page,fixturePath('e2e-water-series'))
     await expect(report.locator('tr').filter({hasText:'噪声'}).first()).toBeVisible()
     await report.getByText('取样几何',{exact:true}).click()
     const field = report.getByLabel('噪声圆直径 (mm)')
@@ -203,7 +204,7 @@ test.describe('local water QA reference pair', () => {
 
   test('water geometry controls resample on apply and restore the automatic layout', async ({page,isMobile}) => {
     test.skip(isMobile)
-    const {report} = await openWaterQa(page,resolve('test-results/e2e-water-series'))
+    const {report} = await openWaterQa(page,fixturePath('e2e-water-series'))
     const center = page.locator('[data-qa-roi="center"] circle')
     await expect(center).toBeVisible()
     const before = (await center.boundingBox())!
@@ -237,7 +238,7 @@ test.describe('local water QA reference pair', () => {
 
   test('saved empty layout survives reopening; forgetting it leaves open views intact', async ({page,isMobile}) => {
     test.skip(isMobile)
-    const file = resolve('test-results/e2e-water-series')
+    const file = fixturePath('e2e-water-series')
     const {report} = await openWaterQa(page,file,true)
     await expect(report.locator('tr')).toHaveCount(1)
     await report.getByRole('button',{name:'删除选中空气圆'}).click()
@@ -263,7 +264,7 @@ test.describe('local water QA reference pair', () => {
 
   test('separate air circles keep their identities through editing, reports and deletion', async ({page,isMobile}) => {
     test.skip(isMobile)
-    const {report} = await openWaterQa(page,resolve('test-results/e2e-air-series'),true)
+    const {report} = await openWaterQa(page,fixturePath('e2e-air-series'),true)
     const body = (id:string) => page.locator(`[data-qa-roi="${id}"] [data-qa-air-body]`)
     await report.getByRole('button',{name:'定位空气圆'}).click()
     await page.getByTestId('air-placement-layer').click()
@@ -336,7 +337,7 @@ test.describe('local water QA reference pair', () => {
 
   test('dragging the circle and its handles commits once on release', async ({page,isMobile}) => {
     test.skip(isMobile)
-    const {report} = await openWaterQa(page, resolve('test-results/e2e-air-series'), true)
+    const {report} = await openWaterQa(page, fixturePath('e2e-air-series'), true)
     const edits: Array<{center:[number,number]; diameterMm:number}> = []
     page.on('request', r => {
       if (r.url().endsWith('/qa/water/analyze') && r.postDataJSON().airPlacement) edits.push(r.postDataJSON().airPlacement)
@@ -387,7 +388,7 @@ test.describe('local water QA reference pair', () => {
 
   test('air can be measured manually without a detectable water boundary', async ({page,isMobile}) => {
     test.skip(isMobile)
-    const {report} = await openWaterQa(page, resolve('test-results/e2e-air-series'), true)
+    const {report} = await openWaterQa(page, fixturePath('e2e-air-series'), true)
     await expect(report.getByText(/无法自动放置空气 ROI/)).toBeVisible()
     await expect(page.locator('[data-qa-roi="air"]')).toHaveCount(0)
     await report.getByRole('button',{name:'定位空气圆'}).click()
@@ -412,7 +413,7 @@ test.describe('local water QA reference pair', () => {
 
   test('manual air placement uses the clicked source pixels and preserves a valid edit on rejection', async ({page,isMobile}) => {
     test.skip(isMobile || process.env.VITE_CLIENT_SLICE_RENDERING !== '1')
-    const {report,canvas} = await openWaterQa(page, resolve('test-results/e2e-water-series'), true)
+    const {report,canvas} = await openWaterQa(page, fixturePath('e2e-water-series'), true)
     const button = report.getByRole('button',{name:'定位空气圆'})
     await expect(button).toBeVisible()
     await report.getByRole('spinbutton',{name:'直径 (mm)'}).fill('10')
@@ -493,7 +494,7 @@ test.describe('local water QA reference pair', () => {
     await page.goto('/m')
     const choose = page.waitForEvent('filechooser')
     await page.getByTestId('mobile-load-local').click()
-    await (await choose).setFiles(resolve('test-results/e2e-water-series'))
+    await (await choose).setFiles(fixturePath('e2e-water-series'))
     await expect(page.locator('canvas.viewer-numeric-slice').first()).toBeVisible()
     const close = page.locator('.mobile-shell__sheet-close')
     if (await close.isVisible()) await close.click()
@@ -579,7 +580,7 @@ test.describe('local water QA reference pair', () => {
       await reopened.goto('/m')
       const pick = reopened.waitForEvent('filechooser')
       await reopened.getByTestId('mobile-load-local').tap()
-      await (await pick).setFiles(resolve('test-results/e2e-water-series'))
+      await (await pick).setFiles(fixturePath('e2e-water-series'))
       await expect(reopened.locator('canvas.viewer-numeric-slice').first()).toBeVisible()
       const sheetClose = reopened.locator('.mobile-shell__sheet-close')
       if (await sheetClose.isVisible()) await sheetClose.tap()
@@ -596,7 +597,7 @@ test.describe('local water QA reference pair', () => {
     page.on('request', req => {
       if (req.url().endsWith('/qa/water/analyze')) subsets.push(req.postDataJSON().metrics)
     })
-    const { report } = await openWaterQa(page, resolve('test-results/e2e-water-series'), true)
+    const { report } = await openWaterQa(page, fixturePath('e2e-water-series'), true)
     await expect(report.getByText('外部空气均值')).toBeVisible()
     await expect(page.locator('[data-qa-roi]')).toHaveCount(1)
     await expect(report.getByText('准确性')).toHaveCount(0)

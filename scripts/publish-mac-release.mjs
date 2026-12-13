@@ -7,7 +7,7 @@ import { dirname } from 'node:path'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const clientRoot = resolve(__dirname, '..')
 const packageJson = JSON.parse(readFileSync(resolve(clientRoot, 'package.json'), 'utf8'))
-const defaultRepo = process.env.GITHUB_REPOSITORY || 'l5769389/DicomVisionClient'
+const defaultRepo = process.env.GITHUB_REPOSITORY || 'junforge-dev/DicomVisionClient'
 
 function parseArgs() {
   const args = process.argv.slice(2)

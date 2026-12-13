@@ -8,6 +8,7 @@ import { useUiPreferences } from '../../composables/ui/useUiPreferences'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
 import { useKeySliceStars } from '../../composables/workspace/slices/useKeySliceStars'
 import {
+  isDicomSegSeries,
   isPrimaryTwoDimensionalViewSupported,
   isSeriesViewSupported,
   resolveInitialSeriesViewType,
@@ -47,12 +48,14 @@ const emit = defineEmits<{
   compareSeries: [sourceSeriesId: string, targetSeriesId: string]
   openKeySlice: [seriesId: string, sliceIndex: number]
   openPetCtFusion: [ctSeriesId: string, petSeriesId: string]
+  openSeg: [seriesId: string]
   openSeriesView: [seriesId: string, viewType: ViewType]
   removeSeries: [seriesId: string]
   selectSeries: [seriesId: string]
 }>()
 
 type SeriesContextAction =
+  | 'seg'
   | 'Stack'
   | 'Montage'
   | 'MPR'
@@ -343,6 +346,8 @@ const fileManagerCopy = computed(() => ({
 }))
 
 const contextMenuActions = computed<SeriesContextMenuActionItem[]>(() => [
+  ...(isDicomSegSeries(contextSeries.value) ? [{ key: 'seg' as const,
+    title: isZh.value ? '编辑分割' : 'Edit segmentation', subtitle: isZh.value ? '打开 DICOM SEG 编辑器' : 'Open DICOM SEG editor', badge: 'SEG' }] : []),
   {
     key: 'Stack' as const,
     title: t('quickPreview'),
@@ -536,6 +541,11 @@ async function waitForDicomDeidentifyJob(initialJob: DicomTagModifyJob): Promise
   })
 }
 
+function openDefaultSeries(series: FolderSeriesItem) {
+  if (isDicomSegSeries(series)) emit('openSeg', series.seriesId)
+  else emit('openSeriesView', series.seriesId, resolveInitialSeriesViewType(series))
+}
+
 function handleSeriesContextMenu(event: MouseEvent, series: FolderSeriesItem): void {
   event.preventDefault()
   contextSeries.value = series
@@ -558,7 +568,9 @@ async function handleContextAction(action: SeriesContextAction): Promise<void> {
     return
   }
 
-  if (action === 'delete') {
+  if (action === 'seg') {
+    emit('openSeg', series.seriesId)
+  } else if (action === 'delete') {
     emit('removeSeries', series.seriesId)
   } else if (action === 'compare') {
     compareSourceSeries.value = series
@@ -999,7 +1011,7 @@ function handleSeriesDragEnd(): void {
                   :key-slice-count="getStarredSliceCount(series.seriesId)"
                   :selected="series.seriesId === selectedSeriesId"
                   :series="series"
-                  @open-stack="emit('openSeriesView', series.seriesId, resolveInitialSeriesViewType(series))"
+                  @open-stack="openDefaultSeries(series)"
                   @remove="emit('removeSeries', $event)"
                   @select="emit('selectSeries', $event)"
                   @series-context-menu="handleSeriesContextMenu"

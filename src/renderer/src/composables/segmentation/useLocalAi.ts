@@ -5,6 +5,8 @@ import { ctAiEnabled } from '../ui/ctAiPreference'
 
 // Display confirmation is client state; data_revision comes only from protected preflight.
 export interface LocalAiTarget {
+  // Re-registering unchanged image files retires backend mask and job handles.
+  registration?: number
   fourDSourceSeriesId?: string
   expectedStablePhaseKey?: string
   viewId: string
@@ -88,15 +90,16 @@ export function useLocalAi({ target, api = localAiApi, matchesReportFrame }: {
   let jobDisplayPhase: string | null = null
   let jobDisplayGroup: string | undefined
   let jobStablePhaseKey: string | undefined
+  let jobRegistration: number | undefined
   const appliedAt = ref<number | null>(null)
   const archive = shallowRef<readonly {
-    source: SourceKeyResponse; phase: string | null; group?: string; stablePhaseKey?: string; scope?: string; run: ArchivedRenalRun
+    source: SourceKeyResponse; phase: string | null; group?: string; stablePhaseKey?: string; registration?: number; scope?: string; run: ArchivedRenalRun
   }[]>([])
   const archivedRenalRuns = computed<readonly ArchivedRenalRun[]>(() => {
     const display = target.value
     if (!display?.confirmed) return []
     return archive.value.filter(entry => entry.run.id !== job.value?.id && entry.scope === api.scope?.() &&
-      entry.source.series_id === display.seriesId && entry.phase === display.phaseId &&
+      entry.source.series_id === display.seriesId && entry.phase === display.phaseId && entry.registration === display.registration &&
       matchesManifest(entry.group,entry.stablePhaseKey,display) &&
       matchesReportFrame?.(entry.source,display) === true
     ).map(entry => entry.run)
@@ -146,9 +149,10 @@ export function useLocalAi({ target, api = localAiApi, matchesReportFrame }: {
     }
   }
 
-  function finishRetirement(): void {
+  async function finishRetirement(): Promise<void> {
     clearTimeout(retirementTimer)
     retiring = null; startCommand = null; startUncertain.value = false; error.value = null
+    if (refreshDeferred) await refresh()
   }
   function checkRetirement(owner: Admission): Promise<boolean> {
     if (retirementCheck) return retirementCheck
@@ -163,7 +167,7 @@ export function useLocalAi({ target, api = localAiApi, matchesReportFrame }: {
           !(receipt.job_id === null ? receipt.settled : typeof receipt.job_id === 'string' && !!receipt.job_id) ||
           (owner.withdrawnJobId && owner.withdrawnJobId !== receipt.job_id)) throw new Error('invalid_result')
         if (receipt.job_id) owner.withdrawnJobId = receipt.job_id
-        if (receipt.settled) finishRetirement()
+        if (receipt.settled) await finishRetirement()
         else if (ctAiEnabled.value)
           retirementTimer = setTimeout(() => { if (current()) void checkRetirement(owner) }, 1000)
         return true
@@ -180,9 +184,10 @@ export function useLocalAi({ target, api = localAiApi, matchesReportFrame }: {
   const displayStablePhaseKey = computed(() => target.value?.fourDSourceSeriesId === undefined
     ? undefined : target.value.expectedStablePhaseKey)
   const identity = computed(() => JSON.stringify([target.value?.viewId, target.value?.seriesId, target.value?.phaseId,
-    target.value?.fourDSourceSeriesId, displayStablePhaseKey.value, target.value?.confirmed]))
+    target.value?.fourDSourceSeriesId, displayStablePhaseKey.value, target.value?.registration, target.value?.confirmed]))
   const sameJobPhase = () => target.value?.phaseId === jobDisplayPhase &&
-    target.value?.fourDSourceSeriesId === jobDisplayGroup && displayStablePhaseKey.value === jobStablePhaseKey
+    target.value?.fourDSourceSeriesId === jobDisplayGroup && displayStablePhaseKey.value === jobStablePhaseKey &&
+    target.value?.registration === jobRegistration
   const matchesTarget = computed(() => {
     const t = target.value; const s = descriptor.value?.source_key
     return !!(t?.confirmed && s && descriptor.value?.eligible && t.seriesId === s.series_id)
@@ -347,6 +352,8 @@ export function useLocalAi({ target, api = localAiApi, matchesReportFrame }: {
     prepared = true
     if (preflightBlocked()) {
       refreshDeferred = true
+      // Reopening after opt-out resumes the known job's withdrawal receipt.
+      if (retiring?.withdrawnJobId && sameSession(retiring)) await checkRetirement(retiring)
       if (job.value && timer === undefined) schedulePoll()
       return
     }
@@ -433,7 +440,7 @@ export function useLocalAi({ target, api = localAiApi, matchesReportFrame }: {
     const run = snapshotAppliedRun()
     if (run && job.value) {
       const entry = {source:{...job.value.source_key}, phase:jobDisplayPhase, group:jobDisplayGroup,
-        stablePhaseKey:jobStablePhaseKey, scope:jobScope, run}
+        stablePhaseKey:jobStablePhaseKey, registration:jobRegistration, scope:jobScope, run}
       archive.value = [entry, ...archive.value.filter(previous => previous.run.id !== run.id)].slice(0,32)
     }
     appliedAt.value = null
@@ -450,6 +457,7 @@ export function useLocalAi({ target, api = localAiApi, matchesReportFrame }: {
     jobDisplayPhase = target.value.phaseId
     jobDisplayGroup = target.value.fourDSourceSeriesId
     jobStablePhaseKey = displayStablePhaseKey.value
+    jobRegistration = target.value.registration
     applyCommand = null; applyUncertain.value = false; collectionRejected = false; job.value = null; stopPoll()
     await submitStart(false)
   }
@@ -472,7 +480,7 @@ export function useLocalAi({ target, api = localAiApi, matchesReportFrame }: {
               authority !== api.authority?.value || !fresh.eligible || !fresh.submission_epoch ||
               fresh.source_key?.workspace_id !== owner.source.workspace_id) return
           if (fresh.submission_epoch !== owner.command.submission_epoch) {
-            if (fresh.withdrawal_idle === true) finishRetirement()
+            if (fresh.withdrawal_idle === true) await finishRetirement()
             return
           }
           if (scope !== owner.scope) return

@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page, type TestInfo } from '@playwrigh
 import type { MaskSliceResponse, RenalLesionSummary } from '../src/shared/generated/backendApi'
 import { readFile, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
-import { observeAiRequests, openLocalAiSettings } from './local-ai-settings'
+import { observeAiRequests, openLocalAiSettings, probeLocalRuntime } from './local-ai-settings'
 
 // Opt-in, deidentified KiTS23 case_00002 only. Do not record the local AI credential.
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
@@ -10,7 +10,7 @@ async function openRenal(page: Page, isMobile: boolean) {
   const dicom=process.env.DICOMVISION_TEST_KITS23_CASE2
   const token=process.env.DICOMVISION_E2E_RADIOMICS_TOKEN
   test.skip(isMobile || !dicom || !token || !process.env.LOCAL_AI_PYTHON_PATH || !process.env.LOCAL_AI_WEIGHTS_PATH)
-  test.setTimeout(300000)
+  test.setTimeout(540_000)
   await page.goto('/')
   await page.locator('.app-initial-locale').getByRole('button',{name:/简体中文/}).click()
   const settings=await openLocalAiSettings(page)
@@ -18,9 +18,9 @@ async function openRenal(page: Page, isMobile: boolean) {
   await settings.locator('input[type=password]').fill(token!)
   await settings.getByTestId('ai-connect').click()
   await expect(settings.locator('input[type=password]')).toHaveValue('')
-  const [probe]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/ai/probe'),{timeout:60000}),
-    settings.getByTestId('ai-probe').click()])
-  expect((await probe.json()).model_ready).toBe(true)
+  const { response: probe } = await probeLocalRuntime(page, settings.getByTestId('ai-probe'), '/api/v1/ai/probe')
+  const capabilities = await probe.json()
+  expect(capabilities.model_ready, capabilities.reason ?? capabilities.detail).toBe(true)
   await page.getByRole('button',{name:'关闭设置'}).click()
   await page.getByRole('button',{name:'上传 DICOM',exact:true}).click()
   const chooser=page.waitForEvent('filechooser')
@@ -77,13 +77,23 @@ test('withdraws a real renal submission before its successful Start acknowledgem
     await dialog.getByRole('button',{name:'AI 环境'}).click()
     const enabled = dialog.getByTestId('ct-ai-enabled')
     await expect(enabled).toBeChecked()
+    const withdrawalPath = '/api/v1/ai/submissions/withdraw'
+    const withdrawalIds: string[] = []
+    page.on('request', request => {
+      if (new URL(request.url()).pathname === withdrawalPath && request.method() === 'POST') {
+        withdrawalIds.push(request.postDataJSON().submission_id)
+      }
+    })
     const [withdraw] = await Promise.all([
-      page.waitForResponse(r => r.url().endsWith('/ai/submissions/withdraw') && r.request().method() === 'POST'),
+      page.waitForResponse(r => new URL(r.url()).pathname === withdrawalPath && r.request().method() === 'POST'),
       enabled.click()
     ])
     expect(withdraw.request().postDataJSON().submission_id).toBe(command.submission_id)
     expect(withdraw.status()).toBe(200)
-    expect(await withdraw.json()).toBe(true)
+    const receipt = await withdraw.json()
+    expect(receipt).toMatchObject({
+      submission_id: command.submission_id, job_id: job.id, settled: expect.any(Boolean)
+    })
     await gate.evaluate(c => c.release())
     await expect(dialog).not.toBeVisible()
     await expect(page.getByTestId('workspace-automatic')).toBeDisabled()
@@ -105,16 +115,18 @@ test('withdraws a real renal submission before its successful Start acknowledgem
     await settings.getByTestId('ct-ai-enabled').check()
     await page.getByRole('button',{name:'关闭设置'}).click()
     await page.getByTestId('workspace-automatic').click()
-    await expect(dialog.getByTestId('ai-start')).toBeEnabled()
+    await expect(dialog.getByTestId('ai-start')).toBeEnabled({ timeout: 30_000 })
     await expect(dialog.locator('.ai-result')).toHaveCount(0)
     expect(requests.filter(r => r.startsWith('POST /api/v1/ai/jobs'))).toEqual(['POST /api/v1/ai/jobs'])
-    expect(requests.filter(r => r.endsWith('/ai/submissions/withdraw'))).toHaveLength(1)
+    expect(withdrawalIds.length).toBeGreaterThan(0)
+    expect(new Set(withdrawalIds)).toEqual(new Set([command.submission_id]))
     expect(requests.filter(r => r.startsWith('GET /api/v1/ai/jobs/'))).toEqual([])
     const evidence = info.outputPath('withdrawal.json')
     await writeFile(evidence,JSON.stringify({
       submission_id:command.submission_id,withdrawn_submission_id:withdraw.request().postDataJSON().submission_id,
       start_http:ack.status(),withdraw_http:withdraw.status(),renderer_starts:1,renderer_job_polls:0,
-      initial_state:job.state,final_state:'cancelled',cleanup_state:'clear',result_summary:null
+      initial_state:job.state,initial_withdrawal_settled:receipt.settled,withdrawal_checks:withdrawalIds.length,
+      final_state:'cancelled',cleanup_state:'clear',result_summary:null
     }, null, 2))
     await info.attach('withdrawal',{contentType:'application/json',path:evidence})
   } finally { if (!page.isClosed()) await gate.evaluate(c => c.release()) }

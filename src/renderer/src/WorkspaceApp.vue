@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useDisplay } from 'vuetify'
 import { VApp, VMain } from 'vuetify/components'
 import dicomFileIcon from './assets/dicom-action-icons/dicom-file.svg?raw'
 import folderIcon from './assets/dicom-action-icons/open-folder.svg?raw'
@@ -106,7 +107,10 @@ const ViewUnavailableDialog = defineAsyncComponent({
   suspensible: false
 })
 
+const DicomSegEditor = defineAsyncComponent(() => import('./components/workspace/segmentation/DicomSegEditor.vue'))
 const viewer = useViewerWorkspace()
+const segSeriesId = ref<string | null>(null)
+const segInstanceCount = computed(() => viewer.seriesList.value.find(series => series.seriesId === segSeriesId.value)?.instanceCount ?? 1)
 const { locale } = useUiLocale()
 const {
   confirmInitialLocale,
@@ -165,7 +169,18 @@ const appMainLayoutStyle = computed(() => ({
   '--app-sidebar-width': `${sidebarResizePreviewWidth.value ?? workspaceDockPreference.value.leftWidth}px`,
   '--app-sidebar-preview-width': `${sidebarResizePreviewWidth.value ?? workspaceDockPreference.value.leftWidth}px`
 }))
-const effectiveSidebarCollapsed = computed(() => sidebarResizePreviewCollapsed.value ?? viewer.isSidebarCollapsed.value)
+const { width: viewportWidth } = useDisplay()
+const narrowSidebarCollapsed = ref<boolean | null>(null)
+const isNarrow = computed(() => viewportWidth.value <= 900)
+const effectiveSidebarCollapsed = computed(() => isNarrow.value
+  ? narrowSidebarCollapsed.value ?? (Boolean(viewer.activeTabKey.value) || viewer.isSidebarCollapsed.value)
+  : sidebarResizePreviewCollapsed.value ?? viewer.isSidebarCollapsed.value)
+watch(viewer.activeTabKey, () => { narrowSidebarCollapsed.value = null })
+
+function toggleSidebar(): void {
+  if (isNarrow.value) narrowSidebarCollapsed.value = !effectiveSidebarCollapsed.value
+  else viewer.toggleSidebar()
+}
 
 function startSidebarResize(event: PointerEvent): void {
   if (window.matchMedia('(max-width: 900px)').matches) {
@@ -313,12 +328,17 @@ const handleStatusToastEvent = (event: Event): void => {
   showStatusToastFromPayload((event as CustomEvent<unknown>).detail)
 }
 
+// File associations can deliver separate events before the previous import finishes.
+// Serialize them so the folder request guard never cancels a preceding OS selection.
+let pendingOpen = Promise.resolve()
 function handleOpenDicomPaths(paths: string[]): void {
   if (!paths.length) {
     return
   }
 
-  void viewer.loadDicomPaths(paths)
+  pendingOpen = pendingOpen.then(() => viewer.loadDicomPaths(paths)).catch(() => {
+    viewer.showStatusToast(isZh.value ? '打开 DICOM 文件失败。' : 'Failed to open DICOM files.', 'error')
+  })
 }
 
 async function showStartupStatusToast(): Promise<void> {
@@ -536,11 +556,12 @@ const handleDicomFileDrop = (event: DragEvent): void => {
           @open-key-slice="viewer.openKeySlice"
           @open-view="viewer.openView"
           @open-pet-ct-fusion="viewer.openPetCtFusion"
+          @open-seg="segSeriesId=$event"
           @open-series-view="viewer.openSeriesView"
           @pacs-series-loaded="viewer.applyLoadedDicomSeries($event, { selectLoadedSeries: true, openFirstSeriesView: true })"
           @remove-series="viewer.removeSeries"
           @select-series="viewer.selectSeries"
-          @toggle-sidebar="viewer.toggleSidebar"
+          @toggle-sidebar="toggleSidebar"
         />
         <div
           class="app-sidebar-resize-handle"
@@ -588,7 +609,7 @@ const handleDicomFileDrop = (event: DragEvent): void => {
           @active-viewport-change="viewer.setActiveViewportKey"
           @quick-preview-series-drop="handleQuickPreviewSeriesDrop"
           @quick-preview-selected-series="handleQuickPreviewSelectedSeries"
-          @toggle-sidebar="viewer.toggleSidebar"
+          @toggle-sidebar="toggleSidebar"
           @measurement-draft="viewer.handleMeasurementDraft"
           @measurement-create="viewer.handleMeasurementCreate"
           @measurement-delete="viewer.handleMeasurementDelete"
@@ -698,6 +719,7 @@ const handleDicomFileDrop = (event: DragEvent): void => {
           <ShellIcon name="close" :size="13" />
         </button>
       </div>
+      <DicomSegEditor v-if="segSeriesId" :key="segSeriesId" :series-id="segSeriesId" :instance-count="segInstanceCount" @close="segSeriesId=null" />
       <ViewUnavailableDialog
         :notice="viewer.viewUnavailableNotice.value"
         @close="viewer.dismissViewUnavailableNotice"
@@ -843,9 +865,18 @@ const handleDicomFileDrop = (event: DragEvent): void => {
   .app-main-layout,
   .app-main-layout:not([data-sidebar-collapsed="true"]),
   .app-main-layout[data-sidebar-collapsed="true"] {
-    gap: 12px;
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: 64px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .app-main-layout:not([data-sidebar-collapsed="true"]) > :deep(.sidebar-shell) {
+    position: relative;
+    z-index: 85;
+    width: min(320px, calc(100vw - 32px));
+  }
+
+  .app-main-layout:not([data-sidebar-collapsed="true"]) > :deep(.sidebar-shell > div) {
+    background: var(--theme-surface-panel-solid);
   }
 
   .app-sidebar-resize-handle,

@@ -176,6 +176,51 @@ describe('persistent numeric measurements', () => {
     expect(slicePresentation(open(header('second', 'different-sop'))).measurements).toEqual([])
     expect(slicePresentation(open(header('third', '1.2.3.4', 'other-series'))).measurements).toEqual([])
   })
+  it('keeps image measurements on the original file across incremental imports, but not reused SOPs', () => {
+    const source = header()
+    source.metadata.sourceInstanceContentKey = 'file-one'
+    open(source); draw(); clearSliceViewports()
+    const extended = header('extended')
+    extended.metadata.sourceInstanceContentKey = 'file-one'
+    extended.metadata.slice_info!.total++
+    expect(numericExportMeasurements(open(extended))).toHaveLength(1)
+    const changed = header('changed')
+    changed.metadata.sourceInstanceContentKey = 'file-two'
+    const replacement = open(changed)
+    expect(slicePresentation(replacement).measurements).toEqual([])
+    expect(numericExportMeasurements(replacement)).toEqual([])
+    expect(() => captureMeasurementCsv('changed')).toThrow('No measurements')
+    applyLocalSliceOperation({ viewId: 'changed', opType: 'reset', subOpType: 'measurements' })
+    clearSliceViewports()
+    expect(numericExportMeasurements(open(source))).toHaveLength(1)
+  })
+  it('shares a series measurement across slices of only the registered volume', () => {
+    const h = header()
+    h.metadata.sourceInstanceContentKey = 'file-one'
+    open(h)
+    applyLocalSliceOperation({ viewId: h.viewId, opType: 'measurement', subOpType: 'line', actionType: 'end',
+      scope: 'series', points: [{ x: .4, y: .4 }, { x: .6, y: .6 }] })
+    const peer = header('peer', 'other-sop')
+    peer.dataVersion = h.dataVersion
+    peer.metadata.sourceInstanceContentKey = 'file-two'
+    expect(numericExportMeasurements(open(peer))).toHaveLength(1)
+    expect(numericExportMeasurements(open({ ...peer, dataVersion: 'replacement' }))).toHaveLength(0)
+  })
+  it('requires a matching frame digest before showing legacy vectors on a fingerprinted file', () => {
+    const original = header()
+    open(original); draw(); clearSliceViewports()
+    original.metadata.sourceInstanceContentKey = 'original'
+    expect(numericExportMeasurements(open(original))).toHaveLength(1)
+    const changed = header('changed')
+    changed.metadata.sourceInstanceContentKey = 'replacement'
+    expect(numericExportMeasurements(open(changed))).toHaveLength(0)
+    const key = measurementSeriesKey(original)!
+    const saved = JSON.parse(localStorage.getItem(key)!)
+    saved.records[0].frameId = ''
+    localStorage.setItem(key, JSON.stringify(saved))
+    clearSliceViewports()
+    expect(numericExportMeasurements(open(changed))).toHaveLength(0)
+  })
   it('persists deletion and reset without treating closing a view as deletion', () => {
     open(); draw()
     applyLocalSliceOperation({ viewId: 'first', opType: 'measurement', actionType: 'delete', measurementId: 'line' })

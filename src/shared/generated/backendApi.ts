@@ -99,6 +99,22 @@ export interface CprSourceRequest {
   dataVersion: string
 }
 
+export interface CurvedSliceGeometry {
+  width: number
+  height: number
+  pixelToPatient?: null
+  patientToPixel?: null
+  spacing?: [number, number] | null
+  frameOfReferenceUid?: string | null
+  kind?: 'curved'
+  pathId: string
+  pathRevision: number
+  centers: [number, number, number][]
+  laterals: [number, number, number][]
+  distancesMm: number[]
+  offsetsMm: number[]
+}
+
 export interface DicomCompatibilityIssue {
   code: string
   severity?: 'info' | 'warning' | 'error'
@@ -342,11 +358,17 @@ export interface LoadFolderRequest {
 export interface LoadFolderResponse {
   seriesId?: string | null
   seriesList?: SeriesSummary[]
+  changedSeriesIds?: string[]
+  removedSeriesIds?: string[]
+  retiredMaskSeriesIds?: string[]
 }
 
 export interface LoadSampleResponse {
   seriesId?: string | null
   seriesList?: SeriesSummary[]
+  changedSeriesIds?: string[]
+  removedSeriesIds?: string[]
+  retiredMaskSeriesIds?: string[]
   samplePath: string
 }
 
@@ -589,6 +611,7 @@ export interface MeasurementPointPayload {
 }
 
 export interface MontageDisplayConfigResponse {
+  sourceVoiLut?: boolean
   seriesId: string
   modality: string
   windowInfo: WindowInfo
@@ -952,6 +975,7 @@ export interface NumericExportDisplay {
 }
 
 export interface NumericExportLayerDisplay {
+  windowFunction?: 'LINEAR' | 'LINEAR_EXACT' | 'SIGMOID' | 'LUT'
   width: number
   center: number
   scale: number
@@ -1054,6 +1078,11 @@ export interface PacsDimseProfile {
 }
 
 export interface PacsDimseSeriesDownloadJobStatusResponse {
+  seriesId?: string | null
+  seriesList?: SeriesSummary[]
+  changedSeriesIds?: string[]
+  removedSeriesIds?: string[]
+  retiredMaskSeriesIds?: string[]
   jobId: string
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
   statusUrl: string
@@ -1061,8 +1090,6 @@ export interface PacsDimseSeriesDownloadJobStatusResponse {
   folderPath?: string | null
   processedCount?: number
   progressPercent?: number
-  seriesId?: string | null
-  seriesList?: SeriesSummary[]
   totalCount?: number
   createdAt: string
   completedAt?: string | null
@@ -1185,6 +1212,11 @@ export interface PacsStudyItem {
 }
 
 export interface PacsWadoSeriesDownloadJobStatusResponse {
+  seriesId?: string | null
+  seriesList?: SeriesSummary[]
+  changedSeriesIds?: string[]
+  removedSeriesIds?: string[]
+  retiredMaskSeriesIds?: string[]
   jobId: string
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
   statusUrl: string
@@ -1192,8 +1224,6 @@ export interface PacsWadoSeriesDownloadJobStatusResponse {
   folderPath?: string | null
   processedCount?: number
   progressPercent?: number
-  seriesId?: string | null
-  seriesList?: SeriesSummary[]
   totalCount?: number
   createdAt: string
   completedAt?: string | null
@@ -1248,6 +1278,16 @@ export interface PetUnitAvailability {
   autoWindowMin?: number | null
   autoWindowMax?: number | null
   controlWindowMax?: number | null
+}
+
+export interface PlanarSliceGeometry {
+  width: number
+  height: number
+  pixelToPatient: [[number, number, number, number], [number, number, number, number], [number, number, number, number], [number, number, number, number]]
+  patientToPixel: [[number, number, number, number], [number, number, number, number], [number, number, number, number], [number, number, number, number]]
+  spacing: [number, number]
+  frameOfReferenceUid?: string | null
+  kind?: 'planar'
 }
 
 export interface PngGuideLabel {
@@ -1508,6 +1548,52 @@ export interface ScaleBarInfo {
   label: string
 }
 
+export interface SegDescription {
+  number: number
+  label: string
+  color: string
+  voxelCount: number
+}
+
+export interface SegDocument {
+  revision: string
+  instanceCount: number
+  sourceSeriesId: string
+  sourceDescription: string
+  rows: number
+  columns: number
+  slices: number
+  rowSpacing: number
+  columnSpacing: number
+  initialSlice: number
+  segments: SegDescription[]
+}
+
+export interface SegEdit {
+  segmentNumber: number
+  sliceIndex: number
+  row: number
+  start: number
+  end: number
+  value: boolean
+}
+
+export interface SegExport {
+  instanceIndex?: number
+  revision: string
+  edits: SegEdit[]
+}
+
+export interface SegRuns {
+  number: number
+  runs: [number, number, number][]
+}
+
+export interface SegSlice {
+  imagePngBase64: string
+  segments: SegRuns[]
+}
+
 export interface SeriesSummary {
   seriesId: string
   seriesInstanceUid?: string | null
@@ -1549,7 +1635,7 @@ export interface SliceFrameHeader {
   frameId: string
   dataVersion: string
   byteOrder?: 'little'
-  geometry: SliceGeometry
+  geometry: PlanarSliceGeometry | CurvedSliceGeometry | UnreferencedSliceGeometry
   layers: SliceLayer[]
   metadata: Record<string, unknown>
 }
@@ -1636,6 +1722,17 @@ export interface SurfaceRenderConfig {
   diffuse?: number
   specular?: number
   roughness?: number
+}
+
+export interface UnreferencedSliceGeometry {
+  width: number
+  height: number
+  pixelToPatient?: null
+  patientToPixel?: null
+  spacing?: [number, number] | null
+  frameOfReferenceUid?: string | null
+  kind?: 'unreferenced'
+  sourceFrameId: string
 }
 
 export interface ValidationError {
@@ -2018,6 +2115,9 @@ export interface ApiOperations {
   GetMontageCornerInfoApiV1DicomMontageCornerInfoGet: { method: 'GET'; path: '/api/v1/dicom/montage/corner-info'; request: never; response: CornerInfoResponse }
   GetMontageDisplayConfigApiV1DicomMontageDisplayConfigGet: { method: 'GET'; path: '/api/v1/dicom/montage/display-config'; request: never; response: MontageDisplayConfigResponse }
   GetMontageTileApiV1DicomMontageTileGet: { method: 'GET'; path: '/api/v1/dicom/montage/tile'; request: never; response: unknown }
+  ExportSegApiV1DicomSegSeriesIdExportPost: { method: 'POST'; path: '/api/v1/dicom/seg/{seriesId}/export'; request: SegExport; response: Uint8Array }
+  OpenSegApiV1DicomSegSeriesIdOpenGet: { method: 'GET'; path: '/api/v1/dicom/seg/{seriesId}/open'; request: never; response: SegDocument }
+  SliceSegApiV1DicomSegSeriesIdSliceGet: { method: 'GET'; path: '/api/v1/dicom/seg/{seriesId}/slice'; request: never; response: SegSlice }
   GetDicomTagsApiV1DicomTagsPost: { method: 'POST'; path: '/api/v1/dicom/tags'; request: DicomTagsRequest; response: DicomTagsResponse }
   GetSeriesThumbnailApiV1DicomThumbnailGet: { method: 'GET'; path: '/api/v1/dicom/thumbnail'; request: never; response: unknown }
   UploadDicomFilesApiV1DicomUploadPost: { method: 'POST'; path: '/api/v1/dicom/upload'; request: never; response: LoadFolderResponse }

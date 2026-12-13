@@ -11,6 +11,18 @@ const locale = ref('zh-CN')
 const panelHistory = () => ({ canUndo: ref(false), canRedo: ref(true), moveHistory: vi.fn(), startBrushOnSelection: vi.fn() })
 vi.mock('../../../composables/ui/useUiLocale', () => ({ useUiLocale: () => ({ locale }) }))
 
+it('opens local AI settings from a disconnected desktop mask panel', async () => {
+  const { state, stop } = fixture()
+  state.error.value = 'local_ai_unavailable'
+  const wrapper = mount(OrganMaskPanel, { props: { closable: true }, global: {
+    provide: { [ORGAN_MASKS as symbol]: state }
+  } })
+  try {
+    await wrapper.get('[data-testid="organ-mask-open-ai-settings"]').trigger('click')
+    expect(wrapper.emitted('openSettings')).toHaveLength(1)
+  } finally { wrapper.unmount(); stop() }
+})
+
 it('localizes untouched organ codes without changing stored or custom names', async () => {
   const { state, api, stop } = fixture()
   vi.mocked(api.descriptor).mockResolvedValue({ ...descriptor, masks: descriptor.masks.map(mask => ({ ...mask, label: 'liver' })) })

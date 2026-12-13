@@ -153,6 +153,15 @@ describe('useViewerWorkspaceHover corner info', () => {
     expect(hover.getLastHoverSample('view-1')?.displayText).toBe('X:   9 Y:   7    123 HU')
   })
 
+  it('clears the previous readout on an in-image padding pixel', () => {
+    const { hover, updateHoverCornerInfoByViewId } = createInteractiveHoverHelpers()
+    hover.handleHoverViewportChange({ viewportKey: 'single', x: .5, y: .5 })
+    hover.handleHoverInfo({ viewId:'view-1', row:1, col:1, displayText:'X:1 Y:1 42 HU' })
+    hover.handleHoverInfo({ viewId:'view-1', row:2, col:2, pixelValue:null, displayText:null })
+    expect(hover.getLastHoverSample('view-1')).toBeFalsy()
+    expect(updateHoverCornerInfoByViewId.mock.lastCall?.[1].displayText).not.toContain('42')
+  })
+
   it('stores hover samples independently per view and clears only the closed view', () => {
     const { hover } = createInteractiveHoverHelpers()
     hover.handleHoverViewportChange({ viewportKey: 'single', x: 0.1, y: 0.2 })

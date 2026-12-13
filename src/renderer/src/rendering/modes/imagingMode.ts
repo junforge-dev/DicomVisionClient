@@ -17,6 +17,7 @@ export interface ViewportSemanticSnapshot {
   seriesId: string
   viewType: string
   sourceIdentity: string
+  sourceInstanceContentKey?: string | null
   dataVersion: string
   frameId: string | null
   sliceIndex: number
@@ -134,6 +135,8 @@ export class ImagingModeController {
   private readonly providers = new Map<ImagingMode, ImagingProvider>()
   private readonly remoteIdentities = new Map<string, RemoteFrameIdentity>()
   private activeAbort: AbortController | null = null
+  private transitionDone: Promise<void> | null = null
+  private readonly suspensionCounts = new Map<string, number>()
 
   constructor(initialMode: ImagingMode = 'remote') {
     this.mode = ref<ImagingMode>(initialMode)
@@ -189,8 +192,8 @@ export class ImagingModeController {
     if (response.stale === true) return false
     const active = expected ?? this.remoteIdentities.get(viewId)
     if (!active) return true
-    if (active.frameId && response.frameId && response.frameId !== active.frameId) return false
-    if (active.dataVersion && response.dataVersion && response.dataVersion !== active.dataVersion) return false
+    if (active.frameId && response.frameId !== active.frameId) return false
+    if (active.dataVersion && response.dataVersion !== active.dataVersion) return false
     return true
   }
 
@@ -215,28 +218,24 @@ export class ImagingModeController {
 
     // Step 2: Increment generation, abort any in-flight switch, suspend edits/exports.
     this.activeAbort?.abort()
+    const previousTransition = this.transitionDone
+    let finishTransition!: () => void
+    this.transitionDone = new Promise(resolve => { finishTransition = resolve })
     const controller = new AbortController()
     this.activeAbort = controller
     const switchGeneration = ++this.generation.value
     this.switching.value = true
     const switchedViewIds = frozen.map((snap) => snap.viewId)
-    switchedViewIds.forEach((id) => this.suspendedViews.add(id))
+    for (const id of switchedViewIds) {
+      this.suspensionCounts.set(id, (this.suspensionCounts.get(id) ?? 0) + 1)
+      this.suspendedViews.add(id)
+    }
 
     const targetProvider = this.providers.get(targetMode)
     const previousProvider = this.providers.get(previousMode)
     const activatedTargetViews: string[] = []
 
     const rollback = async (reason: string): Promise<ModeSwitchResult> => {
-      if (this.generation.value !== switchGeneration) {
-        return {
-          ok: false,
-          mode: this.mode.value,
-          previousMode,
-          generation: switchGeneration,
-          rolledBack: false,
-          reason: 'superseded-by-newer-switch'
-        }
-      }
       if (targetProvider?.deactivate) {
         for (const viewId of activatedTargetViews) {
           try {
@@ -256,12 +255,21 @@ export class ImagingModeController {
           }
         }
       }
+      if (this.generation.value !== switchGeneration) {
+        return {
+          ok: false,
+          mode: this.mode.value,
+          previousMode,
+          generation: switchGeneration,
+          rolledBack: false,
+          reason: 'superseded-by-newer-switch'
+        }
+      }
       if (this.generation.value === switchGeneration) {
         this.mode.value = previousMode
         this.lastError.value = reason
         this.switching.value = false
         this.activeAbort = null
-        switchedViewIds.forEach((id) => this.suspendedViews.delete(id))
       }
       return {
         ok: false,
@@ -274,6 +282,13 @@ export class ImagingModeController {
     }
 
     try {
+      // A cancelled provider may still be unwinding an asynchronous activation.
+      // Finish its rollback before any later switch touches the same bindings.
+      if (previousTransition) await previousTransition
+      if (controller.signal.aborted) {
+        return { ok: false, mode: this.mode.value, previousMode, generation: switchGeneration,
+          rolledBack: false, reason: 'superseded-by-newer-switch' }
+      }
       if (!targetProvider) {
         return await rollback(`provider-unavailable:${targetMode}`)
       }
@@ -288,6 +303,7 @@ export class ImagingModeController {
           return await rollback(capability.reason ?? `unsupported-view:${snapshot.viewType}`)
         }
         const result = await targetProvider.activate(snapshot, controller.signal)
+        if (result.ok) activatedTargetViews.push(snapshot.viewId)
         if (controller.signal.aborted || this.generation.value !== switchGeneration) {
           return await rollback('switch-cancelled')
         }
@@ -306,7 +322,6 @@ export class ImagingModeController {
         if (snapshot.measurementCount > 0 && result.unit !== undefined && snapshot.petUnit !== result.unit) {
           return await rollback(`unit-mismatch:${snapshot.viewId}`)
         }
-        activatedTargetViews.push(snapshot.viewId)
       }
 
       if (controller.signal.aborted || this.generation.value !== switchGeneration) {
@@ -319,11 +334,11 @@ export class ImagingModeController {
           await previousProvider.deactivate(snapshot.viewId)
         }
       }
+      if (controller.signal.aborted) return await rollback('switch-cancelled')
       this.mode.value = targetMode
       this.lastError.value = null
       this.switching.value = false
       this.activeAbort = null
-      switchedViewIds.forEach((id) => this.suspendedViews.delete(id))
       return {
         ok: true,
         mode: targetMode,
@@ -334,6 +349,17 @@ export class ImagingModeController {
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
       return await rollback(reason || 'switch-failed')
+    } finally {
+      for (const id of switchedViewIds) {
+        const count = (this.suspensionCounts.get(id) ?? 1) - 1
+        if (count > 0) this.suspensionCounts.set(id, count)
+        else {
+          this.suspensionCounts.delete(id)
+          this.suspendedViews.delete(id)
+        }
+      }
+      if (this.generation.value === switchGeneration) this.transitionDone = null
+      finishTransition()
     }
   }
 }

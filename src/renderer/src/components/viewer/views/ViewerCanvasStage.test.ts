@@ -902,6 +902,43 @@ describe('ViewerCanvasStage layout metrics', () => {
     wrapper.unmount()
   })
 
+  it('hides the linear color scale exactly while the painted Stack uses the source VOI table', async () => {
+    const viewId = 'lut-legend'
+    const view = acceptSlice({
+      protocol: 'slice-v1', byteOrder: 'little', viewId, requestId: '', generation: 0, frameId: 'A', dataVersion: '1',
+      geometry: { width: 1, height: 1, spacing: null, pixelToPatient: null, patientToPixel: null, frameOfReferenceUid: null },
+      layers: [{ key: 'image', dtype: 'float32', channels: 1, byteOffset: 0, byteLength: 4, unit: 'HU', monochrome1: false }],
+      metadata: { viewType: 'Stack', windowFunction: 'LUT', voiLut: { first: 0, values: [255, 10] } }
+    }, new Float32Array([1]).buffer)!
+    const raf = installQueuedRaf()
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    vi.spyOn(sliceRenderer, 'drawSlice').mockReturnValue('Canvas2D')
+    const stage = mountStage(view.source, { pseudocolorPreset: 'bw', showPseudocolorBar: true })
+    const visible = () => stage.find('.pseudocolor-bar-overlay-stub').exists()
+    try {
+      vi.spyOn(stage.get('canvas').element, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 200, 300))
+      raf.flush(); await nextTick()
+      expect(visible()).toBe(false)
+      applyLocalSliceOperation({ viewId, opType: 'window', ww: 4, wl: 1 })
+      expect(visible()).toBe(false)
+      raf.flush(); await nextTick()
+      expect(visible()).toBe(true)
+      applyLocalSliceOperation({ viewId, opType: 'reset', subOpType: 'window' })
+      raf.flush(); await nextTick()
+      expect(visible()).toBe(false)
+    } finally { stage.unmount(); releaseSliceViewport(viewId) }
+  })
+
+  it('hides the linear legend for a remote Stack with a source table', () => {
+    const wrapper = mountStage('blob:remote', {
+      cornerInfo: { ...emptyCornerInfo, tags: { windowLevel: ['VOI LUT'] } },
+      pseudocolorPreset: 'bw',
+      pseudocolorWindowInfo: { ww: 7, wl: 3.5 }
+    })
+    expect(wrapper.find('.pseudocolor-bar-overlay-stub').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('renders and hides the pseudocolor bar independently', () => {
     const wrapper = mountStage('blob:frame-1', {
       pseudocolorPreset: 'rainbow',

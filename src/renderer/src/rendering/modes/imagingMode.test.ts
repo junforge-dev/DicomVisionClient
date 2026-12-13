@@ -104,11 +104,12 @@ describe('ImagingModeController', () => {
 
     const snap = makeSnapshot()
     const firstPromise = controller.switchMode('hybrid-plane', [snap])
-    const secondPromise = controller.switchMode('remote', [snap], { force: true })
+    const secondPromise = controller.switchMode('remote', [{ ...snap, viewId: 'view-2' }], { force: true })
     releaseFirst()
 
     const [firstResult, secondResult] = await Promise.all([firstPromise, secondPromise])
     expect(abortedFirst).toBe(true)
+    expect([...controller.suspendedViews]).toEqual([])
     expect(firstResult).toMatchObject({ ok: false, reason: 'superseded-by-newer-switch', generation: 1 })
     expect(secondResult).toMatchObject({ ok: true, mode: 'remote', generation: 2, rolledBack: false })
     expect(controller.mode.value).toBe('remote')
@@ -151,6 +152,7 @@ describe('ImagingModeController', () => {
     expect(controller.shouldAcceptRemoteHover('view-1', { frameId: 'frame-1', dataVersion: 'ver-1', stale: false })).toBe(false)
     expect(controller.shouldAcceptRemoteHover('view-1', { frameId: 'frame-2', dataVersion: 'ver-0', stale: false })).toBe(false)
     expect(controller.shouldAcceptRemoteHover('view-1', { frameId: 'frame-2', dataVersion: 'ver-1', stale: true })).toBe(false)
+    expect(controller.shouldAcceptRemoteHover('view-1', { stale: false })).toBe(false)
   })
 
   it('updates runtime isClientSlicesEnabled() dynamically with singleton imagingModeController', async () => {

@@ -1,3 +1,4 @@
+import { formatWindowNumber } from '../../../utils/windowValue'
 import { computed, onBeforeUnmount, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
 import { EXTERNAL_AIR_OPERATION } from '../../qa/qaOperations'
@@ -1350,7 +1351,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       value: formatWindowPresetValue(preset.ww, preset.wl),
       label: getWindowPresetLabel(preset),
       icon: 'contrast',
-      description: `WW ${Math.round(preset.ww)} / WL ${Math.round(preset.wl)}`
+      description: `WW ${formatWindowNumber(preset.ww)} / WL ${formatWindowNumber(preset.wl)}`
     }))
   }))
 
@@ -3119,7 +3120,10 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
           window: resetValue
         }
         closeMenusIfNeeded(behavior)
-        options.emitTriggerViewAction({ action: 'windowPreset', value: resetValue })
+        const restoreSourceWindow = !explicitWindowSelectionByTargetKey.has(getWindowSelectionTargetKey(activeTab)) &&
+          (activeTab.viewType === 'Stack' || (activeTab.viewType === 'Montage' && activeTab.initialWindowInfo?.sourceVoiLut))
+        options.emitTriggerViewAction({ action: 'windowPreset', value: resetValue,
+          ...(restoreSourceWindow ? { restoreSourceWindow: true } : {}) })
         return
       }
 

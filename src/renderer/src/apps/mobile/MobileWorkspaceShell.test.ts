@@ -954,7 +954,7 @@ describe('MobileWorkspaceShell', () => {
     expect(mockViewer.setActiveOperation).toHaveBeenLastCalledWith(`${STACK_OPERATION_PREFIX}${VIEW_OPERATION_TYPES.window}`)
   })
 
-  it('opens focused sheets and filters the series list to image series', async () => {
+  it('opens focused sheets and offers appropriate actions for images and report series', async () => {
     mockViewer.seriesList.value = [
       createSeries({ seriesId: 'series-1', isImageSeries: true }),
       createSeries({ seriesId: 'sr-1', modality: 'SR', seriesDescription: 'Report', isImageSeries: false })
@@ -978,8 +978,12 @@ describe('MobileWorkspaceShell', () => {
     expect(wrapper.find('[data-testid="mobile-display-pseudocolorBar"]').exists()).toBe(true)
 
     await wrapper.get('[data-testid="mobile-title-series-button"]').trigger('click')
-    expect(wrapper.findAll('.mobile-shell__series-row')).toHaveLength(1)
-    expect(wrapper.text()).not.toContain('Report')
+    const rows = wrapper.findAll('.mobile-shell__series-row')
+    expect(rows).toHaveLength(2)
+    const report = rows.find(row => row.text().includes('Report'))!
+    await report.trigger('click')
+    expect(report.find('[data-testid="mobile-series-open-tag"]').exists()).toBe(true)
+    expect(report.find('[data-testid="mobile-open-compare"]').exists()).toBe(false)
   })
 
   it('offers every measurement mode from the mobile measurement sheet', async () => {
@@ -1323,6 +1327,22 @@ describe('MobileWorkspaceShell', () => {
     expect(wrapper.find('[data-testid="mobile-open-mpr"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="mobile-open-3d"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="mobile-open-4d"]').exists()).toBe(false)
+  })
+
+  it('opens the selected non-image document from a series sheet containing source images', async () => {
+    mockViewer.seriesList.value = [createSeries(), createSeries({
+      seriesId: 'seg', seriesDescription: 'Segments', modality: 'SEG', isImageSeries: false, preferredViewType: 'Tag'
+    })]
+    mockViewer.__setActiveTab(createStackTab())
+    const wrapper = mountShell()
+    await wrapper.get('[data-testid="mobile-title-series-button"]').trigger('click')
+    const row = () => wrapper.findAll('.mobile-shell__series-row').find(item => item.text().includes('Segments'))
+    expect(row()).toBeDefined()
+    await row()!.trigger('click')
+    const tag = row()!.find('[data-testid="mobile-series-open-tag"]')
+    expect(tag.exists()).toBe(true)
+    await tag.trigger('click')
+    expect(mockViewer.openSeriesView).toHaveBeenCalledWith('seg', 'Tag', { useHangingProtocol: false })
   })
 
   it('opens Compare from the mobile series sheet using the current series as source', async () => {

@@ -1,5 +1,8 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import { resolve } from 'node:path'
+
+test.skip(process.env.VITE_CLIENT_SLICE_RENDERING === '1',
+  'Remote image transport uses the synthetic 27-slice phantom. Run with VITE_CLIENT_SLICE_RENDERING=0.')
 
 const SAMPLE_COLUMNS = 512
 const SAMPLE_ROWS = 329
@@ -7,7 +10,7 @@ const SAMPLE_PIXEL_SPACING_MM = 0.9765625
 const SAMPLE_TOTAL_SLICES = 27
 const SAMPLE_REPRESENTATIVE_SLICE = 15
 
-async function loadRealDicomSample(page: Page, isMobile: boolean): Promise<Locator> {
+async function loadDicomPhantom(page: Page, isMobile: boolean): Promise<Locator> {
   await page.goto(isMobile ? '/m' : '/')
   const initialLocaleDialog = page.locator('.app-initial-locale')
   if (!isMobile) {
@@ -54,7 +57,7 @@ async function openPhantomDicomMpr(page: Page, isMobile: boolean): Promise<void>
   const chooser = page.waitForEvent('filechooser')
   if (isMobile) await page.getByTestId('mobile-load-local').click()
   else await page.getByRole('button', { name: /上传文件夹/ }).click()
-  await (await chooser).setFiles(resolve('test-results/e2e-mpr-series'))
+  await (await chooser).setFiles(fixturePath('e2e-mpr-series'))
   const seriesTitle = isMobile
     ? page.locator('.mobile-shell__series-title', { hasText: 'MPR geometry truth' })
     : page.getByText('MPR geometry truth', { exact: true })
@@ -316,9 +319,9 @@ async function rotateViewClockwise(page: Page, isMobile: boolean): Promise<void>
   await page.getByRole('menuitem', { name: /顺时针 90|CW 90/i }).click()
 }
 
-test('loads a real DICOM sample and renders the first 2D view', async ({ page }, testInfo) => {
+test('loads a synthetic DICOM series and renders the first 2D view', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  const image = await loadRealDicomSample(page, isMobile)
+  const image = await loadDicomPhantom(page, isMobile)
 
   await expect(image).toBeVisible()
   await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBeGreaterThan(0)
@@ -328,7 +331,7 @@ test('loads a real DICOM sample and renders the first 2D view', async ({ page },
 test('desktop measurement menu flexes before its option list scrolls and shares one reset tone', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name === 'mobile-chrome', 'Desktop right-dock layout only')
   await page.setViewportSize({ width: 1440, height: 1200 })
-  await loadRealDicomSample(page, false)
+  await loadDicomPhantom(page, false)
 
   await page
     .locator(
@@ -454,9 +457,9 @@ test('renders phantom DICOM MPR geometry and keeps shared cursor state synchroni
   }
 })
 
-test('keeps slice index, corner metadata, and rendered pixels coupled across a real series', async ({ page }, testInfo) => {
+test('keeps slice index, corner metadata, and rendered pixels coupled across a synthetic series', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  const image = await loadRealDicomSample(page, isMobile)
+  const image = await loadDicomPhantom(page, isMobile)
   await expectSlice(page, isMobile, SAMPLE_REPRESENTATIVE_SLICE)
   const representativeFingerprint = await imageFingerprint(image)
 
@@ -491,7 +494,7 @@ test('keeps slice index, corner metadata, and rendered pixels coupled across a r
 
 test('rapid out-of-order slice requests settle on the latest requested image and metadata', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  const image = await loadRealDicomSample(page, isMobile)
+  const image = await loadDicomPhantom(page, isMobile)
 
   await setSliceAndWaitForImage(page, isMobile, image, 4)
   const expectedFourthSliceFingerprint = await imageFingerprint(image)
@@ -512,7 +515,7 @@ test('rapid out-of-order slice requests settle on the latest requested image and
 
 test('rebinds the open DICOM view after a network disconnect and continues rendering', async ({ page, context }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  const image = await loadRealDicomSample(page, isMobile)
+  const image = await loadDicomPhantom(page, isMobile)
   await expectConnectionState(page, isMobile, 'connected')
   const fingerprintBeforeDisconnect = await imageFingerprint(image)
 
@@ -532,7 +535,7 @@ test('rebinds the open DICOM view after a network disconnect and continues rende
 
 test('line measurement reports DICOM physical millimetres on web and mobile', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  await loadRealDicomSample(page, isMobile)
+  await loadDicomPhantom(page, isMobile)
   await selectMeasurementTool(page, isMobile, 'line')
 
   const stage = getStackStage(page, isMobile)
@@ -552,7 +555,7 @@ test('line measurement reports DICOM physical millimetres on web and mobile', as
 
 test('physical measurement remains attached and numerically stable after a 2D rotation', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  const image = await loadRealDicomSample(page, isMobile)
+  const image = await loadDicomPhantom(page, isMobile)
   await selectMeasurementTool(page, isMobile, 'line')
 
   const stage = getStackStage(page, isMobile)
@@ -580,7 +583,7 @@ test('physical measurement remains attached and numerically stable after a 2D ro
 
 test('rectangle ROI reports physical size and area, then clear removes it', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  await loadRealDicomSample(page, isMobile)
+  await loadDicomPhantom(page, isMobile)
   await selectMeasurementTool(page, isMobile, 'rect')
 
   const stage = getStackStage(page, isMobile)
@@ -622,7 +625,7 @@ test('rectangle ROI reports physical size and area, then clear removes it', asyn
 
 test('window interaction renders a new image and reset renders restored state', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  const image = await loadRealDicomSample(page, isMobile)
+  const image = await loadDicomPhantom(page, isMobile)
   const initialSrc = await image.getAttribute('src')
   expect(initialSrc).toBeTruthy()
 
@@ -642,7 +645,7 @@ test('desktop fixed viewport ratio and virtual montage work across window sizes'
   test.setTimeout(60_000)
   test.skip(testInfo.project.name === 'mobile-chrome', 'Desktop and Web feature only')
   await page.setViewportSize({ width: 1440, height: 900 })
-  await loadRealDicomSample(page, false)
+  await loadDicomPhantom(page, false)
 
   const frame = page.locator('.viewer-viewport-frame-shell')
   await expect(frame).toHaveAttribute('data-viewport-auto-fit', 'true')

@@ -1,3 +1,4 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -7,8 +8,8 @@ import type { RampResponse } from '../src/shared/generated/backendApi'
 function checkReference(result: RampResponse) {
   if (!process.env.VOXPLANE_SOURCE) return
   const ref = JSON.parse(execFileSync(resolve('../DicomVisionServer/.venv/bin/python'), [
-    resolve('docs/voxplane-ramp-probe.py'), process.env.VOXPLANE_SOURCE,
-    resolve('test-results/e2e-ramp-series'), JSON.stringify(result)
+    resolve('e2e/support/voxplane_qa_probe.py'), process.env.VOXPLANE_SOURCE, 'ramp',
+    fixturePath('e2e-ramp-series'), JSON.stringify(result)
   ], {encoding:'utf8'}))
   expect(result.profile).toEqual(ref.profile)
   for(const key of ['fwhmMm','thicknessMm'] as const) {
@@ -25,7 +26,7 @@ async function openRamp(page:Page,isMobile:boolean) {
   }
   const chooser = page.waitForEvent('filechooser')
   await (isMobile ? page.getByTestId('mobile-load-local') : page.getByRole('button',{name:/上传文件夹/})).click()
-  await (await chooser).setFiles(resolve('test-results/e2e-ramp-series'))
+  await (await chooser).setFiles(fixturePath('e2e-ramp-series'))
   if (!isMobile) await page.locator('.series-list-card > button').first().dblclick()
   const image = page.locator(process.env.VITE_CLIENT_SLICE_RENDERING === '1'
     ? 'canvas.viewer-numeric-slice:visible' : 'img.viewer-image:visible').first()
@@ -46,6 +47,7 @@ async function openRamp(page:Page,isMobile:boolean) {
 }
 
 test('saved series results reopen in a fresh session without silent recalculation', async({browser,page,isMobile},testInfo)=>{
+  test.slow() // Two independent reading sessions, report rendering and a PDF export.
   const setup=async(p:Page)=>{
     await openRamp(p,isMobile)
     if(isMobile) {

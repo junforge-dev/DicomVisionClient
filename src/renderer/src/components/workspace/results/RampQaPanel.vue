@@ -18,6 +18,9 @@ const {locale} = useUiLocale()
 const zh = computed(()=>locale.value==='zh-CN')
 const result = computed(()=>qa?.entry.value?.result)
 const options = computed(()=>qa?.settings.value)
+const angleDraft = ref('')
+watch([() => qa?.target.value?.key, () => qa?.entry.value?.id, () => options.value?.angleDegrees],
+  ([, , angle]) => { angleDraft.value = String(angle ?? 23) }, { immediate: true })
 const {exportPreference}=useUiPreferences()
 const fileInput=ref<HTMLInputElement|null>(null), busy=ref(false), fileError=ref('')
 const printHtml=ref('')
@@ -63,8 +66,9 @@ async function load(e:Event) {
 }
 function angleChange(e:Event) {
   const input=e.target as HTMLInputElement, value=input.valueAsNumber
-  if (value>0 && value<90) qa?.change({angleDegrees:value})
-  else input.value=String(options.value?.angleDegrees ?? 23)
+  if (value > 0 && value < 90 && value !== options.value?.angleDegrees) qa?.change({angleDegrees:value})
+  angleDraft.value = String(options.value?.angleDegrees ?? 23)
+  input.value = angleDraft.value
 }
 const chart = computed(()=>{
   const r=result.value
@@ -108,7 +112,8 @@ const chart = computed(()=>{
       </select>
     </label>
     <label>{{ zh?'线斜坡角度 (°)':'Wire angle (°)' }}
-      <input :key="qa.target.value?.key + ':' + qa.entry.value?.id" type="number" min="0.01" max="89.99" step="any" :value="options.angleDegrees" @change="angleChange"/>
+      <input :key="qa.target.value?.key + ':' + qa.entry.value?.id" type="number" min="0.01" max="89.99" step="any" :value="angleDraft"
+        @input="angleDraft=($event.target as HTMLInputElement).value" @change="angleChange" @blur="angleChange"/>
     </label>
     <p v-if="qa.entry.value?.error" role="alert">{{ result ? (zh?'保留上次有效选框。':'Previous valid ROI retained. ') : '' }}{{ qa.entry.value.error }}</p>
     <RampGeometryEditor/>

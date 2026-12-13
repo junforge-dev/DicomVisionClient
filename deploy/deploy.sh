@@ -5,8 +5,8 @@ APP_DIR="${APP_DIR:-/opt/dicomvision}"
 PUBLIC_ORIGIN="${PUBLIC_ORIGIN:-same-origin}"
 WEB_PORT="${WEB_PORT:-127.0.0.1:18080}"
 
-CLIENT_REPO="${CLIENT_REPO:-https://github.com/l5769389/DicomVisionClient.git}"
-SERVER_REPO="${SERVER_REPO:-https://github.com/l5769389/DicomVisionServer.git}"
+CLIENT_REPO="${CLIENT_REPO:-https://github.com/junforge-dev/DicomVisionClient.git}"
+SERVER_REPO="${SERVER_REPO:-https://github.com/junforge-dev/DicomVisionServer.git}"
 DEPLOY_BRANCH="${DEPLOY_BRANCH:-main}"
 GIT_TIMEOUT_SECONDS="${GIT_TIMEOUT_SECONDS:-300}"
 
@@ -66,7 +66,7 @@ PUBLIC_ORIGIN=$PUBLIC_ORIGIN
 WEB_PORT=$WEB_PORT
 VITE_WEB_APP_MODE=demo-web
 EXPOSE_API_DOCS=false
-WEB_SAMPLE_DICOM_PATH=/data/demo/P113_MP1
+WEB_SAMPLE_DICOM_PATH=/app/generated-demo
 WEB_UPLOAD_MAX_FILES=20000
 WEB_UPLOAD_MAX_BYTES=2147483648
 WEB_UPLOAD_MAX_AGE_SECONDS=1800

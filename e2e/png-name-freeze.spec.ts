@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
-import { expect, test, type Page, type TestInfo } from '@playwright/test'
+import { expect, test, type Download, type Page, type TestInfo } from '@playwright/test'
 
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 const server = resolve(process.env.DICOM_VISION_E2E_SERVER_ROOT ?? '../DicomVisionServer')
@@ -117,11 +117,13 @@ async function openPng(page: Page, mobile: boolean) {
   await expect(modal(page)).toBeVisible()
 }
 
-async function savePng(page: Page, info: TestInfo, stem: string) {
+async function submitName(page: Page, stem: string) {
   await modal(page).getByRole('textbox').fill(stem)
-  const received=page.waitForEvent('download', {timeout:12000})
   await modal(page).locator('button[type=submit]').click()
-  const download=await received
+  await expect(modal(page)).toHaveCount(0)
+}
+
+async function checkPng(download: Download, info: TestInfo, stem: string) {
   expect(download.suggestedFilename()).toBe(stem+'.png')
   const dest=info.outputPath(stem+'.png')
   await download.saveAs(dest)
@@ -141,6 +143,12 @@ with Image.open(sys.argv[1]) as png:
                           cornerInk=ink.histogram()[255],cornerMask=hashlib.sha256(ink.tobytes()).hexdigest(),
                           field=hashlib.sha256(field.tobytes()).hexdigest())))
 `, dest],{encoding:'utf8'})) as {size:number[]; sha256:string; field:string; cornerInk:number; cornerMask:string}
+}
+
+async function savePng(page: Page, info: TestInfo, stem: string) {
+  const received = page.waitForEvent('download', { timeout: 12000 })
+  await submitName(page, stem)
+  return checkPng(await received, info, stem)
 }
 
 for (const change of ['slice','window','tab'] as const) {
@@ -170,30 +178,30 @@ for (const change of ['slice','window','tab'] as const) {
     else await openPng(page,isMobile)
     const original=await savePng(page,info,'click-reference')
     const before=await signal(page)
-    if (windowStart) {
-      await capturedWindowExport(true)
+    let frozen: Awaited<ReturnType<typeof checkPng>>
+    if (change === 'slice') {
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      await page.route('**/view/export', async route => { await gate; await route.continue() }, { times: 1 })
+      const received = page.waitForEvent('download', { timeout: 45000 })
+      try {
+        await openPng(page, isMobile)
+        await submitName(page, 'named-frozen')
+        if (isMobile) await page.getByTestId('mobile-slice-range').press('End')
+        else await page.keyboard.press('End')
+        await expect.poll(() => signal(page)).toMatchObject({ polarity: -1 })
+      } finally { release() }
+      frozen = await checkPng(await received, info, 'named-frozen')
     } else {
-      await openPng(page,isMobile)
-      if (change==='tab') await page.getByText('PNG QA B',{exact:true}).dblclick()
-      if (change==='slice' && !isMobile) {
-        // Input editing consumes navigation keys; native Tab puts focus on Cancel.
-        await modal(page).getByRole('textbox').press('Tab')
-        await page.keyboard.press('End')
+      if (windowStart) await capturedWindowExport(true)
+      else {
+        await openPng(page, isMobile)
+        await page.getByText('PNG QA B', { exact: true }).dblclick()
       }
-      if (isMobile) {
-        // On mobile the playback toolbar disables export. Use actual sequential
-        // keyboard navigation (a connected keyboard), never focus through JS.
-        const slider = page.getByTestId('mobile-slice-range')
-        for (let i=0; i<80 && !await slider.evaluate(el=>el===document.activeElement); i++)
-          await page.keyboard.press('Tab')
-        await expect(slider).toBeFocused()
-        await page.keyboard.press('End')
-      }
+      await expect(modal(page)).toBeVisible()
+      await expect.poll(() => signal(page)).not.toEqual(before)
+      frozen = await savePng(page, info, 'named-frozen')
     }
-    await expect(modal(page)).toBeVisible()
-    if (change==='slice') await expect.poll(()=>signal(page),{timeout:30000}).toMatchObject({polarity:-1})
-    else await expect.poll(()=>signal(page)).not.toEqual(before)
-    const frozen=await savePng(page,info,'named-frozen')
     await openPng(page,isMobile)
     const current=await savePng(page,info,'later-reference')
     writeFileSync(info.outputPath('pixels.json'), JSON.stringify({change,before,original,frozen,current},null,2))
@@ -237,19 +245,19 @@ for (const corners of ['default','off'] as const) test(`forward real PNG export 
     await route.continue()
   }, {times:1})
   const completed = page.waitForResponse(r=>r.url().endsWith('/view/export') && r.request().method()==='POST')
+  const received = page.waitForEvent('download', { timeout: 45000 })
   try {
     await openPng(page,false)
     await expect.poll(()=>request?.format).toBe('png')
-    await modal(page).getByRole('textbox').press('Tab')
+    await submitName(page, 'held-export')
     await page.keyboard.press('End')
     await expect(sliceLabel(24)).toBeVisible()
     await expect.poll(()=>signal(page)).toMatchObject({polarity:-1})
-    await expect(modal(page)).toBeVisible()
     timeline.push('B-confirmed')
   } finally { release() }
   const response=await completed
   expect(response.ok()).toBeTruthy()
-  const saved=await savePng(page,info,'held-export')
+  const saved=await checkPng(await received,info,'held-export')
   await expect(sliceLabel(24)).toBeVisible()
   const bSignal=await signal(page)
   await openPng(page,false)
@@ -461,7 +469,7 @@ test('evicted legacy PNG reports a conflict rather than saving a later slice', a
   try {
     await openPng(page,false)
     await expect.poll(()=>frames.some(f=>f.exportFrameToken===token && f.viewId===view)).toBe(true)
-    await modal(page).getByRole('textbox').press('Tab')
+    await submitName(page, 'must-not-save')
     for (const index of [3,4,5]) {
       const previous=newer()
       await page.keyboard.press('ArrowRight')
@@ -469,14 +477,13 @@ test('evicted legacy PNG reports a conflict rather than saving a later slice', a
       await expect.poll(newer).toBeGreaterThan(previous)
       confirmed.push(index)
     }
-    await modal(page).getByRole('textbox').fill('must-not-save')
-    await modal(page).locator('button[type=submit]').click()
   } finally { release() }
   const response=await completed
   expect(response.status()).toBe(409)
   const {detail}=await response.json()
   expect(detail).toMatch(/export frame unavailable/i)
   await expect(page.getByText(/导出失败|Export failed/i).first()).toBeVisible()
+  await expect(page.getByText('要导出的图像帧已过期。请等当前图像显示完毕，再次导出。', { exact: true })).toBeVisible()
   await expect(modal(page)).toHaveCount(0)
   expect(downloads).toEqual([])
   writeFileSync(info.outputPath('eviction.json'),JSON.stringify({confirmed,newerTokens:newer(),status:409,detail,downloads},null,2))

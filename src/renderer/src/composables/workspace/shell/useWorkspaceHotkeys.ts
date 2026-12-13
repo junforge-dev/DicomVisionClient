@@ -151,7 +151,7 @@ export function useWorkspaceHotkeys(options: WorkspaceHotkeyOptions) {
     if (event.defaultPrevented || event.isComposing ||
         target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement ||
         (target instanceof HTMLElement && (target.isContentEditable || target.closest('[contenteditable="true"]'))) ||
-        document.querySelector('dialog[open]')) {
+        document.querySelector('dialog[open], [aria-modal="true"]:not([aria-hidden="true"])')) {
       return
     }
 
@@ -159,7 +159,7 @@ export function useWorkspaceHotkeys(options: WorkspaceHotkeyOptions) {
     const preferAnnotation = options.activeOperation.value.startsWith('stack:annotate')
 
     if ((event.ctrlKey || event.metaKey) && !event.altKey && ['y', 'z'].includes(event.key.toLowerCase())) {
-      if (event.repeat || document.querySelector('[aria-modal="true"]:not([aria-hidden="true"])')) return
+      if (event.repeat) return
       const redo = event.key.toLowerCase() === 'y' || event.shiftKey
       const brush = options.organBrush
       if (brush?.brushMaskId?.value) {
@@ -179,8 +179,7 @@ export function useWorkspaceHotkeys(options: WorkspaceHotkeyOptions) {
     }
 
     if (event.key === 'Escape' || event.key === 'Enter') {
-      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
-          document.querySelector('[aria-modal="true"]:not([aria-hidden="true"])')) return
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
       if (event.key === 'Escape') {
         if (options.cancelMeasurementDraft()) event.preventDefault()
         return

@@ -1,18 +1,14 @@
+import { formatWindowNumber } from '../../../utils/windowValue'
 import { normalizePseudocolorPresetKey } from '../../../constants/pseudocolor'
 import type { ViewerTabItem, WindowLevelInfo } from '../../../types/viewer'
 
-const CT_MONTAGE_WINDOW_WIDTH_MIN = 1
-const PET_MONTAGE_WINDOW_WIDTH_MIN = 0.000001
-
 export function normalizeMontageWindowInfo(
-  windowInfo: WindowLevelInfo | null | undefined,
-  isPet = false
+  windowInfo: WindowLevelInfo | null | undefined
 ): WindowLevelInfo | null {
   const ww = Number(windowInfo?.ww)
   const wl = Number(windowInfo?.wl)
-  return Number.isFinite(ww) && Number.isFinite(wl)
-    ? { ww: Math.max(isPet ? PET_MONTAGE_WINDOW_WIDTH_MIN : CT_MONTAGE_WINDOW_WIDTH_MIN, ww), wl }
-    : null
+  if (!Number.isFinite(ww) || ww <= 0 || !Number.isFinite(wl)) return null
+  return windowInfo?.sourceVoiLut ? { ww, wl, sourceVoiLut: true } : { ww, wl }
 }
 
 export function advanceMontageDisplayRevision(tab: ViewerTabItem): ViewerTabItem {
@@ -28,14 +24,14 @@ export function applyMontageWindowInfoToTab(
   options: { seedInitial?: boolean } = {}
 ): ViewerTabItem {
   const isPet = Boolean(tab.petInfo)
-  const normalized = normalizeMontageWindowInfo(windowInfo, isPet)
+  const normalized = normalizeMontageWindowInfo(windowInfo)
   if (!normalized) {
     return tab
   }
   const { ww, wl } = normalized
   const initialWindowInfo = options.seedInitial === false
     ? tab.initialWindowInfo
-    : normalizeMontageWindowInfo(tab.initialWindowInfo, isPet) ?? normalized
+    : normalizeMontageWindowInfo(tab.initialWindowInfo) ?? normalized
   const petWindowMin = wl - ww / 2
   const petWindowMax = wl + ww / 2
   const petUnitLabel = tab.petInfo?.petUnitLabel ?? tab.petInfo?.petUnit ?? 'PET'
@@ -43,9 +39,9 @@ export function applyMontageWindowInfoToTab(
     ...tab,
     initialWindowInfo,
     currentWindowInfo: normalized,
-    windowLabel: isPet
+    windowLabel: normalized.sourceVoiLut ? 'VOI LUT' : isPet
       ? `${petUnitLabel} ${petWindowMin.toFixed(2)}-${petWindowMax.toFixed(2)}`
-      : `WW ${Math.round(ww)} / WL ${Math.round(wl)}`,
+      : `WW ${formatWindowNumber(ww)} / WL ${formatWindowNumber(wl)}`,
     ...(tab.petInfo
       ? {
           petInfo: {
@@ -59,7 +55,7 @@ export function applyMontageWindowInfoToTab(
       ...tab.cornerInfo,
       tags: {
         ...(tab.cornerInfo.tags ?? {}),
-        windowLevel: isPet ? [] : [`W: ${Math.round(ww)} L: ${Math.round(wl)}`]
+        windowLevel: normalized.sourceVoiLut ? ['VOI LUT'] : isPet ? [] : [`W: ${formatWindowNumber(ww)} L: ${formatWindowNumber(wl)}`]
       }
     }
   }

@@ -26,6 +26,7 @@ import type {
 } from '@shared/generated/backendApi'
 
 export type FolderSeriesItem = BackendSeriesSummary & {
+  sourceRevision?: string
   thumbnailUrl?: string
   isImageSeries?: boolean
   standardObjectType?: string | null
@@ -1440,6 +1441,7 @@ export interface MontageTransformInfo {
 }
 
 export interface WindowLevelInfo {
+  sourceVoiLut?: boolean
   ww: number
   wl: number
 }
@@ -1524,6 +1526,7 @@ export interface DicomTagsResponse {
 }
 
 export interface ViewerTabItem {
+  sourceRevision?: string
   viewportMaskBases?: Partial<Record<MprViewportKey, OrganMaskBase | null>>
   key: string
   seriesId: string

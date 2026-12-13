@@ -80,6 +80,10 @@ export function useViewerWorkspaceHover(options: ViewerWorkspaceHoverOptions) {
     }
     const sample = normalizeHoverSample(payload)
     if (!sample) {
+      if (payload.row > 0 && payload.col > 0 && payload.pixelValue === null) {
+        lastHoverSamplesByViewId.delete(payload.viewId)
+        options.updateHoverCornerInfoByViewId(payload.viewId, { displayText: EMPTY_HOVER_CORNER_LINE })
+      }
       return
     }
     lastHoverSamplesByViewId.set(payload.viewId, sample)

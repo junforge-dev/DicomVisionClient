@@ -45,11 +45,6 @@ export function useViewerWorkspaceConnection(options: ViewerWorkspaceConnectionO
     options.onReconnecting()
   }
 
-  function handleSocketReconnect(): void {
-    updateConnectionState('connected')
-    void options.onConnected()
-  }
-
   function handleSocketReconnectError(): void {
     updateConnectionState('reconnecting')
     options.onReconnecting()
@@ -69,7 +64,6 @@ export function useViewerWorkspaceConnection(options: ViewerWorkspaceConnectionO
     socket.off('connect', handleSocketConnect)
     socket.off('disconnect', handleSocketDisconnect)
     socket.io.off('reconnect_attempt', handleSocketReconnectAttempt)
-    socket.io.off('reconnect', handleSocketReconnect)
     socket.io.off('reconnect_error', handleSocketReconnectError)
     socket.io.off('reconnect_failed', handleSocketReconnectFailed)
     socket.off('image_update', options.onImageUpdate)
@@ -94,7 +88,6 @@ export function useViewerWorkspaceConnection(options: ViewerWorkspaceConnectionO
     socket.on('connect', handleSocketConnect)
     socket.on('disconnect', handleSocketDisconnect)
     socket.io.on('reconnect_attempt', handleSocketReconnectAttempt)
-    socket.io.on('reconnect', handleSocketReconnect)
     socket.io.on('reconnect_error', handleSocketReconnectError)
     socket.io.on('reconnect_failed', handleSocketReconnectFailed)
     socket.on('image_update', options.onImageUpdate)

@@ -14,8 +14,10 @@ DicomVision 是一套面向医学影像浏览、定量分析与跨端访问的 C
 
 ## 生态与入口
 
-- **在线 Web 预览**：[https://dicom.zhaolin.online/](https://dicom.zhaolin.online/)
-- **安装包下载**：[GitHub Releases](https://github.com/junforge-dev/DicomVisionClient/releases)（`v3.2.5` 为正式版 Latest 通道；`v3.5.0` 等 `v3.3+` 版本为数值渲染与本地 AI 预发布 Pre-release 通道）
+- [3.6.0 预发布版下载](https://github.com/junforge-dev/DicomVisionClient/releases/tag/v3.6.0) · [升级说明](release-notes/v3.6.0.md) · [正式版 3.2.5](https://github.com/junforge-dev/DicomVisionClient/releases/tag/v3.2.5)
+- 3.6.0 提供 Windows 安装包、Web 静态包和 Windows 服务端。请使用同版本的 Client 和 Server。Web 包默认使用同源后端，部署方式见[部署说明](deploy/README.md)。
+- 支持在源切片上查看、编辑和重新导出受支持的标准 DICOM SEG。无法核实来源的旧测量仍保留，但会隐藏。请在升级前备份工作区并保留原图。
+- [在线预览](https://dicom.zhaolin.online/)依赖独立服务，连接失败时可使用 Windows 版或本地部署。
 - **仓库生态**：[DicomVisionClient](https://github.com/junforge-dev/DicomVisionClient) · [DicomVisionServer](https://github.com/junforge-dev/DicomVisionServer) · [DicomVisionIOS](https://github.com/junforge-dev/DicomVisionIOS) · [Isotome 内核](https://github.com/junforge-dev/isotome) · [VoxPlane 桌面工作站](https://github.com/junforge-dev/voxplane)
 
 ## 架构亮点
@@ -35,7 +37,7 @@ DicomVision 是一套面向医学影像浏览、定量分析与跨端访问的 C
 | **3D 可视化** | 后端 VTK VR 体渲染与 Surface 面绘制，支持自适应预设（AAA/CT/CTA/MR/CBCT）、去床板、自由裁剪、标准解剖朝向与 WebP / WebRTC 双传输模式。 |
 | **PET/CT 融合** | CT、PET、融合及四宫格/单视口切换；SUV / SUL / %ID/g 等定量单位显示、强度范围调节、手动刚性配准及配准保存。 |
 | **测量、标注与工作区** | 线段、角度、曲线、矩形、椭圆、自由轮廓测量与文本/箭头标注；实时草稿与 ROI 统计；支持工作区文档保存、恢复与跨端布局。 |
-| **分割与 VOI** | MPR 阈值分割、球形 VOI、分割叠加层、区域管理及 DICOM SEG / NRRD 导出与导入。 |
+| **分割与 VOI** | MPR 阈值分割、球形 VOI、分割叠加层和区域管理。将标准二值 DICOM SEG 与源影像载入同一工作区，双击 SEG 可逐层编辑各分段，并导出新的 DICOM SEG。 |
 | **本地 AI（CT）** | 支持 TotalSegmentator CT 多器官与肾囊肿分割、MONAI 肺结节候选检测及 PyRadiomics 组学分析（需在本机单独配置兼容 Python 推理环境与模型，安装包不内置权重）。 |
 | **CT 物理 QA** | 点源 Bead MTF（高斯/Tukey 与斜坡/边缘分析）、斜坡线 Ramp FWHM 与层厚分析、CT 水模 QA（CT 值、噪声、均匀性与外部空气报告）。 |
 | **DICOM 与导出** | DICOM Tag 树查看、VR 感知编辑、批量修改与选择性元数据导出（不改变原始像素）；支持 PNG（原尺寸/HD/2K/4K/方向标/比例尺预览）、DICOM、DICOM SR 与 GSPS 导出。 |
@@ -154,8 +156,8 @@ VITE_BACKEND_ORIGIN=https://your-backend.example.com VITE_WEB_APP_MODE=web npm r
 ### 跨平台发版流程
 
 1. 先确保 `DicomVisionServer` 与 `DicomVisionClient` 已将同名版本标签 `vX.Y.Z` 推送到 GitHub 远端。
-2. **Windows / Web / Windows Server**：推送 `vX.Y.Z` 标签后自动触发 `.github/workflows/release-windows.yml` 构建并发布产物。
-3. **macOS**：在本地 macOS 登录 `gh auth login` 后执行 `npm run release:mac:publish -- --tag vX.Y.Z`（若本地已完成构建可附加 `--skip-build`）。
+2. 标签触发 Windows 安装包、Web 静态包与 Windows 服务端的草稿构建。核对两端提交、附件和 SHA-256 后按发布通道公开。
+3. macOS 本地构建仅用于验证。公开分发前需完成正式签名和公证。
 
 服务端接口、部署与 PyInstaller 打包细节请参见 [DicomVisionServer README](https://github.com/junforge-dev/DicomVisionServer)。
 

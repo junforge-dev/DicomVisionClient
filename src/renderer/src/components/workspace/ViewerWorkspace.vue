@@ -2163,7 +2163,8 @@ onBeforeUnmount(() => {
       <div v-if="isOrganMaskOpen && viewerTabs.length" class="organ-dialog-backdrop" @click.self="isOrganMaskOpen = false" @keydown.esc="isOrganMaskOpen = false">
         <div role="dialog" aria-modal="true" :aria-label="reviewNodules ? (isZh ? '肺结节候选' : 'Lung nodule candidates') : (isZh ? '器官蒙版' : 'Organ Masks')" class="organ-dialog">
           <NoduleReviewPanel v-if="reviewNodules" closable @close="isOrganMaskOpen = false"/>
-          <OrganMaskPanel v-else closable @close="isOrganMaskOpen = false" />
+          <OrganMaskPanel v-else closable @close="isOrganMaskOpen = false"
+            @open-settings="isOrganMaskOpen = false; emit('openSettings', 'localAi')" />
         </div>
       </div>
     </Teleport>

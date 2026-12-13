@@ -15,6 +15,7 @@ interface Record {
   id: string
   frameId: string
   frameKey?: string
+  source?: { instance: string; version: string }
   referencePose?: CprPatientPlane
   points: Point3[]
   labelAnchor?: Point3
@@ -36,6 +37,25 @@ const boundaries = new WeakMap<Record, { frameId: string; path: Point2[] | null 
 let storageError: (viewId: string, message: string) => void = () => {}
 export function onMeasurementStorageError(handler: typeof storageError): void { storageError = handler }
 
+export function stackMeasurementSource(header: SliceViewport['frame']['header']): Record['source'] {
+  const instance = header.metadata.sourceInstanceContentKey
+  if (!instance || !['Stack', 'PET'].includes(header.metadata.viewType ?? 'Stack')) return undefined
+  return { instance, version: header.dataVersion }
+}
+
+// UIDs and plane geometry can survive replacement of the underlying pixels.
+// A single-image vector can follow its unchanged file into a larger Stack.
+function matchesSource(r: Record, header: SliceViewport['frame']['header'], frameKey: string): boolean {
+  const samePlane = r.frameKey === frameKey
+  if (!r.source) {
+    // Older local vectors have only the server frame digest. Keep unverifiable
+    // records in storage without attaching them to a newly registered file.
+    return !header.metadata.sourceInstanceContentKey || (samePlane && r.frameId === header.frameId)
+  }
+  if ((!samePlane || r.scope === 'series') && r.source.version !== header.dataVersion) return false
+  return !samePlane || r.source.instance === header.metadata.sourceInstanceContentKey
+}
+
 // A display-only workspace cannot carry measurements on any slice in this series.
 // Inspect without initializing stores, recalculating overlays, or notifying listeners.
 export function hasStackWorkspaceMeasurements(view: SliceViewport): boolean {
@@ -48,6 +68,7 @@ function validRecord(value: unknown): value is Record {
   const points = (p: unknown): boolean => Array.isArray(p) && p.length > 0 && p.length <= 10000 &&
     p.every(point => Array.isArray(point) && point.length === 3 && point.every(Number.isFinite))
   return typeof item.id === 'string' && typeof item.frameKey === 'string' && typeof item.seriesId === 'string' &&
+    (item.source === undefined || !!item.source && typeof item.source.instance === 'string' && typeof item.source.version === 'string') &&
     typeof item.patient === 'boolean' && (item.scope === 'image' || item.scope === 'series') &&
     isMeasurementToolType(item.tool) && ['image', 'ct', 'pet'].includes(item.layer) && points(item.points) &&
     (item.labelAnchor === undefined || points([item.labelAnchor]) && validStoredAnchor(item,item.labelAnchor)) &&
@@ -171,10 +192,12 @@ export function stackMeasurementSnapshot(header: SliceViewport['frame']['header'
     if (doc.version !== 1 || !Array.isArray(doc.records) ||
         !Object.keys(doc).every(k => k === 'version' || k === 'records') || !doc.records.every(validRecord)) invalid()
     const rows: StoredMeasurement[] = doc.records
+    const frameKey = measurementFrameKey(header)
+    if (rows.some(row => !matchesSource(row, header, frameKey))) throw new Error('workspace-measurement-conflict')
     const live = persistentRecords.get(key)
     if (live) {
       if (stackStorageBaseline.has(live) && stackStorageBaseline.get(live) !== raw) invalid()
-      const identity = (r: StoredMeasurement) => JSON.stringify([r.id, r.seriesId, r.frameId, r.frameKey,
+      const identity = (r: StoredMeasurement) => JSON.stringify([r.id, r.seriesId, r.frameId, r.frameKey, r.source,
         r.frameOfReferenceUid, r.patient, r.scope, r.layer, r.tool, r.points, r.roiCorners, r.freeformMode, r.referencePose, r.labelAnchor])
       if (live.size !== rows.length || rows.some(r => {
         const cached = live.get(r.id)
@@ -278,7 +301,8 @@ function metricsForFrame(view: SliceViewport, record: Record, changed: (() => vo
 }
 function visibleRecord(view: SliceViewport, r: Record, seriesId: string, frameKey: string) {
   const h = view.frame.header
-  return r.seriesId === seriesId && (!r.patient || h.geometry.patientToPixel && r.frameOfReferenceUid === h.geometry.frameOfReferenceUid) &&
+  return r.seriesId === seriesId && matchesSource(r, h, frameKey) &&
+    (!r.patient || h.geometry.patientToPixel && r.frameOfReferenceUid === h.geometry.frameOfReferenceUid) &&
     (r.scope === 'series' || (r.frameKey ? r.frameKey === frameKey : r.frameId === h.frameId))
 }
 
@@ -497,13 +521,20 @@ export function numericExportMeasurements(view: SliceViewport) {
 export function applyNumericMeasurement(view: SliceViewport, payload: ViewOperationPayload, changed: () => void): boolean {
   if (payload.opType === 'reset' && payload.subOpType === 'measurements') {
     cancelNumericMeasurementDraft(payload.viewId)
-    const items = itemsFor(view); persist(view, new Map(), changed); items.clear(); changed(); return true
+    const items = itemsFor(view), h = view.frame.header, key = measurementFrameKey(h)
+    const retained = new Map([...items].filter(([, r]) => !matchesSource(r, h, key)))
+    persist(view, retained, changed)
+    for (const id of items.keys()) if (!retained.has(id)) items.delete(id)
+    changed(); return true
   }
   if (payload.opType !== 'measurement') return false
   activeDrafts.delete(payload.viewId)
   const generation = (generations.get(payload.viewId) ?? 0) + 1
   generations.set(payload.viewId, generation)
   const items = itemsFor(view)
+  const existing = payload.measurementId ? items.get(payload.measurementId) : undefined
+  const frameKey = measurementFrameKey(view.frame.header)
+  if (existing && !matchesSource(existing, view.frame.header, frameKey)) return true
   if (payload.actionType === 'delete') {
     const next = new Map(items); next.delete(payload.measurementId ?? ''); persist(view, next, changed)
     items.delete(payload.measurementId ?? ''); changed(); return true
@@ -518,8 +549,8 @@ export function applyNumericMeasurement(view: SliceViewport, payload: ViewOperat
   const points = roiCorners ? [roiCorners[0],roiCorners[2]] : payload.points.map(toPixel)
   const layer = view.frame.layers.at(-1)!
   const toStoredPoint = (p: Point2): Point3 => geometry.pixelToPatient ? project3(geometry.pixelToPatient, [p[0], p[1], 0]) : [p[0], p[1], 0]
-  const existing = payload.measurementId ? records.get(payload.viewId)?.get(payload.measurementId) : undefined
-  const record: Record = { id: payload.measurementId ?? crypto.randomUUID(), frameId: view.frame.header.frameId, frameKey: measurementFrameKey(view.frame.header),
+  const record: Record = { id: payload.measurementId ?? crypto.randomUUID(), frameId: view.frame.header.frameId, frameKey,
+    source: stackMeasurementSource(view.frame.header),
     referencePose:view.frame.header.metadata.cprReference?.pose,
     scope: payload.scope ?? existing?.scope ?? 'image', seriesId: measurementSeriesKey(view.frame.header) ?? view.frame.header.metadata.seriesId ?? view.frame.header.dataVersion,
     frameOfReferenceUid: geometry.frameOfReferenceUid,

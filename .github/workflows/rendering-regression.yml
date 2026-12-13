@@ -1,0 +1,58 @@
+name: Rendering regression
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    name: Browser regression (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [default, remote]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: DicomVisionClient
+      - uses: actions/checkout@v4
+        with:
+          repository: junforge-dev/DicomVisionServer
+          path: DicomVisionServer
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: DicomVisionClient/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+      - name: Install locked server dependencies
+        working-directory: DicomVisionServer
+        run: uv sync --frozen --python 3.13 --extra dev
+      - name: Install browser dependencies
+        working-directory: DicomVisionClient
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: |
+          npm ci
+          npx playwright install --with-deps chrome
+      - name: Select Remote rendering
+        if: matrix.mode == 'remote'
+        run: echo 'VITE_CLIENT_SLICE_RENDERING=0' >> "$GITHUB_ENV"
+      - name: Exercise MPR export and ramp measurements
+        working-directory: DicomVisionClient
+        run: npm run test:e2e -- --project=web-chrome e2e/mpr-freeform-export.spec.ts e2e/ramp-qa.spec.ts
+      - name: Exercise the Remote viewer on desktop and mobile
+        if: matrix.mode == 'remote'
+        working-directory: DicomVisionClient
+        run: npm run test:e2e -- e2e/viewer-main-flow.spec.ts
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: rendering-${{ matrix.mode }}-failure
+          path: DicomVisionClient/test-results
+          retention-days: 7

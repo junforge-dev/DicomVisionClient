@@ -34,6 +34,21 @@ export function fixture() {
 }
 
 describe('shared organ state', () => {
+  it('revokes empty-history and mask handles after re-registering the same source', async () => {
+    const { state, api, target, stop } = fixture()
+    try {
+      vi.mocked(api.descriptor).mockResolvedValue({ ...descriptor, can_undo: true })
+      state.present(plane)
+      await state.idle()
+      expect(state.canUndo.value).toBe(true)
+      vi.mocked(api.descriptor).mockResolvedValue({ ...descriptor, collection_revision: 2, masks: [], can_undo: false })
+      Object.assign(target.value, { registration: 1 })
+      expect(state.masks.value).toEqual([])
+      expect(state.canUndo.value).toBe(false)
+      await state.idle()
+      expect(api.descriptor).toHaveBeenCalledTimes(2)
+    } finally { stop() }
+  })
   beforeEach(() => setCtAiEnabled(true))
   afterEach(() => setCtAiEnabled(false))
   async function candidateFixture(depth = 0) {

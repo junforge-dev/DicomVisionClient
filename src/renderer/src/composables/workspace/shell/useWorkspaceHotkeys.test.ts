@@ -119,10 +119,11 @@ describe('useWorkspaceHotkeys', () => {
     wrapper.unmount()
   })
 
-  it('leaves export, edit, navigation and focus keys to an open preview', () => {
+  it.each(['native', 'aria'])('leaves export, edit, navigation and focus keys to an open %s dialog', (kind) => {
     const { options, wrapper } = mountHotkeys()
-    const modal = document.createElement('dialog')
-    modal.setAttribute('open', '')
+    const modal = document.createElement(kind === 'native' ? 'dialog' : 'div')
+    if (kind === 'native') modal.setAttribute('open', '')
+    else modal.setAttribute('aria-modal', 'true')
     document.body.append(modal)
     try {
       for (const key of ['F9', 'F10', 'Delete', 'Tab', 'ArrowRight']) {

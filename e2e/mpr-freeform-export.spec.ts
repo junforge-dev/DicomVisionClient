@@ -1,11 +1,13 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 
 const server = resolve(process.env.DICOM_VISION_E2E_SERVER_ROOT ?? '../DicomVisionServer')
-const phantom = resolve('test-results/e2e-mpr-sr-series')
+const phantom = fixturePath('e2e-mpr-sr-series')
+const imageSelector = 'canvas.viewer-numeric-slice:visible, img.viewer-image:visible'
 
-async function drawCoronalRoi(page: Page, isMobile: boolean, folder: string) {
+async function openStack(page: Page, isMobile: boolean, folder: string) {
   await page.goto(isMobile ? '/m' : '/')
   if (!isMobile) {
     await page.locator('.app-initial-locale').getByRole('button',{name:/简体中文/}).click()
@@ -15,15 +17,17 @@ async function drawCoronalRoi(page: Page, isMobile: boolean, folder: string) {
   if (isMobile) await page.getByTestId('mobile-load-local').tap()
   else await page.getByRole('button',{name:/上传文件夹/}).click()
   await (await chooser).setFiles(folder)
-  const imageSelector = 'canvas.viewer-numeric-slice:visible, img.viewer-image:visible'
+  if (!isMobile) await page.locator('.series-list-card > button').first().dblclick()
+  await expect(page.locator(imageSelector).first()).toBeVisible()
+}
+
+async function drawCoronalRoi(page: Page, isMobile: boolean, folder: string) {
+  await openStack(page, isMobile, folder)
   if (isMobile) {
-    await expect(page.locator(imageSelector).first()).toBeVisible()
     if (!await page.getByTestId('mobile-open-mpr').isVisible()) await page.getByTestId('mobile-title-series-button').tap()
     await page.getByTestId('mobile-open-mpr').tap()
     await page.getByTestId('mobile-mpr-plane-mpr-cor').tap()
   } else {
-    await page.locator('.series-list-card > button').first().dblclick()
-    await expect(page.locator(imageSelector).first()).toBeVisible()
     await page.getByRole('button',{name:'MPR',exact:true}).click()
   }
   const pane = isMobile ? page.getByTestId('mobile-mpr-primary').locator('.viewer-viewport')
@@ -50,16 +54,42 @@ async function drawCoronalRoi(page: Page, isMobile: boolean, folder: string) {
   return {pane, path, click}
 }
 
-test('mixed source reference frames prevent patient-space SR download', async ({page,isMobile},info) => {
-  test.skip(isMobile, 'The upload and error interaction is exercised on desktop')
-  const folder = info.outputPath('mixed-source')
+function sourceWithReferenceFault(folder: string, fault: 'mixed' | 'missing') {
   execFileSync(resolve(server,'.venv/bin/python'),['-c',`
-import pathlib, shutil, sys, pydicom
+import pathlib, shutil, sys
+import pydicom
 from pydicom.uid import generate_uid
-out=pathlib.Path(shutil.copytree(sys.argv[1],sys.argv[2]))
-file=sorted(out.glob('*.dcm'))[1]
-ds=pydicom.dcmread(file); ds.FrameOfReferenceUID=generate_uid(); ds.save_as(file)
-`,phantom,folder])
+out = pathlib.Path(shutil.copytree(sys.argv[1], sys.argv[2]))
+paths = sorted(out.glob('*.dcm'))
+mixed = sys.argv[3] == 'mixed'
+for path in paths[1:2] if mixed else paths:
+    ds = pydicom.dcmread(path)
+    if mixed:
+        ds.FrameOfReferenceUID = generate_uid()
+    else:
+        del ds.FrameOfReferenceUID
+    ds.save_as(path, enforce_file_format=True)
+`,phantom,folder,fault])
+}
+
+test('mixed source reference frames prevent MPR opening', async ({page,isMobile},info) => {
+  test.skip(isMobile, 'The compatibility dialog is exercised on desktop')
+  const folder = info.outputPath('mixed-source')
+  sourceWithReferenceFault(folder, 'mixed')
+  await openStack(page, false, folder)
+  await page.getByRole('button',{name:'MPR',exact:true}).click()
+  const dialog = page.getByTestId('view-unavailable-dialog')
+  await expect(dialog.getByRole('heading',{name:'无法打开 MPR 视图',exact:true})).toBeVisible()
+  await expect(dialog.getByText('序列中的切片参考坐标系不一致。请在 2D 视图中逐张查看。',{exact:true})).toBeVisible()
+  await expect(page.locator('.viewer-viewport[data-viewport-key="mpr-cor"]')).toHaveCount(0)
+  await dialog.getByRole('button',{name:'知道了',exact:true}).click()
+  await expect(page.locator(imageSelector).first()).toBeVisible()
+})
+
+test('missing source reference frames allow MPR but prevent patient-space SR download', async ({page,isMobile},info) => {
+  test.skip(isMobile, 'The export denial is exercised on desktop')
+  const folder = info.outputPath('missing-reference')
+  sourceWithReferenceFault(folder, 'missing')
   const {pane,path}=await drawCoronalRoi(page,false,folder)
   await expect(pane.locator('.font-mono:visible').filter({hasText:/^(Area|面积)/})).toBeVisible()
   let downloads=0
@@ -68,7 +98,7 @@ ds=pydicom.dcmread(file); ds.FrameOfReferenceUID=generate_uid(); ds.save_as(file
   const pending=page.waitForResponse(r=>r.url().endsWith('/view/export'))
   await page.getByRole('menuitem').filter({hasText:'DICOM SR'}).click({position:{x:20,y:20}})
   expect((await pending).status()).toBe(422)
-  await expect(page.getByText('源切片的参考坐标系不一致，无法导出患者坐标 SR。',{exact:true})).toBeVisible()
+  await expect(page.getByText('源切片缺少有效的参考坐标系 UID，无法导出患者坐标 SR。',{exact:true})).toBeVisible()
   await expect(path).toBeVisible()
   expect(downloads).toBe(0)
 })
@@ -76,7 +106,7 @@ ds=pydicom.dcmread(file); ds.FrameOfReferenceUID=generate_uid(); ds.save_as(file
 test('coronal freeform SR matches source patient plane and HU', async ({page,isMobile}, info) => {
   const {pane,path,click}=await drawCoronalRoi(page,isMobile,phantom)
   await click(.32,.32)
-  const handles = path.locator('xpath=../..').locator('circle')
+  const handles = pane.locator('[data-measurement-handle]')
   await expect(handles).toHaveCount(5)
   const corner = (await handles.first().boundingBox())!
   const x = corner.x + corner.width/2, y = corner.y + corner.height/2

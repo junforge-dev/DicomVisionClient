@@ -102,7 +102,8 @@ it('waits until the cancelled helper confirms cleanup by exiting', async () => {
 const root = process.env.DICOMVISION_TEST_MANAGED_ROOT
 const python = process.env.DICOMVISION_TEST_SERVER_PYTHON
 const entry = process.env.DICOMVISION_TEST_SERVER_ENTRY
-it.skipIf(!root || !python || !entry)('runs the real backend installer and validates its completion record', async () => {
-  const result = await installManagedTool(python!, [entry!], root!, new AbortController().signal)
+// A cold install downloads Python and wheels. One dependency attempt can take ten minutes.
+it.skipIf(!root || !python || !entry)('runs the real backend installer and validates its completion record', async ({ signal }) => {
+  const result = await installManagedTool(python!, [entry!], root!, signal)
   expect(result).toContain(join(root!, 'radiomics'))
-}, 120000)
+}, 30 * 60_000)

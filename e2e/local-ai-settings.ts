@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import { expect, type Locator, type Page, type Response } from '@playwright/test'
 
 export async function openLocalAiSettings(page: Page) {
   await page.getByRole('button', {name: /打开设置|Open Settings/}).first().click()
@@ -6,6 +6,24 @@ export async function openLocalAiSettings(page: Page) {
   if (await group.getAttribute('aria-expanded') !== 'true') await group.click()
   await page.getByTestId('settings-section-localAi').click()
   return page.getByTestId('local-ai-settings')
+}
+
+export async function probeLocalRuntime(page: Page, button: Locator, path: string) {
+  let response!: Response
+  let attempts = 0
+  await expect.poll(async () => {
+    const [reply] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === path, { timeout: 190_000 }),
+      button.click()
+    ])
+    response = reply
+    attempts++
+    if (reply.status() !== 200 && reply.status() !== 409) return false
+    const result = await reply.json()
+    // TotalSegmentator reports occupancy in capabilities; the other probes return a conflict.
+    return reply.status() === 200 ? result.reason === 'busy' : result.detail === 'local_ai_busy'
+  }, { message: 'Waiting for the host inference slot', timeout: 330_000, intervals: [5_000, 10_000, 15_000] }).toBe(false)
+  return { response, attempts }
 }
 
 // Record paths only: never persist request headers, credentials, or image payloads.

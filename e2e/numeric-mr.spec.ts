@@ -1,8 +1,8 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
-import { resolve } from 'node:path'
 
 test('classic MR fractional window is local and MPR uses a shared volume window', async ({ page, isMobile }) => {
-  test.skip(!process.env.VITE_CLIENT_SLICE_RENDERING)
+  test.skip(process.env.VITE_CLIENT_SLICE_RENDERING !== '1')
   const errors: string[] = [], requests: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   page.on('websocket', socket => {
@@ -21,7 +21,7 @@ test('classic MR fractional window is local and MPR uses a shared volume window'
   const chooser = page.waitForEvent('filechooser')
   if (isMobile) await page.getByTestId('mobile-load-local').click()
   else await page.getByRole('button', { name: /上传文件夹/ }).click()
-  await (await chooser).setFiles(resolve('test-results/e2e-mr-series'))
+  await (await chooser).setFiles(fixturePath('e2e-mr-series'))
   if (!isMobile) await page.getByText('DicomVision MR intensity truth', { exact: true }).dblclick()
   const canvases = page.locator('canvas.viewer-numeric-slice')
   await expect(canvases).toHaveCount(1)

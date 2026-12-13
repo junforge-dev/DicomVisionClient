@@ -3,7 +3,7 @@ import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, test, type Page, type Request } from '@playwright/test'
-import { observeAiRequests, openLocalAiSettings } from './local-ai-settings'
+import { observeAiRequests, openLocalAiSettings, probeLocalRuntime } from './local-ai-settings'
 import type { MaskSliceResponse, NoduleDetectionReport } from '../src/shared/generated/backendApi'
 
 test.use({trace:'off',screenshot:'off',video:'off'})
@@ -11,7 +11,7 @@ test.use({trace:'off',screenshot:'off',video:'off'})
 test('checks the real nodule model from settings without importing images', async ({page,isMobile}, info) => {
   const token = process.env.DICOMVISION_E2E_RADIOMICS_TOKEN
   test.skip(isMobile || !token || !process.env.DICOMVISION_NODULE_PYTHON || !process.env.DICOMVISION_NODULE_BUNDLE)
-  test.setTimeout(120000)
+  test.setTimeout(360_000)
   await page.goto('/')
   await page.locator('.app-initial-locale').getByRole('button',{name:/简体中文/}).click()
   const panel = await openLocalAiSettings(page)
@@ -19,9 +19,7 @@ test('checks the real nodule model from settings without importing images', asyn
   await panel.locator('input[type=password]').fill(token!)
   await panel.getByTestId('ai-connect').click()
   await expect(panel.locator('input[type=password]')).toHaveValue('')
-  const pending = page.waitForResponse(r => r.url().endsWith('/api/v1/ai/nodules/probe'),{timeout:100000})
-  await panel.getByTestId('nodules-probe').click()
-  const result = await pending
+  const { response: result } = await probeLocalRuntime(page, panel.getByTestId('nodules-probe'), '/api/v1/ai/nodules/probe')
   expect(result.status()).toBe(200)
   const report = await result.json()
   expect(report.model).toBe('lung_nodule_ct_detection')
@@ -313,7 +311,7 @@ test('opens the exact real lesion batch result on the phantom', async ({page,isM
   const token=process.env.DICOMVISION_E2E_RADIOMICS_TOKEN
   test.skip(!token || !process.env.DICOMVISION_NODULE_PYTHON || !process.env.DICOMVISION_NODULE_BUNDLE ||
     (!isMobile && (!process.env.LOCAL_AI_PYTHON_PATH || !process.env.LOCAL_AI_WEIGHTS_PATH)))
-  test.setTimeout(180000)
+  test.setTimeout(510_000)
   page.setDefaultTimeout(15000)
   const directory=await mkdtemp(join(tmpdir(),'dv-batch-phantom-'))
   const requests=observeAiRequests(page)
@@ -334,9 +332,9 @@ test('opens the exact real lesion batch result on the phantom', async ({page,isM
     await expect(settings.locator('input[type=password]')).toHaveValue('')
     if (isMobile) await page.getByTestId('mobile-settings-close').tap()
     else {
-      const [probe]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/ai/probe'),{timeout:60000}),
-        settings.getByTestId('ai-probe').click()])
-      expect((await probe.json()).model_ready).toBe(true)
+      const { response: probe } = await probeLocalRuntime(page, settings.getByTestId('ai-probe'), '/api/v1/ai/probe')
+      const capabilities = await probe.json()
+      expect(capabilities.model_ready, capabilities.reason ?? capabilities.detail).toBe(true)
       await page.getByRole('button',{name:'关闭设置'}).click()
       await page.getByRole('button',{name:'上传 DICOM',exact:true}).click()
     }

@@ -81,6 +81,33 @@ describe('Hybrid-Volume volume-v1 decoder, budget manager, and oblique reslicer'
     expect(budget.get('b')).toBe(volume)
   })
 
+  it('matches quantitative Isotome MPR at missing neighbors, integer centers and bounds', () => {
+    const volume = decodeHttpVolume(makeTestVolume(3, 3, 3))
+    const identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]] as const
+    const grid = { ...volume, header: { ...volume.header, patientToKji: identity, kjiToPatient: identity } }
+    grid.voxels.set(Array.from({ length: 27 }, (_, index) => index))
+    grid.voxels[13] = NaN
+    // Reference: isotome_core.sampling.reslice_plane with the server's
+    // constant-NaN boundary and renormalize_missing=False.
+    const cases: Array<[readonly [number, number, number], number]> = [
+      [[.5, .5, .5], NaN],
+      [[0, 0, 0], NaN], // the upper corner is missing even though its weight is zero
+      [[2, .5, .5], 20],
+      [[2, 2, 2], 26],
+      [[2.0000005, 2, 2], 26],
+      [[2.000002, 2, 2], NaN],
+      [[-.0000005, 2, 2], 8],
+      [[-.000002, 2, 2], NaN]
+    ]
+    for (const [centerPatient, expected] of cases) {
+      const frame = resliceVolumePlane(grid, {
+        centerPatient, rowDirectionPatient: [0, 1, 0], colDirectionPatient: [1, 0, 0],
+        normalPatient: [0, 0, 1], width: 1, height: 1, spacingRowMm: 1, spacingColMm: 1
+      }, { viewId: 'quantitative-mpr' })
+      expect(frame.layers[0].values[0], String(centerPatient)).toBe(expected)
+    }
+  })
+
   it('matches golden LPS pixel-center mapping and oblique trilinear ground truth', () => {
     const { pixelToPatient, patientToPixel } = buildPlaneMatrices({
       centerPatient: [10 + 0.8, 20 + 1.8, 30],
@@ -131,6 +158,20 @@ describe('Hybrid-Volume volume-v1 decoder, budget manager, and oblique reslicer'
     const wy = m[1][0] * col + m[1][1] * row + m[1][3]
     const wz = m[2][0] * col + m[2][1] * row + m[2][3]
     expect(values[row * 4 + col]).toBeCloseTo(wx + 2 * wy + 3 * wz, 3)
+  })
+
+  it('distinguishes slice positions, slab sampling, and LOD representations', () => {
+    const volume = decodeHttpVolume(makeTestVolume())
+    const pose = { centerPatient:[10,20,30], rowDirectionPatient:[0,1,0], colDirectionPatient:[1,0,0],
+      normalPatient:[0,0,1], width:1, height:1, spacingRowMm:1, spacingColMm:1 } as const
+    const meta = {viewId:'view'}
+    const base = resliceVolumePlane(volume,pose,meta)
+    for (const alt of [resliceVolumePlane(volume,{...pose,centerPatient:[10,20,32.5]},meta),
+      resliceVolumePlane(volume,{...pose,slabMode:'mip',slabThicknessMm:5},meta),
+      resliceVolumePlane({...volume,header:{...volume.header,lodStrideKji:[2,1,1]}},pose,meta)]) {
+      expect(alt.header.frameId).not.toBe(base.header.frameId)
+      expect(alt.header.dataVersion).toBe(base.header.dataVersion)
+    }
   })
 
   it('activates hybrid-volume through ImagingModeController and rejects curved CPR', async () => {

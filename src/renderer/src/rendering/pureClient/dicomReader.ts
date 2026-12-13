@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha2'
+import { bytesToHex } from '@noble/hashes/utils'
 import type { Matrix4, SliceFrame } from '../slice/protocol'
 import { invertMatrix4 } from '../volume/reslicer'
 
@@ -7,6 +9,7 @@ export type PureClientErrorCode =
   | 'unsupported-photometric'
   | 'unsupported-multiframe'
   | 'unsupported-bit-depth'
+  | 'unsupported-modality-lut'
   | 'memory-budget-exceeded'
 
 export class PureClientError extends Error {
@@ -48,6 +51,12 @@ const STRING_VRS = new Set([
 ])
 
 interface ParsedTags {
+  sopClassUid: string | null
+  imageType: string[]
+  multiEnergyCt: boolean
+  hasDerivation: boolean
+  hasRescaleSlope: boolean
+  hasRescaleIntercept: boolean
   transferSyntaxUid: string
   sopInstanceUid: string | null
   seriesInstanceUid: string | null
@@ -58,6 +67,10 @@ interface ParsedTags {
   photometricInterpretation: string | null
   numberOfFrames: number
   bitsAllocated: number | null
+  bitsStored: number | null
+  highBit: number | null
+  padding: number | null
+  paddingLimit: number | null
   pixelRepresentation: number
   pixelSpacing: [number, number] | null
   imagePositionPatient: [number, number, number] | null
@@ -92,6 +105,12 @@ function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
   let pos = 132
 
   const tags: ParsedTags = {
+    sopClassUid: null,
+    imageType: [],
+    multiEnergyCt: false,
+    hasDerivation: false,
+    hasRescaleSlope: false,
+    hasRescaleIntercept: false,
     transferSyntaxUid: '1.2.840.10008.1.2.1',
     sopInstanceUid: null,
     seriesInstanceUid: null,
@@ -102,6 +121,10 @@ function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
     photometricInterpretation: null,
     numberOfFrames: 1,
     bitsAllocated: null,
+    bitsStored: null,
+    highBit: null,
+    padding: null,
+    paddingLimit: null,
     pixelRepresentation: 0,
     pixelSpacing: null,
     imagePositionPatient: null,
@@ -169,6 +192,10 @@ function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
       }
     }
 
+    if (group === 0x0028 && element === 0x3000) {
+      throw new PureClientError('unsupported-modality-lut', 'Modality LUT requires server decoding')
+    }
+    if (group === 0x0008 && [0x2111, 0x2112, 0x9215].includes(element)) tags.hasDerivation = true
     if (length === 0xffffffff) {
       if (group === 0x7fe0 && element === 0x0010) {
         if (!UNCOMPRESSED_TRANSFER_SYNTAXES.has(tags.transferSyntaxUid)) {
@@ -199,6 +226,15 @@ function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
     switch (tagKey) {
       case '0002,0010':
         tags.transferSyntaxUid = asText()
+        break
+      case '0008,0016':
+        tags.sopClassUid = asText()
+        break
+      case '0008,0008':
+        tags.imageType = asText().toUpperCase().split('\\').map(value => value.trim())
+        break
+      case '0018,9361':
+        tags.multiEnergyCt = asText().toUpperCase() !== 'NO'
         break
       case '0008,0018':
         tags.sopInstanceUid = asText() || null
@@ -251,6 +287,18 @@ function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
       case '0028,0100':
         tags.bitsAllocated = asUint16()
         break
+      case '0028,0101':
+        tags.bitsStored = asUint16()
+        break
+      case '0028,0102':
+        tags.highBit = asUint16()
+        break
+      case '0028,0120':
+        tags.padding = asUint16()
+        break
+      case '0028,0121':
+        tags.paddingLimit = asUint16()
+        break
       case '0028,0103':
         tags.pixelRepresentation = asUint16() ?? 0
         break
@@ -266,12 +314,18 @@ function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
       }
       case '0028,1052': {
         const vals = parseDsList(asText())
-        if (vals && vals.length >= 1) tags.rescaleIntercept = vals[0]
+        if (vals?.length) {
+          tags.rescaleIntercept = vals[0]
+          tags.hasRescaleIntercept = true
+        }
         break
       }
       case '0028,1053': {
         const vals = parseDsList(asText())
-        if (vals && vals.length >= 1) tags.rescaleSlope = vals[0]
+        if (vals?.length) {
+          tags.rescaleSlope = vals[0]
+          tags.hasRescaleSlope = true
+        }
         break
       }
       case '0028,1054':
@@ -331,6 +385,39 @@ function buildPureClientGeometry(tags: ParsedTags): {
   }
 }
 
+function scalarUnit(tags: ParsedTags): string | null {
+  const type = tags.rescaleType?.toUpperCase()
+  if (tags.modality === 'CT') {
+    if (type) return ({ HU:'HU', MGML:'mg/mL', US:'a.u.', UNSPECIFIED:'a.u.' })[type] ?? tags.rescaleType
+    if (tags.sopClassUid !== '1.2.840.10008.5.1.4.1.1.2' || tags.multiEnergyCt) return 'a.u.'
+    if (tags.imageType.length) {
+      return tags.imageType[0] === 'ORIGINAL' && tags.imageType[2] &&
+        !['LOCALIZER','SCOUT'].includes(tags.imageType[2]) ? 'HU' : 'a.u.'
+    }
+    return !tags.hasDerivation && tags.hasRescaleSlope && tags.hasRescaleIntercept && tags.rescaleSlope !== 0 ? 'HU' : 'a.u.'
+  }
+  if (tags.modality === 'MR' && (!type || type === 'US' || type === 'UNSPECIFIED')) return 'a.u.'
+  return tags.rescaleType
+}
+
+function automaticMrWindow(values: Float32Array): { ww: number; wl: number } {
+  const samples: number[] = []
+  const step = Math.max(1, Math.ceil(values.length / 262144))
+  for (let i = 0; i < values.length; i += step) {
+    if (Number.isFinite(values[i])) samples.push(values[i])
+  }
+  if (!samples.length) return { ww: 1, wl: 0.5 }
+  samples.sort((a, b) => a - b)
+  const percentile = (fraction: number) => {
+    const index = fraction * (samples.length - 1)
+    const lower = Math.floor(index)
+    return samples[lower] + (index - lower) * (samples[Math.ceil(index)] - samples[lower])
+  }
+  let low = percentile(.01), high = percentile(.99)
+  if (low === high) { low = samples[0]; high = samples[samples.length - 1] }
+  return { ww: Math.max(.001, high - low), wl: (low + high) / 2 }
+}
+
 export function parsePureClientDicom(
   buffer: ArrayBuffer,
   options: ParsePureClientDicomOptions = {}
@@ -374,24 +461,33 @@ export function parsePureClientDicom(
   const values = new Float32Array(pixelCount)
   const slope = tags.rescaleSlope
   const intercept = tags.rescaleIntercept
-  if (tags.bitsAllocated === 8) {
-    for (let i = 0; i < pixelCount; i++) {
-      const raw = tags.pixelRepresentation === 1 ? view.getInt8(i) : view.getUint8(i)
-      values[i] = raw * slope + intercept
-    }
-  } else {
-    const le = tags.pixelDataLittleEndian
-    for (let i = 0; i < pixelCount; i++) {
-      const raw = tags.pixelRepresentation === 1 ? view.getInt16(i * 2, le) : view.getUint16(i * 2, le)
-      values[i] = raw * slope + intercept
-    }
+  const storedBits = tags.bitsStored ?? tags.bitsAllocated
+  const highBit = tags.highBit ?? storedBits - 1
+  if (storedBits < 1 || storedBits > tags.bitsAllocated || highBit < storedBits - 1 ||
+      highBit >= tags.bitsAllocated || ![0,1].includes(tags.pixelRepresentation)) {
+    throw new PureClientError('unsupported-bit-depth', 'Invalid stored DICOM pixel representation')
+  }
+  const shift = highBit + 1 - storedBits
+  const span = 2 ** storedBits
+  const sign = (raw: number) => tags.pixelRepresentation === 1 && raw >= span / 2 ? raw - span : raw
+  // Padding tags are numeric US/SS values, independent of the pixel container layout.
+  const paddingValue = (raw: number) => tags.pixelRepresentation === 1 && raw >= 0x8000 ? raw - 0x10000 : raw
+  const first = tags.padding === null ? Infinity : paddingValue(tags.padding)
+  const last = tags.paddingLimit === null ? first : paddingValue(tags.paddingLimit)
+  const low = Math.min(first, last), high = Math.max(first, last)
+  for (let i = 0; i < pixelCount; i++) {
+    const bits = bytesPerSample === 1 ? view.getUint8(i) : view.getUint16(2 * i, tags.pixelDataLittleEndian)
+    const raw = sign((bits >>> shift) & (span - 1))
+    values[i] = tags.padding !== null && raw >= low && raw <= high ? NaN : raw * slope + intercept
   }
 
   const geom = buildPureClientGeometry(tags)
   const viewId = options.viewId ?? 'pure-client-view'
-  const frameId = `pure:${tags.sopInstanceUid ?? 'local'}:${tags.columns}x${tags.rows}`
-  const dataVersion = `pure:${tags.seriesInstanceUid ?? 'local'}:${tags.sopInstanceUid ?? '0'}`
-  const unit = tags.modality === 'CT' ? (tags.rescaleType ?? 'HU') : tags.rescaleType
+  const digest = bytesToHex(sha256(new Uint8Array(buffer)))
+  const contentKey = tags.sopInstanceUid ? `${tags.sopInstanceUid}::${buffer.byteLength}:${digest}` : null
+  const frameId = `pure:${digest}`
+  const dataVersion = contentKey ? `volume::${bytesToHex(sha256(contentKey))}` : frameId
+  const unit = scalarUnit(tags)
   const monochrome1 = tags.photometricInterpretation === 'MONOCHROME1'
 
   const frame: SliceFrame = {
@@ -428,11 +524,11 @@ export function parsePureClientDicom(
         viewType: 'Stack',
         modality: tags.modality,
         sourceSopInstanceUid: tags.sopInstanceUid,
+        sourceInstanceContentKey: contentKey,
         sourceFrameNumber: 1,
-        window_info: {
-          ww: tags.windowWidth ?? 400,
-          wl: tags.windowCenter ?? 40
-        },
+        window_info: tags.windowWidth !== null && tags.windowCenter !== null
+          ? { ww: tags.windowWidth, wl: tags.windowCenter }
+          : tags.modality === 'MR' ? automaticMrWindow(values) : undefined,
         color: { pseudocolorPreset: 'bw' }
       }
     },

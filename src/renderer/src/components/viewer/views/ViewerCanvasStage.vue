@@ -56,6 +56,7 @@ import { bindRenderedExportOverlays, renderedExportToken } from '../../../compos
 import { registerPresentedExportPane, type PngGuideSelection, type PresentedExportFrame, type PresentedPngGuides } from '../../../rendering/presentedExportFrame'
 import { bindGuideSource, calibratedWidth, frozenGuideSource, readDirections, readScale, sameExtent, sameScale } from '../../../rendering/presentedPngGuides'
 import { getSliceViewport } from '../../../rendering/slice/runtime'
+import { project2 } from '../../../rendering/slice/geometry'
 import { localOrientation, localScaleBar } from '../../../rendering/slice/overlays'
 import {
   acknowledgeThreeDVideoFrame,
@@ -285,6 +286,10 @@ function captureRenderedFrame(): RenderedFrameState {
 const pendingRenderedFrames = new Map<string, RenderedFrameState>()
 const presentedSource = ref(props.imageSrc)
 const presentedFrame = shallowRef<RenderedFrameState>(captureRenderedFrame())
+const presentedGspsAnnotations = shallowRef<AnnotationOverlay[]>([])
+const presentedAnnotations = computed(() => presentedFrame.value.source.startsWith('slice:')
+  ? [...presentedFrame.value.annotations, ...presentedGspsAnnotations.value]
+  : presentedFrame.value.annotations)
 const presentedMtfPlane = shallowRef<MtfPlane | null>(null)
 const mtfTransformPending = computed(() => {
   if (!(props.activeOperation?.endsWith('mtf') || props.activeOperation?.endsWith('qa:ramp')) || !props.mtfPlane) return false
@@ -520,7 +525,11 @@ const unregisterExportPane = registerPresentedExportPane({
 onBeforeUnmount(unregisterExportPane)
 const shouldShowCrosshair = computed(() => props.showCrosshair && hasImageContent.value)
 const shouldShowScaleBar = computed(() => props.showScaleBar && hasImageContent.value)
+// A source VOI table can be non-monotonic, so a linear WW/WL legend would be misleading.
+const presentedLutSource = ref<string | null>(null)
 const shouldShowPseudocolorBar = computed(() =>
+  presentedLutSource.value !== presentedFrame.value.source &&
+  !presentedFrame.value.cornerInfo.tags?.windowLevel?.includes('VOI LUT') &&
   props.showPseudocolorBar && hasImageContent.value && props.viewportKey !== 'volume' && Boolean(presentedFrame.value.pseudocolorPreset)
 )
 const isLightSurface = computed(() =>
@@ -930,6 +939,17 @@ function handlePresentedSlice(source: string, presentation?: NumericMaskPresenta
   paintedNumeric = presentation
   presentedSource.value = source
   numericQaMatrix.value = presentation?.matrix ?? null
+  const view = getSliceViewport(source.split(':')[1])
+  presentedLutSource.value = view?.source === source && view.display.layers.image?.windowFunction === 'LUT' ? source : null
+  presentedGspsAnnotations.value = presentation && view?.source === source
+    ? (view.frame.header.metadata.presentationAnnotations ?? []).map(({ pixelPoints, ...item }) => ({
+        ...item,
+        points: pixelPoints.map(point => {
+          const [x, y] = project2(presentation.matrix, point)
+          return { x: x / presentation.width, y: y / presentation.height }
+        })
+      }))
+    : []
   const frame = pendingRenderedFrames.get(source)
   const plane = frame?.mtfPlane ?? (source === props.imageSrc ? props.mtfPlane : null)
   presentedMtfPlane.value = plane && presentation ? {...plane, matrix: mtfEdgeMatrix(
@@ -1223,7 +1243,7 @@ watch(
       <ViewportAnnotationOverlay
         v-if="shouldShowImageOverlays"
         :focus-state="getOverlayFocusState('annotation')"
-        :annotations="presentedFrame.annotations"
+        :annotations="presentedAnnotations"
         :selected-annotation-id="draftAnnotation?.annotationId ?? null"
         :draft-annotation="draftAnnotation"
         :image-frame="measurementFrame"

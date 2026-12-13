@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatWindowNumber } from '../../utils/windowValue'
 import { roiStatOptionLabel } from '../../composables/measurements/measurementLabelPreferences'
 import { computed, ref } from 'vue'
 import AppIcon from '../../components/AppIcon.vue'
@@ -907,7 +908,7 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
               <span class="mobile-settings__swatch" :style="{ background: preset.accent }"></span>
               <span class="mobile-settings__row-text">
                 <strong>{{ getWindowPresetLabel(preset) }}</strong>
-                <small>WW {{ Math.round(preset.ww) }} / WL {{ Math.round(preset.wl) }}</small>
+                <small>WW {{ formatWindowNumber(preset.ww) }} / WL {{ formatWindowNumber(preset.wl) }}</small>
               </span>
             </button>
           </div>

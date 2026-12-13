@@ -20,6 +20,16 @@ it.each([['en-US', /frame.*retry/i], ['zh-CN', /图像.*重试/]] as const)(
     expect(ui.exportNotice.value?.message).toMatch(message)
   })
 
+it.each([
+  ['Export source file changed; reload the series.', '源影像文件已变更。请重新加载序列后再导出。'],
+  ['Export frame unavailable; present a new settled frame', '要导出的图像帧已过期。请等当前图像显示完毕，再次导出。'],
+])('shows the Chinese recovery instruction for %s', (detail, message) => {
+  const ui = useWorkspaceExportUi(computed(() => uiMessages['zh-CN'].workspaceExport), ref(null))
+  const data = new Uint8Array(new TextEncoder().encode(JSON.stringify({ detail }))).buffer
+  ui.showExportFailureNotice({ isAxiosError: true, response: { data } })
+  expect(ui.exportNotice.value?.message).toBe(message)
+})
+
 describe('export filename request ownership', () => {
   it('keeps the actual saved path and successful export notice when reveal fails', () => {
     const { ui } = setup()

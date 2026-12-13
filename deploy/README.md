@@ -28,7 +28,7 @@ sudo apt-get update
 sudo apt-get install -y git
 sudo mkdir -p /opt/dicomvision
 sudo chown -R "$USER":"$USER" /opt/dicomvision
-git clone https://github.com/l5769389/DicomVisionClient.git /opt/dicomvision/DicomVisionClient
+git clone https://github.com/junforge-dev/DicomVisionClient.git /opt/dicomvision/DicomVisionClient
 sudo bash /opt/dicomvision/DicomVisionClient/deploy/install-ubuntu.sh
 ```
 
@@ -91,3 +91,13 @@ tail -f /var/log/dicomvision/deploy-*.log
 - 自动部署需要 GitHub Actions 能连通服务器 SSH 端口；如果部署日志出现 `Connection timed out during banner exchange`，需要检查云安全组、防火墙或 SSH 服务监听地址。
 - 3Mbps 带宽上传大 DICOM 文件会比较慢。
 - 2 核 4G 可以跑 Web Demo 和轻量测试；大 CT、3D、4D 或多人并发会吃紧。
+
+## 使用 3.6.0 静态包
+
+将解压后的 Web 文件作为站点根目录。让同一站点把 `/api/`、`/socket.io/`（含 WebSocket 升级）和 `/health` 转发给同版本后端。访问站点的 `/health`，再分别打开 `/` 和 `/m` 验证桌面和移动布局。不要用文件管理器直接打开 HTML。
+
+发布压缩包采用普通 Web 模式。Docker 演示模式默认使用容器内生成的合成 CT 模体，使用自备示例时只挂载获准公开展示的数据。两端的版本号不同会暂停自动部署，第二个仓库更新到相同版本后会重新检查。
+
+### Static archive
+
+Serve the extracted files at the site root. Proxy `/api/`, `/socket.io/` with WebSocket upgrades and `/health` on the same origin to the matching backend. Check `/health`, then open `/` and `/m`. The ZIP runs in Web mode. Docker demo mode uses a generated CT phantom by default.

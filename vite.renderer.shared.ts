@@ -1,14 +1,10 @@
-import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import tailwindcss from '@tailwindcss/vite'
 import vue from '@vitejs/plugin-vue'
 import type { PluginOption } from 'vite'
 import vuetify from 'vite-plugin-vuetify'
 
-const packageJson = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8')) as {
-  version: string
-  release?: { numericSlices?: boolean }
-}
+import { numericSliceMode, releaseVersion } from './renderer-release'
 
 export const rendererInput = {
   index: resolve('src/renderer/index.html')
@@ -20,10 +16,8 @@ export const rendererResolveAlias = {
 }
 
 export const rendererDefine = {
-  __APP_VERSION__: JSON.stringify(packageJson.version),
-  'import.meta.env.VITE_CLIENT_SLICE_RENDERING': JSON.stringify(
-    process.env.VITE_CLIENT_SLICE_RENDERING ?? (packageJson.release?.numericSlices ? '1' : '0')
-  )
+  __APP_VERSION__: JSON.stringify(releaseVersion),
+  'import.meta.env.VITE_CLIENT_SLICE_RENDERING': JSON.stringify(numericSliceMode)
 }
 
 export function createRendererPlugins(): PluginOption[] {

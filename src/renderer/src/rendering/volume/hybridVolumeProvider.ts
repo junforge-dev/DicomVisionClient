@@ -26,20 +26,25 @@ export function createHybridVolumeProvider(options: HybridVolumeProviderOptions 
     async activate(snapshot, signal) {
       if (signal.aborted) return { ok: false, reason: 'switch-cancelled' }
       let volume: VolumeData | undefined = budgetManager.get(snapshot.seriesId)
+      if (volume && volume.header.dataVersion !== snapshot.dataVersion) volume = undefined
       if (!volume && options.fetchVolume) {
         const buffer = await options.fetchVolume(snapshot.seriesId, budgetManager.maxBytes, signal)
         if (signal.aborted) return { ok: false, reason: 'switch-cancelled' }
         volume = decodeHttpVolume(buffer, budgetManager.maxBytes)
+        if (volume.header.seriesId !== snapshot.seriesId || volume.header.dataVersion !== snapshot.dataVersion) {
+          return { ok: false, reason: `source-version-mismatch:${snapshot.viewId}` }
+        }
         budgetManager.put(snapshot.seriesId, volume)
       }
+      if (!volume) return { ok: false, reason: `volume-unavailable:${snapshot.seriesId}` }
       activeSeriesByView.set(snapshot.viewId, snapshot.seriesId)
       return {
         ok: true,
         frameId: snapshot.frameId ?? undefined,
-        dataVersion: volume ? volume.header.dataVersion : snapshot.dataVersion,
+        dataVersion: volume.header.dataVersion,
         sourceIdentity: snapshot.sourceIdentity,
         geometryKind: snapshot.geometryKind,
-        unit: volume ? volume.header.unit : snapshot.petUnit
+        unit: volume.header.unit
       }
     },
     deactivate(viewId: string) {

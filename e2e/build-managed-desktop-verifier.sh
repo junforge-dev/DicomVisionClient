@@ -11,7 +11,7 @@ df -h "$root"
 mkdir "$root/client" "$root/server"
 cp -cR "$server"/{app,scripts,desktop_entry.py,pyproject.toml,uv.lock} "$root/server/"
 cp -cR "$(cd "$server/.venv" && pwd -P)" "$root/server/.venv"
-cp -cR "$client"/{src,build,scripts,package.json,package-lock.json,electron.vite.config.ts,vite.renderer.shared.ts,tsconfig*.json,.env.production} "$root/client/"
+cp -cR "$client"/{src,build,scripts,package.json,package-lock.json,electron.vite.config.ts,vite.renderer.shared.ts,renderer-release.ts,tsconfig*.json,.env.production} "$root/client/"
 cp -cR "$(cd "$client/node_modules" && pwd -P)" "$root/client/node_modules"
 (
   cd "$root/server"

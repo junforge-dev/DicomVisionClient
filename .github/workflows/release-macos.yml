@@ -6,7 +6,6 @@ on:
       tag:
         description: 'Release tag to publish or validate'
         required: true
-        default: 'v3.0.0'
       release_mode:
         description: 'Use signed for official releases, unsigned for local validation artifacts'
         required: true
@@ -22,24 +21,30 @@ permissions:
 jobs:
   macos:
     name: macOS ${{ matrix.arch }}
+    outputs:
+      prerelease: ${{ steps.channel.outputs.prerelease }}
+      latest: ${{ steps.channel.outputs.latest }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
-            runner: macos-14-xlarge
+            runner: macos-15
           - arch: x64
-            runner: macos-13
+            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Resolve release settings
         id: release
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_MODE: ${{ inputs.release_mode }}
         run: |
           set -euo pipefail
-          tag="${{ inputs.tag }}"
-          mode="${{ inputs.release_mode }}"
-          if [[ -z "$tag" || "$tag" != v* ]]; then
+          tag="$RELEASE_TAG"
+          mode="$RELEASE_MODE"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Release tag must use the vX.Y.Z format. Received: $tag" >&2
             exit 1
           fi
@@ -66,7 +71,7 @@ jobs:
       - name: Checkout server
         uses: actions/checkout@v4
         with:
-          repository: l5769389/DicomVisionServer
+          repository: junforge-dev/DicomVisionServer
           ref: ${{ steps.release.outputs.tag }}
           path: DicomVisionServer
 
@@ -81,6 +86,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+
+      - name: Verify versions and release channel
+        id: channel
+        run: python DicomVisionClient/scripts/check-release.py "${{ steps.release.outputs.tag }}"
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v6
@@ -132,7 +141,14 @@ jobs:
           CSC_NAME: ${{ secrets.MACOS_CSC_NAME }}
         run: |
           set -euo pipefail
-          npm run release:mac:${{ matrix.arch }} -- --sign "${{ steps.release.outputs.sign_mode }}" --notarize "${{ steps.release.outputs.notarize_mode }}"
+          npm run release:mac -- --arch "${{ matrix.arch }}" --sign "${{ steps.release.outputs.sign_mode }}" --notarize "${{ steps.release.outputs.notarize_mode }}"
+
+          version="${{ steps.release.outputs.version }}"
+          cd dist-electron
+          for ext in dmg zip; do
+            mv "DicomVision-$version-Setup.$ext" "DicomVision-$version-mac-${{ matrix.arch }}.$ext"
+          done
+          shasum -a 256 DicomVision-*-mac-* > "SHA256SUMS-macos-${{ matrix.arch }}.txt"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
@@ -141,16 +157,28 @@ jobs:
           path: |
             DicomVisionClient/dist-electron/DicomVision-${{ steps.release.outputs.version }}-mac-${{ matrix.arch }}.dmg
             DicomVisionClient/dist-electron/DicomVision-${{ steps.release.outputs.version }}-mac-${{ matrix.arch }}.zip
+            DicomVisionClient/dist-electron/SHA256SUMS-macos-${{ matrix.arch }}.txt
           if-no-files-found: error
 
+  publish:
+    needs: macos
+    if: inputs.release_mode == 'signed' && (needs.macos.outputs.prerelease == 'true' || needs.macos.outputs.prerelease == 'false')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: DicomVision-mac-*-signed
+          merge-multiple: true
+          path: artifacts
+      - name: Verify both architectures
+        working-directory: artifacts
+        run: sha256sum --check SHA256SUMS-macos-arm64.txt SHA256SUMS-macos-x64.txt
       - name: Publish GitHub Release
-        if: github.event_name == 'push' || steps.release.outputs.mode == 'signed'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.release.outputs.tag }}
-          name: DicomVision ${{ steps.release.outputs.tag }}
-          make_latest: true
+          tag_name: ${{ inputs.tag }}
+          name: DicomVision ${{ inputs.tag }}
+          prerelease: ${{ needs.macos.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.macos.outputs.latest }}
           fail_on_unmatched_files: true
-          files: |
-            DicomVisionClient/dist-electron/DicomVision-${{ steps.release.outputs.version }}-mac-${{ matrix.arch }}.dmg
-            DicomVisionClient/dist-electron/DicomVision-${{ steps.release.outputs.version }}-mac-${{ matrix.arch }}.zip
+          files: artifacts/*

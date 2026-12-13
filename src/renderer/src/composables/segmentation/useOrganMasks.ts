@@ -694,6 +694,14 @@ export function useOrganMasks(target: Readonly<Ref<LocalAiTarget | null>>, api: 
     } finally { if (operation === styleGeneration) styling.value = false }
   }
   watch(identity, () => { sourceGeneration++; planes.clear(); selectedId.value = null; refresh() }, { flush: 'sync' })
+  watch(() => target.value?.registration, () => {
+    sourceGeneration++
+    knownSource = null
+    clearSourceOperations()
+    review.clear()
+    selectedId.value = null
+    refresh()
+  }, { flush: 'sync' })
   watch(() => target.value?.confirmed, confirmed => {
     if (!confirmed) {
       confirmedFrames.clear()

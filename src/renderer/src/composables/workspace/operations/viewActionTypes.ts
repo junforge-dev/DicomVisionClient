@@ -56,6 +56,7 @@ export interface ViewerToolbarActionPayload {
   overlay?: ViewerDisplayOverlayKey
   transformScope?: ViewerTransformResetScope
   transformZoom?: number
+  restoreSourceWindow?: boolean
   viewportKey?: string
   value?: string
   config?: MprMipConfig

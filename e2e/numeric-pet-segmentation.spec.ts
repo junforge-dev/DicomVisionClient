@@ -1,8 +1,8 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
-import { resolve } from 'node:path'
 
 test('PET import and repeated segmentation edits retain valid patient sampling', async ({ page, isMobile }) => {
-  test.skip(!process.env.VITE_CLIENT_SLICE_RENDERING)
+  test.skip(process.env.VITE_CLIENT_SLICE_RENDERING !== '1')
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   page.on('websocket', socket => socket.on('framereceived', event => {
@@ -16,7 +16,7 @@ test('PET import and repeated segmentation edits retain valid patient sampling',
   const chooser = page.waitForEvent('filechooser')
   if (isMobile) await page.getByTestId('mobile-load-local').click()
   else await page.getByRole('button', { name: /上传文件夹/ }).click()
-  await (await chooser).setFiles(resolve('test-results/e2e-pet-series'))
+  await (await chooser).setFiles(fixturePath('e2e-pet-series'))
   if (!isMobile) await page.getByText('DicomVision quantitative PET truth', { exact: true }).dblclick()
   const canvases = page.locator('canvas.viewer-numeric-slice')
   await expect(canvases).toHaveCount(1)

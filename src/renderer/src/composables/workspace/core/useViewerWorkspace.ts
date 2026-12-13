@@ -5,7 +5,6 @@ import { WORKSPACE_DOCUMENT, useWorkspaceDocumentAccess } from './workspaceDocum
 import { createStackWorkspaceStaging } from './stackWorkspaceStaging'
 import { getWorkspaceId, pinWorkspaceRequest } from '../../../services/workspaceIdentity'
 import type { SliceHeader } from '../../../rendering/slice/protocol'
-import { imagingModeController } from '../../../rendering/modes/imagingMode'
 import { acceptNumericMetrics, acceptSlice, applyLocalSliceOperation, clientSlicesEnabled, getSliceViewport, isClientSlicesEnabled, releaseSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from '../../../rendering/slice/runtime'
 import {
   DRAG_ACTION_TYPES,
@@ -36,6 +35,7 @@ import {
   FUSION_PET_CORONAL_MIP_PANE_KEY,
   createEmptyMprCrosshairs,
   createEmptyMprOrientations,
+  createEmptyCornerInfo,
   createEmptyMprScaleBars,
   isCompareStackPaneKey,
   isFusionPaneKey,
@@ -87,7 +87,7 @@ import {
   type IncomingMprViewportUpdate
 } from '../views/mprInteractionGuard'
 import { resolveLocalAiDisplayTarget, useViewerWorkspaceViews } from '../views/useViewerWorkspaceViews'
-import { getFourDPhaseBackendViewIds, MPR_VIEWPORT_KEYS } from '../views/fourDPhaseState'
+import { MPR_VIEWPORT_KEYS } from '../views/fourDPhaseState'
 import { createKeyedLatestRequestGuard, createLatestRequestGuard } from '../requests/latestRequest'
 import {
   createLayoutTemplateFromHangingProtocolRule,
@@ -472,7 +472,15 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     () => seriesList.value.find((item) => item.seriesId === selectedSeriesId.value) ?? null
   )
   const activeTab = computed(() => viewerTabs.value.find((item) => item.key === activeTabKey.value) ?? null)
-  const localAiDisplayTarget = computed(() => resolveLocalAiDisplayTarget(activeTab.value, activeViewportKey.value, isViewLoading.value))
+  const seriesRegistrations = ref(new Map<string, number>())
+  let registrationSequence = 0
+  const localAiDisplayTarget = computed(() => {
+    const target = resolveLocalAiDisplayTarget(activeTab.value, activeViewportKey.value, isViewLoading.value)
+    if (!target) return null
+    const registration = Math.max(seriesRegistrations.value.get(target.seriesId) ?? 0,
+      target.fourDSourceSeriesId ? seriesRegistrations.value.get(target.fourDSourceSeriesId) ?? 0 : 0)
+    return { ...target, registration }
+  })
   provide(LOCAL_AI_TARGET, localAiDisplayTarget)
   const organMasks = useOrganMasks(localAiDisplayTarget, undefined, navigateReviewPoint)
   provide(ORGAN_MASKS, organMasks)
@@ -908,7 +916,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       const timedOutLock = activeMprCrosshairDragLock.value
       clearActiveMprCrosshairDragLock()
       if (timedOutLock) {
-        void views.renderTab(timedOutLock.tabKey, true)
+        void views.renderTabInBackground(timedOutLock.tabKey, true)
       }
     }, ttlMs)
   }
@@ -1478,8 +1486,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
   function resetMontageDisplayState(tab: ViewerTabItem): ViewerTabItem {
     const resetWindowInfo =
-      normalizeMontageWindowInfo(tab.initialWindowInfo, Boolean(tab.petInfo)) ??
-      normalizeMontageWindowInfo(tab.currentWindowInfo, Boolean(tab.petInfo))
+      normalizeMontageWindowInfo(tab.initialWindowInfo) ??
+      normalizeMontageWindowInfo(tab.currentWindowInfo)
     const resetPseudocolorPreset = tab.petInfo
       ? normalizePseudocolorPresetKey(defaultPetPseudocolorKey.value)
       : normalizePseudocolorPresetKey(defaultCtPseudocolorKey.value)
@@ -2537,10 +2545,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         return
       }
       if (tab.viewType === 'Montage') {
-        const nextWindowInfo = {
-          ww: Math.max(tab.petInfo ? 0.000001 : 1, ww),
-          wl
-        }
+        if (ww <= 0) return
+        const nextWindowInfo = payload.restoreSourceWindow && tab.initialWindowInfo?.sourceVoiLut
+          ? tab.initialWindowInfo : { ww, wl }
         viewerTabs.value = viewerTabs.value.map((item) =>
           item.key === tab.key && item.viewType === 'Montage'
             ? commitMontageWindowInfo(item, nextWindowInfo, { seedInitial: false })
@@ -2554,9 +2561,13 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       }
 
       resolveOperationTargets(tab, activeViewportKey.value, VIEW_OPERATION_TYPES.window).forEach((target) => {
+        if (payload.restoreSourceWindow && applyLocalSliceOperation({
+          viewId: target.viewId, opType: 'reset', subOpType: 'window'
+        })) return
         emitViewOperation({
           viewId: target.viewId,
           opType: VIEW_OPERATION_TYPES.window,
+          ...(payload.restoreSourceWindow ? { subOpType: 'restoreSourceWindow' } : {}),
           ww,
           wl
         })
@@ -2904,7 +2915,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       await views.ensureMprVolumeView(tab.key)
     }
     await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
-    await views.renderTab(tab.key, true)
+    await views.renderTabInBackground(tab.key, true)
   }
 
   function setActiveViewportKey(viewportKey: string): void {
@@ -3532,7 +3543,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     stageReadyRenderKeys.add(tab.key)
-    void views.renderTab(tab.key).finally(() => {
+    void views.renderTabInBackground(tab.key).finally(() => {
       stageReadyRenderKeys.delete(tab.key)
     })
   }
@@ -3568,6 +3579,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       .then(({ postApi }) => postApi('GetCornerInfoApiV1DicomCornerInfoPost', { seriesId }))
       .then((data) => {
         const normalized = normalizeCornerInfo(data)
+        if (loadingSeriesCornerInfo.get(seriesId) !== request) return createEmptyCornerInfo()
         seriesCornerInfoMap.value = {
           ...seriesCornerInfoMap.value,
           [seriesId]: normalized
@@ -3575,7 +3587,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         return normalized
       })
       .finally(() => {
-        loadingSeriesCornerInfo.delete(seriesId)
+        if (loadingSeriesCornerInfo.get(seriesId) === request) loadingSeriesCornerInfo.delete(seriesId)
       })
 
     loadingSeriesCornerInfo.set(seriesId, request)
@@ -3607,37 +3619,26 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     ensureSeriesCornerInfo,
     isViewLoading,
     message,
+    onBackgroundRenderError: detail => showStatusToast(detail, 'error'),
     onViewUnavailable: (notice) => {
       viewUnavailableNotice.value = notice
     },
     onBeforeCloseTab: (tab) => {
-      const handledBackendViewIds = new Set<string>()
       if (tab.viewType === '4D') {
         fourDPlaybackStartTokens.delete(tab.key)
         emitFourDPlaybackStop({ tabKey: tab.key })
       }
-      const closingViewIds = new Set([
-        tab.viewId,
-        ...Object.values(tab.compareViewIds ?? {}),
-        ...Object.values(tab.viewportViewIds ?? {}),
-        ...getFourDPhaseBackendViewIds(tab),
-        ...Object.values(tab.fusionViewIds ?? {}),
-        ...(tab.layoutSlots ?? []).map((slot) => slot.viewId)
-      ])
-      closingViewIds.forEach((viewId) => {
-        if (viewId) {
-          clearHoverSample(viewId)
-          const dispose = stackStaging.disposer(viewId)
-          if (dispose && tab.viewId === viewId) {
-            handledBackendViewIds.add(viewId)
-            void dispose().catch(error => console.error('Workspace view release failed', error))
-          } else {
-            stackStaging.forget(viewId)
-            releaseSliceViewport(viewId)
-          }
-        }
-      })
-      return handledBackendViewIds
+    },
+    onReleaseView: (viewId) => {
+      clearHoverSample(viewId)
+      const dispose = stackStaging.disposer(viewId)
+      if (dispose) {
+        void dispose().catch(error => console.error('Workspace view release failed', error))
+        return true
+      }
+      stackStaging.forget(viewId)
+      releaseSliceViewport(viewId)
+      return false
     },
     selectedSeries,
     selectedSeriesId,
@@ -3827,7 +3828,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if (!hasMissingDisplayedMprImage(tab) || isViewLoading.value) {
         return
       }
-      void views.renderTab(tabKey, true)
+      void views.renderTabInBackground(tabKey, true)
     }, 0)
   }
 
@@ -3850,7 +3851,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (shouldDropStaleRotate3dImageUpdate(tab, payload)) {
       return
     }
-    imagingModeController.recordRemoteFrameIdentity(viewId, payload.frameId, payload.dataVersion)
     applyThreeDFrameTransportUpdate(payload)
 
     logInteractivePreviewReceiveInterval(tab, payload, imageBinary)
@@ -4123,7 +4123,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     try {
       await nextTick()
       await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
-      await views.renderTab(activeTabKey.value, true)
+      await views.renderTabInBackground(activeTabKey.value, true)
     } finally {
       pendingViewSizeRecovery = false
     }
@@ -4141,7 +4141,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     ) {
       const tabKey = mprLock.tabKey
       clearActiveMprCrosshairDragLock()
-      void views.renderTab(tabKey, true)
+      void views.renderTabInBackground(tabKey, true)
     }
     const tab = activeTab.value
     if (tab?.loadingProgress) {
@@ -5859,15 +5859,17 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
-    let shouldOpenLoadedSeries = true
+    // A later file in this batch may replace the first series' registration and
+    // retire all its tabs. Open only after that series has its final slice list.
+    let firstSeriesId = ''
     for (const source of sources) {
-      const loadedSeries = await loadDicomSource(source, {
-        selectLoadedSeries: shouldOpenLoadedSeries,
-        openFirstSeriesView: shouldOpenLoadedSeries
-      })
-      if (loadedSeries.length && shouldOpenLoadedSeries) {
-        shouldOpenLoadedSeries = false
-      }
+      const loadedSeries = await loadDicomSource(source, { selectLoadedSeries: !firstSeriesId })
+      if (loadedSeries.length && !firstSeriesId) firstSeriesId = selectedSeriesId.value
+    }
+    const firstSeries = seriesList.value.find(series => series.seriesId === firstSeriesId)
+    if (firstSeries) {
+      views.selectSeries(firstSeriesId)
+      await openSeriesViewWithHangingProtocol(firstSeriesId, resolveInitialSeriesViewType(firstSeries))
     }
   }
 
@@ -5886,13 +5888,13 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         continue
       }
 
-      await views.setLayoutSlotSeries({
+      const loaded = await views.setLayoutSlotSeries({
         tabKey: payload.tabKey,
         slotId: payload.slotId,
         series: nextSeries,
         activateSlot: false
       })
-      showStatusToast(getLayoutSlotLoadedToastMessage(), 'success')
+      if (loaded) showStatusToast(getLayoutSlotLoadedToastMessage(), 'success')
       return
     }
 
@@ -5936,13 +5938,13 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
-    await views.setLayoutSlotSeries({
+    const loaded = await views.setLayoutSlotSeries({
       tabKey: payload.tabKey,
       slotId: payload.slotId,
       series,
       activateSlot: false
     })
-    showStatusToast(getLayoutSlotLoadedToastMessage(), 'success')
+    if (loaded) showStatusToast(getLayoutSlotLoadedToastMessage(), 'success')
   }
 
   async function applyLoadedDicomSeries(
@@ -5950,7 +5952,29 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     options: LoadFolderSeriesOptions = {}
   ): Promise<FolderSeriesItem[]> {
     const { openFirstSeriesView = false, selectLoadedSeries = true } = options
-    const incomingSeries = (data.seriesList ?? []) as FolderSeriesItem[]
+    const previousById = new Map(seriesList.value.map(series => [series.seriesId, series]))
+    const removed = new Set(data.removedSeriesIds ?? [])
+    const retired = new Set([...(data.changedSeriesIds ?? []), ...removed])
+    for (const id of retired) {
+      loadingSeriesCornerInfo.delete(id)
+      seriesRegistrations.value.delete(id)
+      views.removeSeries(id)
+    }
+    const registered = Boolean(data.changedSeriesIds || data.removedSeriesIds || data.retiredMaskSeriesIds)
+    const registration = ++registrationSequence
+    // Linked image summaries can be returned when only their presentation state was registered.
+    const retiredMasks = data.retiredMaskSeriesIds ?? (registered
+      ? (data.seriesList ?? []).map(series => series.seriesId).filter(id => previousById.has(id))
+      : [])
+    for (const id of retiredMasks) {
+      if (!removed.has(id)) seriesRegistrations.value.set(id, registration)
+    }
+    const batchRevision = `${performance.timeOrigin}-${registration}`
+    const incomingSeries: FolderSeriesItem[] = (data.seriesList ?? []).map(series => {
+      const previous = previousById.get(series.seriesId)
+      const sourceRevision = !retired.has(series.seriesId) && previous?.sourceRevision || (registered ? batchRevision : undefined)
+      return sourceRevision ? { ...series, sourceRevision } : series
+    })
     if (!incomingSeries.length) {
       message.value = ''
       showStatusToast(workspaceStatusCopy.value.noUsableSeries, 'warning')

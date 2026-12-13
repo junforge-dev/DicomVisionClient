@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatWindowNumber } from '../../../utils/windowValue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from '../../AppIcon.vue'
 import type { CornerInfo, MontageTransformInfo, ViewerTabItem, WindowLevelInfo } from '../../../types/viewer'
@@ -13,6 +14,7 @@ import {
   VIEWPORT_CORNER_POSITIONS,
   type ViewportCornerInfoItemKey
 } from '../../../composables/ui/viewportCornerInfo'
+import { normalizeMontageWindowInfo as normalizeWindowInfo } from '../../../composables/workspace/operations/montageDisplayState'
 import { normalizeCornerInfo } from '../../../composables/workspace/views/viewerWorkspaceTabs'
 import {
   PSEUDOCOLOR_PRESET_OPTIONS,
@@ -111,7 +113,6 @@ const FALLBACK_RENDER_ROWS = 4
 const POINTER_DRAG_THRESHOLD = 4
 const WINDOW_DRAG_REFERENCE_WIDTH = 400
 const WINDOW_DRAG_MAX_SENSITIVITY = 2
-const WINDOW_DRAG_MIN_SENSITIVITY = 0.01
 const CT_WINDOW_WIDTH_MIN = 1
 const PET_WINDOW_WIDTH_MIN = 0.000001
 const SLICE_CORNER_KEYS = new Set<ViewportCornerInfoItemKey>([
@@ -192,7 +193,6 @@ const canLoadMontageTiles = computed(
     !props.activeTab.montageDisplayConfigError &&
     hasAuthoritativePetDisplay.value
 )
-const minimumWindowWidth = computed(resolveMinimumWindowWidth)
 const showCornerInfo = computed(() => props.activeTab.showCornerInfo !== false)
 const starredSliceIndexSet = computed(() => new Set(props.starredSliceIndexes))
 const displayCornerInfo = computed(() => mergeCornerInfo(props.activeTab.cornerInfo, headerCornerInfo.value))
@@ -210,6 +210,7 @@ const windowStatusLabel = computed(() => {
     const unit = props.activeTab.petInfo?.petUnitLabel ?? props.activeTab.petInfo?.petUnit ?? 'PET'
     return `${formatPetValue(minimum)}–${formatPetValue(maximum)} ${unit}`
   }
+  if (presentedWindowInfo.value?.sourceVoiLut) return 'VOI LUT'
   const ww = presentedWindowInfo.value?.ww
   const wl = presentedWindowInfo.value?.wl
   if (ww != null || wl != null) {
@@ -352,7 +353,9 @@ function buildTileRequest(index: number, renderIntent: 'preview' | 'final' = req
     workspaceId,
     renderIntent
   })
-  const windowInfo = activeWindowInfo.value
+  if (props.activeTab.sourceRevision) params.set('sourceRevision', props.activeTab.sourceRevision)
+  // Keep fallback values for dragging, but let the server apply the source table.
+  const windowInfo = activeWindowInfo.value?.sourceVoiLut ? null : activeWindowInfo.value
   if (windowInfo?.ww != null && Number.isFinite(windowInfo.ww) && windowInfo.ww > 0) {
     params.set('ww', String(windowInfo.ww))
   }
@@ -392,6 +395,7 @@ function buildHeaderCornerInfoRequestUrl(): string {
     sliceIndex: '0',
     workspaceId: getWorkspaceId()
   })
+  if (props.activeTab.sourceRevision) params.set('sourceRevision', props.activeTab.sourceRevision)
   return resolveBackendAssetUrl(`/api/v1/dicom/montage/corner-info?${params.toString()}`)
 }
 
@@ -661,7 +665,8 @@ function getWindowDragSensitivity(windowWidth: number): number {
     return 1
   }
   const scaled = width / WINDOW_DRAG_REFERENCE_WIDTH
-  return Math.max(WINDOW_DRAG_MIN_SENSITIVITY, Math.min(WINDOW_DRAG_MAX_SENSITIVITY, scaled))
+  const minimum = props.activeTab.seriesModality?.toUpperCase() === 'MR' ? 0.0000025 : 0.01
+  return Math.max(minimum, Math.min(WINDOW_DRAG_MAX_SENSITIVITY, scaled))
 }
 
 function hasRefreshingVisibleTiles(): boolean {
@@ -729,7 +734,9 @@ function commitVisibleTileBatchWhenReady(): void {
     const params = new URL(presentedRequestUrl).searchParams
     const ww = Number(params.get('ww'))
     const wl = Number(params.get('wl'))
-    presentedWindowInfo.value = Number.isFinite(ww) && Number.isFinite(wl) ? { ww, wl } : null
+    presentedWindowInfo.value = params.has('ww') && params.has('wl')
+      ? normalizeWindowInfo({ ww, wl })
+      : normalizeWindowInfo(activeWindowInfo.value)
     presentedPseudocolorPreset.value = params.get('pseudocolorPreset') ?? props.activeTab.pseudocolorPreset
   } else {
     presentedWindowInfo.value = activeWindowInfo.value ? { ...activeWindowInfo.value } : null
@@ -764,7 +771,7 @@ function applyWindowDrag(
     }
   }
   return {
-    ww: Math.max(CT_WINDOW_WIDTH_MIN, origin.ww + deltaX * sensitivity),
+    ww: Math.max(props.activeTab.seriesModality?.toUpperCase() === 'MR' ? 0.001 : CT_WINDOW_WIDTH_MIN, origin.ww + deltaX * sensitivity),
     wl: origin.wl - deltaY * sensitivity
   }
 }
@@ -888,7 +895,7 @@ function handleTileDoubleClick(event: MouseEvent, index: number): void {
 
 function formatWindowStatus(ww: number | null | undefined, wl: number | null | undefined): string {
   const formatValue = (value: number | null | undefined) =>
-    value != null && Number.isFinite(value) ? String(Math.round(value)) : '—'
+    value != null && Number.isFinite(value) ? formatWindowNumber(value) : '—'
   return `WW ${formatValue(ww)} / WL ${formatValue(wl)}`
 }
 
@@ -908,7 +915,7 @@ function formatWindowLine(line: string | null | undefined): string | null {
     return null
   }
   const match = normalized.match(
-    /(?:WW|W|窗宽)\s*:?\s*(-?\d+(?:\.\d+)?)\s*(?:\/|\s+|，|,)*\s*(?:WL|L|窗位)\s*:?\s*(-?\d+(?:\.\d+)?)/i
+    /(?:WW|W|窗宽)\s*:?\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(?:\/|\s+|，|,)*\s*(?:WL|L|窗位)\s*:?\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)/i
   )
   if (!match) {
     return normalized
@@ -951,28 +958,16 @@ function parseWindowInfoFromLine(line: string | null | undefined): WindowLevelIn
     return null
   }
   const match = normalized.match(
-    /(?:WW|W|窗宽)\s*:?\s*(-?\d+(?:\.\d+)?)\s*(?:\/|\s+|，|,)*\s*(?:WL|L|窗位)\s*:?\s*(-?\d+(?:\.\d+)?)/i
+    /(?:WW|W|窗宽)\s*:?\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(?:\/|\s+|，|,)*\s*(?:WL|L|窗位)\s*:?\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)/i
   )
   if (!match) {
     return null
   }
   const ww = Number(match[1])
   const wl = Number(match[2])
-  return Number.isFinite(ww) && Number.isFinite(wl)
-    ? { ww: Math.max(resolveMinimumWindowWidth(), ww), wl }
+  return Number.isFinite(ww) && ww > 0 && Number.isFinite(wl)
+    ? { ww, wl }
     : null
-}
-
-function normalizeWindowInfo(value: WindowLevelInfo | null | undefined): WindowLevelInfo | null {
-  const ww = Number(value?.ww)
-  const wl = Number(value?.wl)
-  return Number.isFinite(ww) && Number.isFinite(wl)
-    ? { ww: Math.max(resolveMinimumWindowWidth(), ww), wl }
-    : null
-}
-
-function resolveMinimumWindowWidth(): number {
-  return props.activeTab.petInfo ? PET_WINDOW_WIDTH_MIN : CT_WINDOW_WIDTH_MIN
 }
 
 function mergeCornerInfo(base: CornerInfo, extra: CornerInfo | null): CornerInfo {
@@ -1199,6 +1194,8 @@ watch(
 
 watch(
   () => [
+    props.activeTab.currentWindowInfo?.sourceVoiLut,
+    props.activeTab.initialWindowInfo?.sourceVoiLut,
     props.activeTab.currentWindowInfo?.ww,
     props.activeTab.currentWindowInfo?.wl,
     props.activeTab.initialWindowInfo?.ww,
@@ -1243,6 +1240,7 @@ watch(showCornerInfo, (enabled) => {
 watch(
   () => [
     props.activeTab.seriesId,
+    activeWindowInfo.value?.sourceVoiLut,
     localWindowInfo.value?.ww ?? props.activeTab.currentWindowInfo?.ww ?? props.activeTab.initialWindowInfo?.ww,
     localWindowInfo.value?.wl ?? props.activeTab.currentWindowInfo?.wl ?? props.activeTab.initialWindowInfo?.wl,
     props.activeTab.pseudocolorPreset,

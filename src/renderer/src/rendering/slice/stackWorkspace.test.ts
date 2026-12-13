@@ -219,3 +219,22 @@ it('keeps the first leg of a three-point angle as a draft, including its interme
   clearStackWorkspaceMeasurementDraft('stack')
   expect(captureStackWorkspace('stack')?.index).toBe(3)
 })
+
+it('restores the frame VOI LUT from the source and keeps manual windows independent', () => {
+  const h = header()
+  h.metadata.voiLut = { first: 16, values: [8, 77] }
+  const view = install(h)
+  const gray = () => colorAt(view.frame, view.display, 0, 0)[0]
+  expect(gray()).toBe(178)
+  const saved = captureStackWorkspace('stack')!
+  expect(saved.display.windowFunction).toBe('LUT')
+  install(header('other'))
+  expect(applyStackWorkspace('other', saved.index, saved.display)).toBe(false)
+  applyLocalSliceOperation({ viewId: 'stack', opType: 'window', ww: 8, wl: 17 })
+  expect(gray()).toBe(127)
+  const manual = captureStackWorkspace('stack')!
+  expect(applyStackWorkspace('stack', saved.index, saved.display)).toBe(true)
+  expect(gray()).toBe(178)
+  expect(applyStackWorkspace('stack', manual.index, manual.display)).toBe(true)
+  expect(gray()).toBe(127)
+})

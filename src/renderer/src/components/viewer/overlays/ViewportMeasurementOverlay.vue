@@ -14,7 +14,7 @@ import type {
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
 import { allowPerimeterLabel } from '../../../composables/measurements/measurementLabelPreferences'
-import { editedFreeformOutline, getSmoothCurveSegments, isValidMeasurement } from '../../../composables/measurements/measurementGeometry'
+import { editedFreeformOutline, getSmoothCurveSegments, isValidMeasurement, MEASUREMENT_HIT_RADIUS_PX } from '../../../composables/measurements/measurementGeometry'
 import {
   getFinalizedPointSequencePoints,
   isPointSequenceMeasurement,
@@ -446,20 +446,10 @@ function getMeasurementDasharray(measurement: RenderedMeasurement): string {
   return `${dash} ${gap}`
 }
 
-function getHandleRadius(measurement: RenderedMeasurement): number {
-  return measurement.mode === 'committed' ? 3.5 : 4
-}
-
-function getHandleFill(measurement: RenderedMeasurement): string {
-  return measurement.mode === 'committed' ? 'white' : measurementStylePreference.value.editingColor
-}
-
-function shouldRenderHandles(measurement: RenderedMeasurement): boolean {
-  if (props.hideDraftHandles && measurement.mode === 'draft' && measurement.toolType === 'freeform') {
-    return false
-  }
-  return measurement.mode !== 'committed'
-}
+const handleMeasurement = computed(() => {
+  const draft = renderedDraftMeasurement.value
+  return props.hideDraftHandles && draft?.mode === 'draft' && draft.toolType === 'freeform' ? null : draft
+})
 
 function getShapeFill(measurement: RenderedMeasurement): string {
   if (isUnfinishedPointSequence(measurement)) {
@@ -712,18 +702,6 @@ function isKeyValueLabelLine(line: string): boolean {
           />
         </g>
 
-        <template v-if="shouldRenderHandles(measurement)">
-          <circle
-            v-for="(point, index) in measurement.handlePoints"
-            :key="`${measurement.key}-point-${index}`"
-            :cx="point.x"
-            :cy="point.y"
-            :r="getHandleRadius(measurement)"
-            :fill="getHandleFill(measurement)"
-            :stroke="getOuterStroke(measurement)"
-            stroke-width="1.25"
-          />
-        </template>
       </g>
     </svg>
 
@@ -760,9 +738,22 @@ function isKeyValueLabelLine(line: string): boolean {
       </div>
     </MeasurementLabelBox>
 
+    <!-- A movable label may overlap a selected handle after rotating or mirroring the view. -->
+    <svg v-if="handleMeasurement" data-measurement-handles class="pointer-events-none absolute inset-0 z-[13]"
+      width="100%" height="100%" aria-hidden="true">
+      <g :transform="shapeShift?.key === handleMeasurement.key ? shapeShift.transform : undefined">
+        <g v-for="(point, index) in handleMeasurement.handlePoints" :key="index">
+          <circle v-if="handleMeasurement.mode === 'selected' && handleMeasurement.labelMoveToken"
+            class="pointer-events-auto" :cx="point.x" :cy="point.y" :r="MEASUREMENT_HIT_RADIUS_PX" fill="transparent" />
+          <circle data-measurement-handle :cx="point.x" :cy="point.y" r="4"
+            :fill="measurementStylePreference.editingColor" :stroke="draftStrokeOuter" stroke-width="1.25" />
+        </g>
+      </g>
+    </svg>
+
     <div
       v-if="selectedDraftActionStyle"
-      class="pointer-events-auto absolute z-[13] inline-flex items-center gap-1 rounded-xl border border-amber-300/45 bg-[rgba(23,14,7,0.97)] px-1.5 py-1 shadow-[0_18px_34px_rgba(0,0,0,0.42)] backdrop-blur"
+      class="pointer-events-auto absolute z-[14] inline-flex items-center gap-1 rounded-xl border border-amber-300/45 bg-[rgba(23,14,7,0.97)] px-1.5 py-1 shadow-[0_18px_34px_rgba(0,0,0,0.42)] backdrop-blur"
       :class="props.focusState === 'focus' ? 'ring-1 ring-amber-200/24' : ''"
       :style="selectedDraftActionStyle"
       @pointerdown.stop.prevent

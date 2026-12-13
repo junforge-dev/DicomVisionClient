@@ -1,7 +1,9 @@
+import { readFile } from 'node:fs/promises'
+import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
 
 test('numeric measurements survive reopening and export through the visible SR/GSPS controls', async ({ page, isMobile }) => {
-  test.skip(!process.env.VITE_CLIENT_SLICE_RENDERING || isMobile)
+  test.skip(process.env.VITE_CLIENT_SLICE_RENDERING !== '1' || isMobile)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await page.goto('/')
@@ -45,8 +47,53 @@ test('numeric measurements survive reopening and export through the visible SR/G
     expect(result.request().postDataJSON().clientSnapshot.measurements).toEqual(before)
     const file = await download
     expect(await file.failure()).toBeNull()
-    await file.saveAs(`test-results/${format.replaceAll(' ', '-')}-numeric.dcm`)
+    await file.saveAs(test.info().outputPath(`${format.replaceAll(' ', '-')}-numeric.dcm`))
   }
   expect(errors).toEqual([])
-  await page.screenshot({ path: 'test-results/numeric-measurement-export.png' })
+  await page.screenshot({ path: test.info().outputPath('numeric-measurement-export.png') })
+})
+
+test('a replacement file with identical UIDs and geometry cannot inherit or export previous measurements', async ({ page, isMobile }) => {
+  test.skip(process.env.VITE_CLIENT_SLICE_RENDERING !== '1' || isMobile)
+  const original = await readFile(fixturePath('e2e-water-series', 'IM0001.dcm'))
+  const replacement = Buffer.from(original)
+  // The synthetic 16-bit uncompressed PixelData is the last element in this fixture.
+  replacement.fill(0, replacement.length - 128 * 144 * 2)
+  const canvas = page.locator('canvas.viewer-numeric-slice')
+  const labels = page.locator('[data-measurement-label]')
+  async function open(buffer: Buffer, firstLaunch = false) {
+    await page.goto('/')
+    if (firstLaunch) await page.getByRole('button', { name: /简体中文/ }).click()
+    await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
+    const pick = page.waitForEvent('filechooser')
+    await page.getByRole('button', { name: /^上传文件 / }).click()
+    await (await pick).setFiles({ name: 'sample.dcm', mimeType: 'application/dicom', buffer })
+    await page.locator('.series-list-card > button').first().dblclick()
+    await expect(canvas).toBeVisible()
+    return canvas.evaluate(async (element: HTMLCanvasElement) => {
+      const { getSliceViewport } = await import('/src/rendering/slice/runtime.ts')
+      const { captureNumericExport } = await import('/src/rendering/slice/export.ts')
+      const id = element.dataset.viewId!
+      const frame = getSliceViewport(id)!.frame
+      return { key: frame.header.metadata.sourceInstanceContentKey, sop: frame.header.metadata.sourceSopInstanceUid,
+        count: captureNumericExport(id, 'dicom-sr')!.measurements.length }
+    })
+  }
+  const before = await open(original, true)
+  await page.getByTitle('测量 选项', { exact: true }).click()
+  await page.getByText('线段', { exact: true }).click()
+  const box = (await canvas.boundingBox())!
+  await page.mouse.move(box.x + box.width * .4, box.y + box.height * .5)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width * .6, box.y + box.height * .5, { steps: 5 })
+  await page.mouse.up()
+  await expect(labels).toHaveCount(1)
+  const after = await open(replacement)
+  expect(after.sop).toBe(before.sop)
+  expect(after.key).not.toBe(before.key)
+  expect(after.count).toBe(0)
+  await expect(labels).toHaveCount(0)
+  await page.screenshot({ path: test.info().outputPath('replacement.png') })
+  expect(await open(original)).toEqual({ ...before, count: 1 })
+  await expect(labels).toHaveCount(1)
 })

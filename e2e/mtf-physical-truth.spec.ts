@@ -1,3 +1,4 @@
+import { fixturePath } from './support/fixturePath'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -84,8 +85,8 @@ for (const [sample, file, cx, cy] of [
     if (process.env.VOXPLANE_SOURCE) {
       const server = resolve('../DicomVisionServer')
       const reference = JSON.parse(execFileSync(resolve(server,'.venv/bin/python'), [
-        resolve('docs/voxplane-point-mtf-probe.py'), process.env.VOXPLANE_SOURCE,
-        '--dicom', file!, '--corners-json', JSON.stringify([first,last])
+        resolve('e2e/support/voxplane_qa_probe.py'), process.env.VOXPLANE_SOURCE,
+        'bead', file!, JSON.stringify([first,last])
       ], {cwd:server, env:{...process.env,PYTHONPATH:'.'}, encoding:'utf8'}))
       expect(data.metrics.sampleCount).toBe(reference.sampleCount)
       weightedReference=reference.weighted
@@ -184,7 +185,7 @@ test('point MTF on a CT bead preserves both source-axis frequencies', async ({pa
   await page.getByRole('button',{name:'上传 DICOM',exact:true}).click()
   const chooser = page.waitForEvent('filechooser')
   await page.getByRole('button',{name:/上传文件夹/}).click()
-  await (await chooser).setFiles(resolve('test-results/e2e-mtf-series'))
+  await (await chooser).setFiles(fixturePath('e2e-mtf-series'))
   await page.locator('.series-list-card > button').first().dblclick()
   const image = page.locator(process.env.VITE_CLIENT_SLICE_RENDERING === '1'
     ? 'canvas.viewer-numeric-slice:visible' : 'img.viewer-image:visible').first()
@@ -292,7 +293,7 @@ test('touch-created MTF is bound to the acquired source frame', async ({page, is
   await page.goto('/m')
   const chooser = page.waitForEvent('filechooser')
   await page.getByTestId('mobile-load-local').tap()
-  await (await chooser).setFiles(resolve('test-results/e2e-mtf-series'))
+  await (await chooser).setFiles(fixturePath('e2e-mtf-series'))
   const image = page.locator(process.env.VITE_CLIENT_SLICE_RENDERING === '1'
     ? 'canvas.viewer-numeric-slice:visible' : 'img.viewer-image:visible').first()
   await expect(image).toBeVisible()

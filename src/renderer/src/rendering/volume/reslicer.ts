@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha2'
+import { bytesToHex } from '@noble/hashes/utils'
 import type { Matrix4, Point3, SliceFrame } from '../slice/protocol'
 import type { VolumeData } from './protocol'
 
@@ -117,6 +119,10 @@ export function buildPlaneMatrices(pose: ObliquePlanePose): { pixelToPatient: Ma
   return { pixelToPatient, patientToPixel: invertMatrix4(pixelToPatient) }
 }
 
+function lerp(a: number, b: number, fraction: number): number {
+  return a * (1 - fraction) + b * fraction
+}
+
 function sampleTrilinear(
   voxels: Float32Array,
   nz: number,
@@ -126,9 +132,13 @@ function sampleTrilinear(
   j: number,
   i: number
 ): number {
-  if (k < 0 || k > nz - 1 || j < 0 || j > ny - 1 || i < 0 || i > nx - 1) {
-    return Number.NaN
-  }
+  // Isotome tolerates voxel-index roundoff at the bounds.
+  const epsilon = 1e-6
+  if (k < -epsilon || k > nz - 1 + epsilon || j < -epsilon || j > ny - 1 + epsilon ||
+      i < -epsilon || i > nx - 1 + epsilon) return Number.NaN
+  k = Math.min(nz - 1, Math.max(0, k))
+  j = Math.min(ny - 1, Math.max(0, j))
+  i = Math.min(nx - 1, Math.max(0, i))
   const k0 = Math.floor(k)
   const j0 = Math.floor(j)
   const i0 = Math.floor(i)
@@ -138,30 +148,15 @@ function sampleTrilinear(
   const fk = k - k0
   const fj = j - j0
   const fi = i - i0
-  const strideY = nx
-  const strideZ = ny * nx
-
-  let acc = 0
-  let weightSum = 0
-  const corners: readonly [number, number, number, number][] = [
-    [k0, j0, i0, (1 - fk) * (1 - fj) * (1 - fi)],
-    [k0, j0, i1, (1 - fk) * (1 - fj) * fi],
-    [k0, j1, i0, (1 - fk) * fj * (1 - fi)],
-    [k0, j1, i1, (1 - fk) * fj * fi],
-    [k1, j0, i0, fk * (1 - fj) * (1 - fi)],
-    [k1, j0, i1, fk * (1 - fj) * fi],
-    [k1, j1, i0, fk * fj * (1 - fi)],
-    [k1, j1, i1, fk * fj * fi]
-  ]
-  for (const [ck, cj, ci, w] of corners) {
-    if (w <= 0) continue
-    const sample = voxels[ck * strideZ + cj * strideY + ci]
-    if (Number.isFinite(sample)) {
-      acc += sample * w
-      weightSum += w
-    }
-  }
-  return weightSum > 1e-6 ? acc / weightSum : Number.NaN
+  // Match quantitative MPR: all eight neighbors participate, including
+  // zero-weight ones. IEEE arithmetic preserves a missing source neighborhood.
+  const first = (k0 * ny + j0) * nx
+  const nextRow = (j1 - j0) * nx
+  const nextSlice = (k1 - k0) * ny * nx
+  const alongColumn = (row: number) => lerp(voxels[row + i0], voxels[row + i1], fi)
+  const low = lerp(alongColumn(first), alongColumn(first + nextRow), fj)
+  const high = lerp(alongColumn(first + nextSlice), alongColumn(first + nextSlice + nextRow), fj)
+  return lerp(low, high, fk)
 }
 
 export function resliceVolumePlane(volume: VolumeData, pose: ObliquePlanePose, meta: ResliceMeta): SliceFrame {
@@ -211,23 +206,11 @@ export function resliceVolumePlane(volume: VolumeData, pose: ObliquePlanePose, m
     }
   }
 
-  const frameId = `hv:${meta.viewId}:${volume.header.dataVersion}:${pose.width}x${pose.height}`
+  const frameId = bytesToHex(sha256(JSON.stringify([
+    'hybrid-volume-v1', volume.header.seriesId, volume.header.dataVersion, volume.header.lodStrideKji,
+    volume.header.shapeKji, volume.header.kjiToPatient, pixelToPatient, pose.width, pose.height, mode, offsets
+  ])))
   return {
-    protocol: 'slice-v1',
-    viewId: meta.viewId,
-    requestId: meta.requestId ?? '',
-    generation: meta.generation ?? 0,
-    frameId,
-    dataVersion: volume.header.dataVersion,
-    byteOrder: 'little',
-    geometry: {
-      width: pose.width,
-      height: pose.height,
-      pixelToPatient,
-      patientToPixel,
-      spacing: [pose.spacingColMm, pose.spacingRowMm],
-      frameOfReferenceUid: volume.header.frameOfReferenceUid
-    },
     layers: [
       {
         descriptor: {
@@ -281,8 +264,8 @@ export function resliceVolumePlane(volume: VolumeData, pose: ObliquePlanePose, m
         color: {
           pseudocolorPreset: meta.pseudocolorPreset ?? 'bw'
         },
-        quantitativeFullResRequired: volume.header.quantitativeFullResRequired
-      } as Record<string, unknown>
+        quantitativeFullResRequired: volume.header.quantitativeFullResRequired || volume.header.lodStrideKji.some(stride => stride > 1)
+      }
     }
-  } as unknown as SliceFrame
+  }
 }

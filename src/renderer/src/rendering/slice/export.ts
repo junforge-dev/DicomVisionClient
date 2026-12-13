@@ -43,9 +43,12 @@ export function captureNumericExport(viewId: string, format: string, annotations
     expectedMprRevision: header.metadata.mprRevision ?? undefined,
     ...outputGeometry(Math.max(1, Math.round(view.width)), Math.max(1, Math.round(view.height))),
     measurements: numericExportMeasurements(view),
-    annotations: annotations.map(item => ({ annotationId: item.annotationId, toolType: item.toolType,
-      text: item.text, color: item.color, size: item.size,
-      pixelPoints: item.points.map((point): [number, number] => [...project2(screenToPixel, [point.x * view.width, point.y * view.height])]) })),
+    annotations: [
+      ...(header.metadata.presentationAnnotations ?? []),
+      ...annotations.map(item => ({ annotationId: item.annotationId, toolType: item.toolType,
+        text: item.text, color: item.color, size: item.size,
+        pixelPoints: item.points.map((point): [number, number] => [...project2(screenToPixel, [point.x * view.width, point.y * view.height])]) })),
+    ],
     display: { ...display, transform: { ...display.transform, pan: [...display.transform.pan] satisfies [number, number] } }
   }
   if (format === 'dicom-sr' || format === 'dicom-gsps') return snapshot

@@ -1,7 +1,7 @@
 {
   "name": "dicom-vision",
   "productName": "DicomVision",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "release": {
     "prerelease": true,
     "numericSlices": true
@@ -148,5 +148,8 @@
     "vue-tsc": "^2.1.10",
     "vuetify": "^4.0.4",
     "xstate": "^5.30.0"
+  },
+  "dependencies": {
+    "@noble/hashes": "1.8.0"
   }
 }

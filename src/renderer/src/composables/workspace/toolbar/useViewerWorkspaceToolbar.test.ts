@@ -1844,19 +1844,19 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.emitTriggerViewAction.mockClear()
     harness.toolbar.selectToolOption(windowTool, 'window:reset', { keepMenuOpen: true })
 
-    expect(harness.emitTriggerViewAction).toHaveBeenCalledWith({ action: 'windowPreset', value: '350|30' })
+    expect(harness.emitTriggerViewAction).toHaveBeenCalledWith({ action: 'windowPreset', value: '350|30', restoreSourceWindow: true })
     expect(harness.toolbar.stackToolSelections.value.window).toBe('350|30')
     harness.wrapper.unmount()
   })
 
-  it('resets montage window to the stored initial window instead of silently no-oping', async () => {
+  it.each([true, false])('resets montage to the stored initial VOI (LUT=%s)', async (sourceVoiLut) => {
     const harness = mountToolbarHarness({
       ...create3dTab(),
       key: 'series-1::montage',
       title: 'Series 1 / Montage',
       viewType: 'Montage',
       viewId: 'montage-driver',
-      initialWindowInfo: { ww: 400, wl: 40 },
+      initialWindowInfo: { ww: 400, wl: 40, sourceVoiLut },
       currentWindowInfo: { ww: 80, wl: 40 },
       montageSliceCount: 24,
       montageSelectedSliceIndex: 0
@@ -1867,7 +1867,9 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.emitTriggerViewAction.mockClear()
     harness.toolbar.selectToolOption(windowTool, 'window:reset', { keepMenuOpen: true })
 
-    expect(harness.emitTriggerViewAction).toHaveBeenCalledWith({ action: 'windowPreset', value: '400|40' })
+    expect(harness.emitTriggerViewAction).toHaveBeenCalledWith({
+      action: 'windowPreset', value: '400|40', ...(sourceVoiLut ? { restoreSourceWindow: true } : {})
+    })
     expect(harness.toolbar.stackToolSelections.value.window).toBe('400|40')
     harness.wrapper.unmount()
   })

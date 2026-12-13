@@ -10,6 +10,18 @@ const source = { workspace_id: 'w', series_id: 'ct', phase_id: '0', data_revisio
 const descriptor: LocalAiTargetResponse = { eligible: true, reason: null, source_key: source, collection_revision: 2, submission_epoch: 'epoch-1' }
 const ready: LocalAiJobResponse = { id: 'j', workspace_id: 'w', source_key: source, state: 'ready', stage: 'ready', error: null, result_summary: { organs: ['liver'], empty_organs: [] }, expires_at: 9999999999, cleanup_state: 'clear' }
 function deferred<T>() { let resolve!: (v: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
+it('requires a new job when the same source images are registered again', async () => {
+  const { ai, api, target } = setup()
+  api.start.mockResolvedValue(ready)
+  await ai.refresh()
+  await ai.start()
+  expect(ai.canApply.value).toBe(true)
+  Object.assign(target.value!, { registration: 1 })
+  await ai.refresh()
+  expect(ai.canApply.value).toBe(false)
+  await ai.applyReady()
+  expect(api.apply).not.toHaveBeenCalled()
+})
 const scopes: ReturnType<typeof effectScope>[] = []
 function setup(enabled = true, matchesReportFrame?: (source: typeof descriptor.source_key, target: LocalAiTarget) => boolean | null) {
   setCtAiEnabled(enabled)
@@ -355,6 +367,41 @@ describe('renal queue adapter', () => {
     settled=true
     await vi.advanceTimersByTimeAsync(4000)
     expect(status).toHaveBeenCalledTimes(3); expect(ai.canQueueRenal.value).toBe(true)
+  })
+  it.each([true, false])('prepares the reopened dialog after an acknowledged withdrawal (already settled: %s)', async alreadySettled => {
+    vi.useFakeTimers()
+    const { ai, api } = setup()
+    api.target.mockResolvedValue({ ...descriptor, withdrawal_idle: true })
+    const acknowledgement = deferred<LocalAiJobResponse>()
+    api.start.mockReturnValueOnce(acknowledgement.promise)
+    let settled = false
+    const withdrawReceipt = vi.fn(async (command: LocalAiStartRequest) => ({
+      submission_id: command.submission_id!, job_id: ready.id, settled
+    }))
+    Object.assign(api, { withdrawReceipt })
+    await ai.refresh()
+    const starting = ai.start()
+    setCtAiEnabled(false)
+    acknowledgement.resolve({ ...ready, state: 'running' })
+    await starting
+    settled = alreadySettled
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(withdrawReceipt).toHaveBeenCalledTimes(1)
+    expect(api.capabilities).toHaveBeenCalledTimes(1)
+
+    setCtAiEnabled(true)
+    await ai.refresh()
+    if (!alreadySettled) {
+      expect(ai.canStart.value).toBe(false)
+      settled = true
+      await vi.advanceTimersByTimeAsync(1000)
+    }
+    await vi.advanceTimersByTimeAsync(0)
+    expect(ai.canStart.value).toBe(true)
+    expect(withdrawReceipt.mock.calls).toEqual(Array(alreadySettled ? 2 : 3).fill(api.start.mock.calls[0]))
+    expect(api.start).toHaveBeenCalledTimes(1)
+    expect(api.get).not.toHaveBeenCalled()
+    expect(ai.job.value).toBeNull()
   })
   it('does not replay Start after a grant change; only a fenced idle workspace can release a stranded receipt', async () => {
     vi.useFakeTimers()

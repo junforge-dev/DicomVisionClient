@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { ViewerTabItem } from '../../../types/viewer'
 import { createUniformLayoutTemplate } from './viewerLayoutTemplates'
 import {
@@ -32,6 +32,14 @@ function createTab(overrides: Partial<ViewerTabItem>): ViewerTabItem {
 }
 
 describe('viewerLayoutSlotSeeds', () => {
+  it('only clones previews that the selected layout will own', async () => {
+    const clone = vi.fn(cloneImageSrc)
+    const mpr = createTab({ viewType: 'MPR', viewportImages: { 'mpr-ax': 'blob:ax', 'mpr-cor': 'blob:cor', 'mpr-sag': 'blob:sag' } })
+    const slots = await createSeededLayoutSlots(createUniformLayoutTemplate(1, 1), mpr, clone, 'mpr-sag')
+    expect(slots.map(slot => slot.imageSrc)).toEqual(['copy:blob:sag'])
+    expect(clone.mock.calls).toEqual([['blob:sag']])
+  })
+
   it('keeps slot geometry while seeding the current Stack view into the first slot', async () => {
     const template = createUniformLayoutTemplate(2, 2)
     const slots = await createSeededLayoutSlots(template, createTab({}), cloneImageSrc)
