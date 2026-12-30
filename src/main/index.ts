@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron'
 import type { IpcMainInvokeEvent, OpenDialogOptions } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
-import { checkPackagedReader } from './startupCheck'
+import { checkPackagedReader, readerLaunchMode } from './startupCheck'
 import { externalOrigin, isBackendReady, waitForOwnedBackend } from './backendReadiness'
 import { APP_BACKEND_CONFIG, DESKTOP_DEV_BACKEND_ORIGIN, DESKTOP_STARTUP_TIMEOUT_MS, buildHttpOrigin } from '../shared/appConfig'
 import { LOCAL_AI_IPC, type ManagedTool } from '../shared/localAi'
@@ -56,15 +56,20 @@ let managedInstall: { tool: ManagedTool; owner: Electron.WebContents; controller
 let shuttingDown = false
 let shutdownComplete = false
 
+const launchMode = readerLaunchMode(
+  process.platform === 'darwin' && app.isPackaged, process.argv, process.env,
+  app.commandLine.getSwitchValue('user-data-dir')
+)
+if (launchMode === 'reject') {
+  console.error('Incomplete isolated startup check')
+  process.exit(2)
+}
+const verifyStartup = launchMode === 'verify'
 const configuredUserDataDir = process.env.DICOM_VISION_USER_DATA_DIR?.trim()
 if (configuredUserDataDir) {
   mkdirSync(configuredUserDataDir, { recursive: true })
   app.setPath('userData', configuredUserDataDir)
 }
-
-// The package verifier supplies a private profile and requests a hidden first run.
-const verifyStartup = process.platform === 'darwin' && app.isPackaged && !!configuredUserDataDir &&
-  process.env.DICOM_VISION_DESKTOP_SMOKE === '1' && process.argv.includes('--smoke-test')
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 if (!hasSingleInstanceLock) {

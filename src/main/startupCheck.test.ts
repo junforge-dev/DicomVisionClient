@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from 'vitest'
-import { checkPackagedReader } from './startupCheck'
+import { resolve } from 'node:path'
+import { checkPackagedReader, readerLaunchMode } from './startupCheck'
 
 afterEach(() => { vi.useRealTimers() })
 
@@ -66,4 +67,31 @@ it('stops promptly on a terminal backend error', async () => {
   await vi.advanceTimersByTimeAsync(300)
   expect(ui.finish.mock.calls).toEqual([[false]])
   expect(ui.renderer).not.toHaveBeenCalled()
+})
+
+const root = resolve('isolated-profile')
+const smoke = {
+  DICOM_VISION_DESKTOP_SMOKE: '1', DICOM_VISION_USER_DATA_DIR: root,
+  HOME: root, CFFIXED_USER_HOME: root
+}
+
+it('keeps normal startup and private desktop profiles independent of the Mac verifier', () => {
+  expect(readerLaunchMode(true, [], {}, '')).toBe('normal')
+  expect(readerLaunchMode(false, ['example.dcm'], { DICOM_VISION_USER_DATA_DIR: root }, root)).toBe('normal')
+  expect(readerLaunchMode(true, [], { DICOM_VISION_USER_DATA_DIR: root }, '')).toBe('normal')
+})
+
+it('only accepts a packaged Mac check with the same private home and browser profile', () => {
+  expect(readerLaunchMode(true, ['--smoke-test'], smoke, root)).toBe('verify')
+  expect(readerLaunchMode(false, ['--smoke-test'], smoke, root)).toBe('reject')
+  expect(readerLaunchMode(true, [], smoke, root)).toBe('reject')
+  expect(readerLaunchMode(true, ['--smoke-test'], {}, '')).toBe('reject')
+  expect(readerLaunchMode(true, ['--smoke-test'], smoke, '')).toBe('reject')
+  expect(readerLaunchMode(true, ['--smoke-test'], smoke, root + '-other')).toBe('reject')
+  for (const key of Object.keys(smoke)) {
+    const partial = { ...smoke, [key]: undefined }
+    expect(readerLaunchMode(true, ['--smoke-test'], partial, root)).toBe('reject')
+  }
+  const relative = { ...smoke, DICOM_VISION_USER_DATA_DIR: '.', HOME: '.', CFFIXED_USER_HOME: '.' }
+  expect(readerLaunchMode(true, ['--smoke-test'], relative, '.')).toBe('reject')
 })
