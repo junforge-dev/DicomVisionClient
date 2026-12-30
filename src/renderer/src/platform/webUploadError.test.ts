@@ -17,3 +17,32 @@ it.each([
   expect(webUploadError(error, false)).toContain(en)
   expect(webUploadError(error, true) + webUploadError(error, false)).not.toContain('private-')
 })
+
+const legacyRetentionConflict = 'The retained selection changed. Refresh before uploading.'
+
+it.each([legacyRetentionConflict, { code: 'retained-selection-changed', path: 'private-file.dcm' }])(
+  'explains how to reselect a full series after a retention conflict (%#)', detail => {
+    const error = { response: { status: 409, data: { detail } } }
+    const zh = webUploadError(error, true)
+    const en = webUploadError(error, false)
+    expect(zh).toContain('全部原片')
+    expect(zh).toContain('取消勾选“重复文件保留已载入的完整序列”')
+    expect(en).toContain('all files')
+    expect(en).toContain('uncheck “Keep loaded series intact for duplicate files”')
+    expect(zh + en).not.toMatch(/private-|Refresh before uploading/)
+  }
+)
+
+it.each([
+  [409, legacyRetentionConflict + ' private-file.dcm'],
+  [409, 'The retained selection changed.'],
+  [409, { code: 'upload-source-conflict' }],
+  [409, { code: 'retained-selection-changed-extra' }],
+  [422, legacyRetentionConflict],
+  [403, { code: 'retained-selection-changed' }]
+] as const)('keeps the generic safe message for unrelated conflicts (%#)', (status, detail) => {
+  for (const zh of [true, false]) {
+    expect(webUploadError({ response: { status, data: { detail } } }, zh))
+      .toBe(webUploadError({ response: { status } }, zh))
+  }
+})

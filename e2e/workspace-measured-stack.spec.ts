@@ -34,7 +34,9 @@ async function preview(p: Page) {
 
 async function atFrame(p: Page, frame: number) {
   await expect(slider(p)).toHaveValue(String(frame))
-  await expect(p.locator('.viewer-corner-line:visible').filter({ hasText: /^Im:/ })).toHaveText(`Im: ${frame}/7`)
+  const corners = p.locator('.viewer-corner-line:visible')
+  await expect(corners.filter({ hasText: /^Im:/ })).toHaveText(`Im: ${frame}/7`)
+  await expect(corners).toContainText(['Workspace phantom 2', 'Se: 2', 'Synthetic^Truth', 'SYNTHETIC-TRUTH', '2.5mm'])
 }
 
 async function navigate(p: Page, frame: number) {

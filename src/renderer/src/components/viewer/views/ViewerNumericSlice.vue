@@ -39,6 +39,7 @@ const failureFrame = shallowRef<SliceHeader | null>(null)
 // the lower scale bar visible. Split panes use their own size.
 const shortLandscape = ref(false)
 const downloadTimedOut = ref(false)
+const sourceChanged = ref(false)
 const failedAt = computed(() => {
   const shown = displayedStack.value
   const index = shown?.metadata.slice_info?.current
@@ -114,6 +115,7 @@ const stopErrors = subscribeSliceErrors(({ viewId, reason }) => {
   if (!view || !sameStack(shown, view.frame.header) || view.requestedIndex == null ||
       view.requestedIndex !== view.frame.header.metadata.slice_info?.current) return
   clearFailureNotice()
+  sourceChanged.value = reason === 'source-changed'
   downloadTimedOut.value = reason === 'download-timeout'
   failureFrame.value = view.frame.header
   failureTimer = setTimeout(clearFailureNotice, 6000)
@@ -210,5 +212,6 @@ onBeforeUnmount(() => {
              notice ? 'viewer-slice-position' : downloadTimedOut ? 'viewer-slice-timeout' : 'viewer-slice-failure']"
     class="pointer-events-none absolute left-1/2 z-[4] w-max max-w-[calc(100%-1rem)] -translate-x-1/2 rounded-lg border border-[var(--theme-border-soft)] bg-[var(--theme-surface-panel-solid)] px-3 py-1 text-center text-xs font-medium tabular-nums text-[var(--theme-text-primary)]"
   >{{ notice ? viewerCopy.loadingSlice(notice.target, notice.total, notice.current)
+              : sourceChanged ? viewerCopy.sliceSourceChanged(failedAt!)
               : downloadTimedOut ? viewerCopy.sliceDownloadTimeout(failedAt!) : viewerCopy.sliceLoadFailed(failedAt!) }}</span>
 </template>

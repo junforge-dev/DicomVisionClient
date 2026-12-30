@@ -1,5 +1,6 @@
-import type { DicomTagsResponse, OperationAcceptedResponse, ViewCreateResponse, ViewSize } from '@shared/generated/backendApi'
+import type { CornerInfoResponse, DicomTagsResponse, OperationAcceptedResponse, ViewCreateResponse, ViewSize } from '@shared/generated/backendApi'
 import isEqual from 'lodash/isEqual'
+import { isVolumeDataVersion } from '../../../rendering/presentedExportFrame'
 import { decodeHttpSlice, type SliceHeader } from '../../../rendering/slice/protocol'
 import { captureStackMeasurements, prepareStackMeasurementMerge } from '../../../rendering/slice/stackWorkspaceMeasurements'
 import {
@@ -10,7 +11,7 @@ import { workspaceHeaders } from '../../../services/workspaceIdentity'
 import { randomUuid } from '../../../utils/randomUuid'
 import type { FolderSeriesItem, ViewerTabItem } from '../../../types/viewer'
 import { isPetSeries } from '../views/seriesViewSupport'
-import { createTab, normalizeCornerInfo, normalizeOrientationInfo, normalizeScaleBarInfo } from '../views/viewerWorkspaceTabs'
+import { createTab, mergeCornerInfo, normalizeCornerInfo, normalizeOrientationInfo, normalizeScaleBarInfo } from '../views/viewerWorkspaceTabs'
 
 interface Owner { origin: string; workspace: string }
 interface Options {
@@ -75,7 +76,7 @@ async function post(owner: Owner, path: string, body: unknown, signal?: AbortSig
     method: 'POST', headers: { 'Content-Type': 'application/json', ...workspaceHeaders(owner.workspace, owner.origin) },
     body: JSON.stringify(body), signal, redirect: 'error'
   })
-  check(response.ok, 'workspace-unavailable')
+  check(response.ok, response.status === 409 ? 'workspace-changed' : 'workspace-unavailable')
   return response
 }
 
@@ -188,10 +189,11 @@ export function createStackWorkspaceStaging(options: Options) {
 
   async function stageStack(series: FolderSeriesItem, entry: StackWorkspaceEntry, signal: AbortSignal) {
     const issued = revision
+    const registered = series.dataVersion
     const owner = { ...options.owner() }
     const current = () => {
       check(issued === revision && !signal.aborted && options.enabled() && sameOwner(owner, options.owner()) && !options.tabs().length &&
-        options.series().includes(series))
+        options.series().includes(series) && series.dataVersion === registered)
     }
     current()
     check(options.enabled() && series.isImageSeries !== false && Number.isSafeInteger(entry.index) &&
@@ -225,7 +227,9 @@ export function createStackWorkspaceStaging(options: Options) {
     let abandoned = false
     let timeout: ReturnType<typeof setTimeout> | undefined
     const allocation = (async () => {
-      const created: ViewCreateResponse = await (await post(owner, 'view/create', { seriesId: series.seriesId, viewType: type })).json()
+      const created: ViewCreateResponse = await (await post(owner, 'view/create', {
+        seriesId: series.seriesId, viewType: type, ...(registered && { expectedDataVersion: registered })
+      })).json()
       check(issued === revision)
       const id = created.viewId
       check(typeof id === 'string' && id.trim() && !owners.has(id) && !disposers.has(id) && !getSliceViewport(id) &&
@@ -284,6 +288,20 @@ export function createStackWorkspaceStaging(options: Options) {
       }
       const { frame, packet } = await sample(entry.index, sop), h = frame.header
       current()
+      // The frame only contains per-slice labels. Keep the series metadata
+      // private until the whole document has passed its final source check.
+      const response = await post(owner, 'dicom/cornerInfo', { seriesId: series.seriesId }, signal)
+      current()
+      const version = response.headers.get('X-DicomVision-Data-Version')
+      // Older servers provide neither a registered version nor the header.
+      if (registered !== undefined || version !== null) {
+        check(isVolumeDataVersion(version) && version === h.dataVersion &&
+          (registered === undefined || registered === version))
+      }
+      const payload: CornerInfoResponse = await response.json()
+      current()
+      check(payload?.cornerInfo && typeof payload.cornerInfo === 'object' && !Array.isArray(payload.cornerInfo), 'workspace-unavailable')
+      const seriesCornerInfo = normalizeCornerInfo(payload.cornerInfo)
       const headers = new Map([[entry.index, h]])
       for (const index of indices) {
         if (headers.has(index)) continue
@@ -324,7 +342,7 @@ export function createStackWorkspaceStaging(options: Options) {
       const updatePresentation = () => {
         const p = slicePresentation(view)
         check((merge || !p.measurements?.length) && !p.annotations?.length, 'workspace-unavailable')
-        Object.assign(tab, { petInfo: p.petInfo ?? null, cornerInfo: normalizeCornerInfo(p.cornerInfo),
+        Object.assign(tab, { petInfo: p.petInfo ?? null, cornerInfo: mergeCornerInfo(seriesCornerInfo, normalizeCornerInfo(p.cornerInfo)),
           orientation: normalizeOrientationInfo(p.orientation), scaleBar: normalizeScaleBarInfo(p.scaleBar),
           mtfPlane: p.mtfPlane, ...(merge && { measurements: p.measurements }) })
       }
@@ -348,7 +366,7 @@ export function createStackWorkspaceStaging(options: Options) {
           tab.measurements = undefined
         }
       }
-      return { tab, dispose, ...(edits && { edits }) }
+      return { tab, seriesCornerInfo, dispose, ...(edits && { edits }) }
     } catch (error) {
       await dispose()
       throw error

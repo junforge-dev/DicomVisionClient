@@ -1500,6 +1500,22 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     await vi.waitFor(() => expect(closed.sort()).toEqual(['staged-0', 'staged-2', 'staged-3']))
   })
 
+  it('gives reload instructions for a changed fusion source and retires partial panes', async () => {
+    const { views, jobs, closed, message, onBackgroundRenderError, expectOriginal } = startPendingFusion()
+    const opening = views.openPetCtFusion('ct', 'pet')
+    await vi.waitFor(() => expect(jobs).toHaveLength(4))
+    jobs[0]()
+    jobs[1]({ response: { status: 409, data: { detail: { code: 'source-changed', path: 'private-test-source' } } } })
+    jobs[2]()
+    jobs[3]()
+    await opening
+    expectOriginal()
+    expect(message.value).toMatch(/reload|重新加载/i)
+    expect(message.value).not.toContain('private-test-source')
+    expect(onBackgroundRenderError).toHaveBeenCalledWith(message.value, ['ct', 'pet'])
+    await vi.waitFor(() => expect(closed.sort()).toEqual(['staged-0', 'staged-2', 'staged-3']))
+  })
+
   it.each(['switch back', 'replace source', 'dismiss sheet', 'close request'])(
     'does not activate or leak an accepted pair after %s', async action => {
       const { views, jobs, closed, seriesList, onBackgroundRenderError, expectOriginal } = startPendingFusion()
@@ -1568,8 +1584,26 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     }
   })
 
+  it('reports a source conflict while creating the comparison and releases its healthy peer', async () => {
+    const ct = createSeriesItem('ct'), pt = { ...createSeriesItem('pt'), modality: 'PT' }
+    const { views, onBackgroundRenderError } = createLifecycleHarness([], '', [ct, pt])
+    const closed: string[] = []
+    postApiMock.mockImplementation(async (name, payload) => {
+      if (name === 'CreateViewApiV1ViewCreatePost') {
+        if (payload.seriesId === 'ct') throw { response: { status: 409, data: { detail: { code: 'source-changed' } } } }
+        return { viewId: 'healthy' }
+      }
+      if (name === 'CloseViewApiV1ViewClosePost') closed.push(payload.viewId)
+      return {}
+    })
+    await views.openSeriesCompare('ct', 'pt')
+    await vi.waitFor(() => expect(closed).toEqual(['healthy']))
+    expect(onBackgroundRenderError).toHaveBeenCalledWith(expect.stringMatching(/reload|重新加载/i), ['ct', 'pt'])
+  })
+
   it.each(['CompareStack', 'PETCTFusion'] as const)('retires the other %s panes after partial creation', async mode => {
-    const ct = createSeriesItem(), pet = { ...createSeriesItem('pet'), modality: 'PT' }
+    const ct = { ...createSeriesItem(), dataVersion: 'volume::' + 'a'.repeat(64) }
+    const pet = { ...createSeriesItem('pet'), modality: 'PT', dataVersion: 'volume::' + 'b'.repeat(64) }
     const { views, viewerTabs } = createLifecycleHarness([], '', [ct, pet])
     const created: string[] = [], closed: string[] = []
     postApiMock.mockImplementation(async (name, payload) => {
@@ -1584,6 +1618,12 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     })
     if (mode === 'CompareStack') await views.openSeriesCompare(ct.seriesId, pet.seriesId)
     else await views.openPetCtFusion(ct.seriesId, pet.seriesId)
+    const requests = postApiMock.mock.calls.filter(([operation]) => operation === 'CreateViewApiV1ViewCreatePost')
+    expect(requests).toHaveLength(mode === 'CompareStack' ? 2 : 4)
+    for (const [, request] of requests) {
+      expect(request.expectedDataVersion).toBe(request.seriesId === ct.seriesId ? ct.dataVersion : pet.dataVersion)
+      expect(request.expectedSecondaryDataVersion).toBe(mode === 'CompareStack' ? undefined : pet.dataVersion)
+    }
     expect(created).toHaveLength(mode === 'CompareStack' ? 1 : 3)
     await vi.waitFor(() => expect(closed.sort()).toEqual(created.sort()))
     expect(viewerTabs.value).toEqual([])

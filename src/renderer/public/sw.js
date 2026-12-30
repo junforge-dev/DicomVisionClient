@@ -46,6 +46,20 @@ function offlinePage() {
   })
 }
 
+// Some browsers reuse a cacheable navigation response before the next fetch
+// event. The request's cache mode alone cannot keep that response private.
+function privateEntry(response) {
+  if (!response.ok || response.redirected || !response.body) return response
+  const headers = new Headers(response.headers)
+  headers.set('Cache-Control', 'private, no-store')
+  // Fetch already decoded the body handed to this response.
+  headers.delete('Content-Encoding')
+  headers.delete('Content-Length')
+  return new Response(response.body, {
+    headers, status: response.status, statusText: response.statusText
+  })
+}
+
 // Never persist pages, patient data, or query strings. Static assets keep the
 // server's normal HTTP caching policy. Only a failed app launch gets a fallback.
 const entries = new Set(['/', '/index.html', '/m', '/m/'])
@@ -54,5 +68,5 @@ self.addEventListener('fetch', event => {
   if (request.method !== 'GET' || request.mode !== 'navigate') return
   const url = new URL(request.url)
   if (url.origin !== self.location.origin || url.search || !entries.has(url.pathname)) return
-  event.respondWith(fetch(request, { cache: 'no-store' }).catch(offlinePage))
+  event.respondWith(fetch(request, { cache: 'no-store' }).then(privateEntry, offlinePage))
 })

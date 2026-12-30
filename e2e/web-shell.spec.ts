@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
+import { gzipSync } from 'node:zlib'
 import { expect, test } from '@playwright/test'
 
 // The normal vite dev server deliberately unregisters PWA workers. Exercise the
@@ -8,6 +9,8 @@ import { expect, test } from '@playwright/test'
 test('the Web shell keeps private navigation and unrelated caches out of its offline fallback', async ({ page, isMobile }) => {
   const worker = readFileSync('src/renderer/public/sw.js')
   let disconnected = false
+  let visits = 0
+  let access: 'open' | 'denied' | 'redirect' = 'open'
   const server = createServer((request, response) => {
     if (disconnected) return request.socket.destroy()
     const home = request.url === '/' || request.url === '/m'
@@ -18,6 +21,28 @@ test('the Web shell keeps private navigation and unrelated caches out of its off
       return
     }
     response.setHeader('Content-Type', 'text/html')
+    if (home && access !== 'open') {
+      response.setHeader('Cache-Control', 'no-store')
+      if (access === 'redirect') {
+        response.writeHead(302, { Location: '/login' })
+        response.end()
+      } else {
+        response.writeHead(403)
+        response.end('<body>access denied</body>')
+      }
+      return
+    }
+    if (request.url === '/login') return response.end('<body>sign in</body>')
+    if (home) {
+      visits++
+      response.setHeader('X-Entry-Visit', String(visits))
+      response.setHeader('Content-Security-Policy', "object-src 'none'")
+      response.setHeader('Content-Encoding', 'gzip')
+      const body = gzipSync('<!doctype html><title>Test</title><body>synthetic-private</body>')
+      response.setHeader('Content-Length', body.length)
+      response.end(body)
+      return
+    }
     response.end('<!doctype html><title>Test</title><body>synthetic-private</body>')
   })
   server.listen(0, '127.0.0.1')
@@ -52,6 +77,29 @@ test('the Web shell keeps private navigation and unrelated caches out of its off
     })
     expect.soft(stored).toEqual({ keys: expected, other: 'unrelated-data' })
     const entry = isMobile ? '/m' : '/'
+    // Back-to-back navigations must reach the server even if an outer proxy
+    // accidentally gives the entry page a positive private cache lifetime.
+    const previous = visits
+    const fresh = await page.goto(origin + entry)
+    expect.soft(visits).toBe(previous + 1)
+    expect.soft(fresh?.headers()['x-entry-visit']).toBe(String(previous + 1))
+    expect.soft(fresh?.headers()['content-security-policy']).toBe("object-src 'none'")
+    expect.soft(fresh?.headers()['cache-control']).toContain('no-store')
+    await expect(page.locator('body')).toHaveText('synthetic-private')
+    await page.goto(origin + '/away')
+    access = 'denied'
+    const denied = await page.goto(origin + entry)
+    expect(denied?.status()).toBe(403)
+    await expect(page.locator('body')).toHaveText('access denied')
+    access = 'redirect'
+    await page.goto(origin + entry)
+    await expect(page).toHaveURL(origin + '/login')
+    await expect(page.locator('body')).toHaveText('sign in')
+    access = 'open'
+    // Prime a successful response again before simulating a lost connection.
+    await page.goto(origin + entry)
+    await expect(page.locator('body')).toHaveText('synthetic-private')
+    await page.goto(origin + '/away')
     disconnected = true
     const offline = await page.goto(origin + entry)
     expect.soft(offline?.status()).toBe(503)

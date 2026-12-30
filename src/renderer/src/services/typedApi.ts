@@ -160,6 +160,15 @@ export async function postApi<K extends SupportedOperationKey>(
   return response.data
 }
 
+export async function getSeriesCorners(seriesId: string, config: AxiosRequestConfig) {
+  const operation = 'GetCornerInfoApiV1DicomCornerInfoPost'
+  const payload: OperationRequest<typeof operation> = { seriesId }
+  const response = await api.post<OperationResponse<typeof operation>>(
+    toApiBaseRelativePath(operationPaths[operation]), payload, config
+  )
+  return { data: response.data, version: getResponseHeader(response.headers ?? {}, 'X-DicomVision-Data-Version') }
+}
+
 function requireRegistrationCheck(headers: AxiosResponse['headers'], request: RegistrationChecks): void {
   if (getResponseHeader(headers, 'x-dicomvision-registration-checked') !== '1' ||
       getResponseHeader(headers, 'x-dicomvision-pet-display-checked') !== '1' ||

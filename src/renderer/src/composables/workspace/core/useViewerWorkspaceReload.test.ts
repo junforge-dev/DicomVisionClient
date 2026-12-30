@@ -3,13 +3,14 @@ import * as socket from '../../../services/socket'
 import * as identity from '../../../services/workspaceIdentity'
 import { getApiBaseURL, setApiBaseURL } from '../../../services/apiBase'
 import { acknowledgeRegistration, beginDicomRegistration, currentRegistration, uploadRetention } from '../../../services/dicomRegistration'
-import { defineComponent, h, inject, nextTick } from 'vue'
+import { defineComponent, h, inject, nextTick, ref } from 'vue'
 import { afterEach, expect, it, vi } from 'vitest'
 import { getSeriesThumbnailSrc } from '../../../components/sidebar/seriesThumbnail'
 import OrganMaskPanel from '../../../components/workspace/segmentation/OrganMaskPanel.vue'
 import { api } from '../../../services/api'
 import { organMaskApi } from '../../../services/localAi'
 import { viewerRuntime } from '../../../platform/runtime'
+import { registerPresentedExportPane } from '../../../rendering/presentedExportFrame'
 import type { SliceHeader } from '../../../rendering/slice/protocol'
 import { numericExportMeasurements } from '../../../rendering/slice/measurements'
 import { acceptSlice, applyLocalSliceOperation, captureStackWorkspace, clearSliceViewports, getSliceViewport, prepareSliceOperation, resizeSliceViewport } from '../../../rendering/slice/runtime'
@@ -701,4 +702,185 @@ it.each(['ready', 'failed', 'unmount'] as const)('keeps a desktop file selection
     vi.useRealTimers()
     viewerRuntime.platform = platform
   }
+})
+
+const originalVersion = 'volume::' + '1'.repeat(64)
+const replacementVersion = 'volume::' + '2'.repeat(64)
+
+async function startVersionedWorkspace() {
+  const events = new Map<string, (...args: unknown[]) => void>()
+  const channel = {
+    id: 'local',
+    io: { on: vi.fn(), off: vi.fn() }, connected: true, disconnect: vi.fn(),
+    on: (key: string, fn: (...args: unknown[]) => void) => events.set(key, fn),
+    off: (key: string) => events.delete(key)
+  } as unknown as ReturnType<typeof socket.connectSocket>
+  vi.spyOn(socket, 'getSocket').mockReturnValue(channel)
+  vi.spyOn(socket, 'connectSocket').mockReturnValue(channel)
+  vi.spyOn(viewerRuntime, 'getBackendStatus').mockResolvedValue({
+    ready: true, starting: false, error: null, origin: getApiBaseURL().replace(/\/api\/v1$/, '')
+  })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({ data: {} })
+  let workspace!: ReturnType<typeof useViewerWorkspace>
+  const wrapper = mount(defineComponent({ setup() { workspace = useViewerWorkspace(); return () => null } }))
+  await flushPromises()
+  events.get('connect')?.()
+  await flushPromises()
+  workspace.seriesList.value = [{ ...series('ct'), dataVersion: originalVersion }]
+  const close = () => { wrapper.unmount(); clearSliceViewports() }
+  return { workspace, events, post, close }
+}
+
+it.each(['changed', 'missing', 'conflict'])('refuses %s series labels after losing a replacement receipt', async reason => {
+  const { workspace, post, close } = await startVersionedWorkspace()
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    post.mockImplementation(async url => {
+      if (url === '/dicom/cornerInfo') return {
+        data: { cornerInfo: { topRight: ['Older name'] } },
+        headers: { 'x-dicomvision-data-version': reason === 'changed' ? replacementVersion : reason === 'conflict' ? originalVersion : '' }
+      }
+      if (url === '/view/create') throw { response: { status: 409, data: { detail: { code: 'source-changed' } } } }
+      return { data: {} }
+    })
+    await workspace.openSeriesView('ct', 'Stack', { useHangingProtocol: false })
+    expect(post.mock.calls.filter(([path]) => path === '/dicom/cornerInfo')).toHaveLength(1)
+    expect(post.mock.calls.filter(([path]) => path === '/view/create')).toHaveLength(reason === 'conflict' ? 1 : 0)
+    expect(workspace.viewerTabs.value).toEqual([])
+    expect(workspace.statusToast.value?.message).toMatch(/reload|重新加载/i)
+    if (viewerRuntime.folderSourceMode === 'web-upload')
+      expect(workspace.statusToast.value?.message).toMatch(/uncheck|取消勾选/i)
+  } finally { close() }
+})
+
+it.each(['first', 'update', 'bitmap', 'missing', 'metadata', 'other-series', 'PET', 'same', 'legacy'])(
+  'checks the %s frame against the open Stack after an unacknowledged replacement', async mode => {
+    const { workspace, events, close } = await startVersionedWorkspace()
+    try {
+      const pet = mode === 'PET'
+      const item = workspace.seriesList.value[0]
+      if (mode === 'legacy') delete item.dataVersion
+      if (pet) item.modality = 'PT'
+      const opened = { ...createTab(item, pet ? 'PET' : 'Stack'), viewId: 'view' }
+      workspace.viewerTabs.value = [opened]
+      workspace.activeTabKey.value = opened.key
+      const deliver = (version: string) => {
+        const h = plane('view', mode === 'other-series' ? 'other' : 'ct', 1)
+        h.dataVersion = version
+        if (pet) h.metadata.viewType = 'PET'
+        events.get('slice_result')!(h, new Float32Array([1, 2, 3, 4]).buffer)
+      }
+      if (mode === 'update') {
+        deliver(originalVersion)
+        expect(getSliceViewport('view')?.frame.header.dataVersion).toBe(originalVersion)
+      }
+      if (mode === 'metadata') {
+        events.get('image_update_metadata')!({ viewId: 'view', dataVersion: replacementVersion })
+      } else if (mode === 'bitmap' || mode === 'missing') {
+        events.get('image_update')!({ viewId: 'view', seriesId: 'ct', frameId: 'new',
+          dataVersion: mode === 'bitmap' ? replacementVersion : undefined }, new Uint8Array([1]))
+      } else deliver(mode === 'same' || mode === 'other-series' ? originalVersion : replacementVersion)
+      if (mode === 'same' || mode === 'legacy') {
+        expect(getSliceViewport('view')?.frame.header.dataVersion).toBe(mode === 'same' ? originalVersion : replacementVersion)
+        expect(workspace.viewerTabs.value[0].imageSrc).toBe('slice:view:plane-1')
+      } else {
+        expect(workspace.statusToast.value?.message).toMatch(/reload|重新加载/i)
+        expect(getSliceViewport('view')?.frame.header.dataVersion).not.toBe(replacementVersion)
+        expect(workspace.viewerTabs.value[0]?.imageSrc ?? '').not.toMatch(/^blob:/)
+      }
+    } finally { close() }
+  }
+)
+
+it.each(['recovered', 'unrelated', 'newer', 'old-frame'])(
+  'retires only the matching source warning when a replacement paints (%s)', async mode => {
+    const { workspace, events, close } = await startVersionedWorkspace()
+    const identity = ref('')
+    const remove = registerPresentedExportPane({
+      matches: (id, key) => id === 'next' && key === 'single',
+      readIdentity: () => identity.value ? { frameId: 'shown', dataVersion: identity.value, mode: 'numeric' } : null,
+      read: () => null, readNumericCorners: () => null
+    })
+    try {
+      const opened = { ...createTab(workspace.seriesList.value[0], 'Stack'), viewId: 'old' }
+      workspace.viewerTabs.value = [opened]
+      workspace.activeTabKey.value = opened.key
+      const bad = plane('old', 'ct', 1)
+      bad.dataVersion = replacementVersion
+      events.get('slice_result')!(bad, new Float32Array([1, 2, 3, 4]).buffer)
+      await flushPromises()
+      expect(workspace.statusToast.value?.message).toMatch(/reload|重新加载/i)
+      const warning = workspace.statusToast.value
+      const id = mode === 'unrelated' ? 'different' : 'ct'
+      const row = { ...series(id), dataVersion: replacementVersion }
+      workspace.seriesList.value = [row]
+      const tab = { ...createTab(row, 'Stack'), viewId: 'next' }
+      workspace.viewerTabs.value = [tab]
+      workspace.activeTabKey.value = tab.key
+      await flushPromises()
+      expect(workspace.statusToast.value).toBe(warning)
+      if (mode === 'newer') workspace.showStatusToast('New warning', 'warning')
+      const latest = workspace.statusToast.value
+      identity.value = mode === 'old-frame' ? originalVersion : replacementVersion
+      await flushPromises()
+      expect(workspace.statusToast.value).toBe(mode === 'recovered' ? null : latest)
+    } finally { remove(); close() }
+  }
+)
+
+it.each(['MPR', '3D', 'CompareStack', 'Layout', 'PETCTFusion'] as const)(
+  'blocks replacement pixels before painting a %s pane with its old labels', async kind => {
+    const { workspace, events, close } = await startVersionedWorkspace()
+    const row = { ...series('pt'), modality: 'PT', dataVersion: 'volume::' + '3'.repeat(64) }
+    const first = workspace.seriesList.value[0]
+    workspace.seriesList.value.push(row)
+    const tab = createTab(first, kind)
+    if (kind === 'MPR') tab.viewportViewIds = { 'mpr-ax': 'old' }
+    if (kind === '3D') tab.viewId = 'old'
+    if (kind === 'CompareStack') {
+      tab.compareViewIds = { 'compare-a': 'left', 'compare-b': 'old' }
+      tab.compareSeriesIds = { 'compare-a': 'ct', 'compare-b': 'pt' }
+    }
+    if (kind === 'Layout') {
+      tab.layoutSlots = [{ id: 'right', row: 0, column: 1, rowSpan: 1, columnSpan: 1, viewId: 'old', seriesId: 'pt', viewType: 'PET' }]
+    }
+    if (kind === 'PETCTFusion') {
+      tab.fusionSeriesIds = { ctSeriesId: 'ct', petSeriesId: 'pt' }
+      tab.fusionViewIds = { ...tab.fusionViewIds, 'fusion-overlay-ax': 'old' }
+    }
+    workspace.viewerTabs.value = [tab]
+    workspace.activeTabKey.value = tab.key
+    try {
+      const group = kind === 'CompareStack' || kind === 'Layout'
+      const header = plane('old', group ? 'pt' : 'ct', 1)
+      // The focused left pane and right pane have distinct versions.
+      header.dataVersion = group ? originalVersion : replacementVersion
+      if (kind === 'PETCTFusion') header.metadata.sourceDataVersions = { ct: originalVersion, pt: replacementVersion }
+      events.get('slice_result')!(header, new Float32Array([5, 6, 7, 8]).buffer)
+      expect(workspace.statusToast.value?.message).toMatch(/reload|重新加载/i)
+      expect(getSliceViewport('old')).toBeFalsy()
+      if (group) {
+        workspace.dismissStatusToast()
+        header.dataVersion = row.dataVersion
+        events.get('slice_result')!(header, new Float32Array([1, 2, 3, 4]).buffer)
+        expect(getSliceViewport('old')?.frame.header.dataVersion).toBe(row.dataVersion)
+        expect(workspace.statusToast.value).toBeNull()
+      }
+    } finally { close() }
+  }
+)
+
+it('reports a source conflict from the socket without replacing a presented MPR image', async () => {
+  const { workspace, events, close } = await startVersionedWorkspace()
+  const tab = createTab(workspace.seriesList.value[0], 'MPR')
+  tab.viewportViewIds = { 'mpr-ax': 'checked' }
+  tab.viewportImages = { 'mpr-ax': 'slice:checked:old' }
+  workspace.viewerTabs.value = [tab]
+  workspace.activeTabKey.value = tab.key
+  try {
+    events.get('image_error')!({ viewId: 'checked', code: 'source-changed', message: 'internal sentinel' })
+    expect(workspace.statusToast.value?.message).toMatch(/reload|重新加载/i)
+    expect(workspace.statusToast.value?.message).not.toContain('sentinel')
+    expect(workspace.activeTab.value?.viewportImages?.['mpr-ax']).toBe('slice:checked:old')
+  } finally { close() }
 })

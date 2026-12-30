@@ -21,7 +21,10 @@ import { useViewerWorkspace } from './useViewerWorkspace'
 const io = vi.hoisted(() => vi.fn())
 const postApi = vi.hoisted(() => vi.fn())
 vi.mock('socket.io-client', () => ({ io }))
-vi.mock('../../../services/typedApi', () => ({ postApi }))
+vi.mock('../../../services/typedApi', () => ({
+  postApi,
+  getSeriesCorners: async () => ({ data: { cornerInfo: createEmptyCornerInfo() } })
+}))
 
 type Ack = (error: Error | null, response?: { ok: boolean; transport?: string; sharedInitialResize?: boolean }) => void
 function createEvents() {

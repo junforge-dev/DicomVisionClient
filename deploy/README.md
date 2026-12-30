@@ -212,6 +212,8 @@ Open `/m` to switch languages or select files. Check the destination and file li
 
 ### 静态资源与移动端首开
 
+请把阅片器部署在单独的受控站点上。若前置网关返回登录页面、错误页或含身份信息的 HTML，设置 `Cache-Control: private, no-store`。不要延长首页、`/m`、`/index.html` 和 `/sw.js` 的缓存时间。浏览器首次访问、旧标签页和带查询参数的请求可能不受新版离线逻辑保护。切换登录身份后，请验证无权访问时仍返回拒绝或登录页，断网重开时不显示上次的检查。
+
 Docker 构建时会为较大的脚本和样式生成 gzip 副本。接受 gzip 的浏览器优先接收压缩内容，其他浏览器仍能使用原文件。Nginx 只为 `/assets/` 下文件名带构建哈希的前端资源设置 30 天缓存。首页、`/m` 和 `/sw.js` 每次重新验证。影像接口、下载和 WebSocket 沿用原有代理行为。外层代理应保留 `Vary: Accept-Encoding`。升级后如看到旧页面或资源 404，请刷新页面并检查各服务实例是否提供同一版本。
 
 ### Static assets on mobile

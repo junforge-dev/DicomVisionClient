@@ -2796,6 +2796,7 @@ function flushSliceSliderDelta(state = sliceSliderState.value): void {
         // Disconnect, phase change and a newer range can all retire this drag.
         if (sliceSliderState.value !== state) return
         reconcileSliceSlider()
+        if (viewer.statusToast.value?.sourceChanged) return
         viewer.showStatusToast(isZh.value ? '翻层未确认，请核对当前显示的层号。'
           : 'Slice change not confirmed. Check the displayed slice number.', 'warning')
       }

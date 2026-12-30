@@ -4,8 +4,8 @@ export function webUploadError(error: unknown, isZh: boolean): string {
     return isZh ? '已载入的序列发生变化，请重新选择原片并确认。'
       : 'The loaded series changed. Select the originals again and confirm the upload.'
   }
-  const status = (error as { response?: { status?: number } } | null)?.response?.status
-  switch (status) {
+  const response = (error as { response?: { status?: number; data?: { detail?: string | { code?: string } } } } | null)?.response
+  switch (response?.status) {
     case 413:
       return isZh ? '文件数量或大小超过服务器限制，请检查原片和压缩包。'
         : 'This upload exceeds the server limits. Check the file count, size and archive contents.'
@@ -16,8 +16,17 @@ export function webUploadError(error: unknown, isZh: boolean): string {
     case 401:
     case 403:
       return isZh ? '服务器拒绝上传，请检查访问权限。' : 'Upload refused. Check your access to this server.'
-    case 409:
+    case 409: {
+      const detail = response.data?.detail
+      // Older servers identify this conflict by its exact text. Never display server-provided detail.
+      if (typeof detail === 'string'
+        ? detail === 'The retained selection changed. Refresh before uploading.'
+        : detail?.code === 'retained-selection-changed') {
+        return isZh ? '已载入的序列发生变化。请重新选择该序列的全部原片，取消勾选“重复文件保留已载入的完整序列”后再确认。'
+          : 'The loaded series changed. Select all files for this series again, uncheck “Keep loaded series intact for duplicate files” and confirm.'
+      }
       return isZh ? '工作区已发生变化，请刷新并重新核对原片。' : 'The workspace changed. Refresh and check the originals again.'
+    }
     default:
       return isZh ? '未完成上传。请检查所选文件和服务器连接。'
         : 'Could not complete the upload. Check the selected files and server connection.'

@@ -49,7 +49,7 @@ async function openRamp(page:Page,isMobile:boolean) {
   return {image,layer}
 }
 
-test('saved series results reopen in a fresh session without silent recalculation', async({browser,page,isMobile},testInfo)=>{
+test('saved series results reopen in a fresh session without silent recalculation', async({browser,browserName,page,isMobile},testInfo)=>{
   test.slow() // Two independent reading sessions, report rendering and a PDF export.
   const setup=async(p:Page)=>{
     await openRamp(p,isMobile)
@@ -182,7 +182,13 @@ test('saved series results reopen in a fresh session without silent recalculatio
       const printable=await other.newPage()
       await printable.setContent((await dialog.locator('iframe').getAttribute('srcdoc'))!)
       await printable.evaluate(()=>document.fonts.ready.then(()=>true))
-      await printable.pdf({path:testInfo.outputPath('wire-ramp.pdf'),preferCSSPageSize:true})
+      await printable.emulateMedia({media:'print'})
+      await expect(printable.locator('article').first()).toBeVisible()
+      await expect(printable.getByRole('figure').first()).toBeVisible()
+      if(browserName==='chromium') {
+        const pdf=await printable.pdf({path:testInfo.outputPath('wire-ramp.pdf'),preferCSSPageSize:true})
+        expect(pdf.subarray(0,5).toString()).toBe('%PDF-')
+      }
       await printable.close()
     }
     await dialog.getByRole('button',{name:/关闭报告预览|Close report preview/i}).click()

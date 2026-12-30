@@ -1,6 +1,7 @@
 import { confirmWebUpload } from './web-upload'
 import { expect, test, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
+import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -58,7 +59,7 @@ test('edits an overlapping Slicer SEG and exports both segments on the original 
   ])
 })
 
-test('pending DICOM SEG export keeps the directory selected at the click', async ({ page, context, isMobile }) => {
+test('pending DICOM SEG export keeps its original directory or browser download', async ({ page, context, isMobile }) => {
   test.skip(isMobile, 'The native-plane editor opens from the desktop workspace series list.')
   async function chooseDirectory(tab: Page, name: string) {
     await tab.evaluate(async name => {
@@ -77,7 +78,15 @@ test('pending DICOM SEG export keeps the directory selected at the click', async
     await expect(tab.getByText(name, { exact: true }).first()).toBeVisible()
     await tab.getByRole('button', { name: /关闭设置|Close Settings/i }).click()
   }
-  await openEditor(page, () => chooseDirectory(page, 'original'))
+  let custom = false
+  await openEditor(page, async () => {
+    custom = await page.evaluate(() => 'showDirectoryPicker' in window)
+    if (test.info().project.name === 'web-chrome') expect(custom).toBe(true)
+    if (custom) await chooseDirectory(page, 'original')
+  })
+  const fallback = custom ? null : page.waitForEvent('download')
+  let downloads = 0
+  page.on('download', () => downloads++)
   const peer = await context.newPage()
   await peer.goto('/')
   let release!: () => void
@@ -91,9 +100,18 @@ test('pending DICOM SEG export keeps the directory selected at the click', async
   try {
     await page.getByTestId('seg-export').click()
     await posted
-    await chooseDirectory(peer, 'later')
+    expect(downloads).toBe(0)
+    if (custom) await chooseDirectory(peer, 'later')
   } finally { release() }
+  if (fallback) {
+    const file = await fallback
+    expect(file.suggestedFilename()).toBe('segmentation.dcm')
+    expect((await readFile((await file.path())!)).toString('ascii', 128, 132)).toBe('DICM')
+    expect(downloads).toBe(1)
+    return
+  }
   await expect(page.getByText(/已保存 DICOM SEG/)).toBeVisible()
+  expect(downloads).toBe(0)
   const saved = await page.evaluate(async () => {
     const root = await navigator.storage.getDirectory()
     const original = await root.getDirectoryHandle('original')

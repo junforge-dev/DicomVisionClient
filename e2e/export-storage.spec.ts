@@ -1,10 +1,45 @@
+import { readFile } from 'node:fs/promises'
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
+
+test('without a directory picker a custom preference downloads the original bytes', async ({ page, baseURL }) => {
+  await page.route('**/export-storage-test', route => route.fulfill({ contentType: 'text/html', body: '<title>Download test</title>' }))
+  await page.goto(new URL('/export-storage-test', baseURL).href)
+  let downloads = 0
+  page.on('download', () => downloads++)
+  const download = page.waitForEvent('download')
+  const result = await page.evaluate(async () => {
+    Object.defineProperty(window, 'showDirectoryPicker', { configurable: true, value: undefined })
+    const modulePath = '/src/platform/exporting.ts'
+    const api = await import(modulePath)
+    const stopped = new AbortController()
+    stopped.abort()
+    const outcome = await api.saveBinaryFile({
+      data: Uint8Array.of(99), fileName: 'cancelled.bin', mimeType: 'application/octet-stream',
+      preference: { locationMode: 'custom' }, signal: stopped.signal
+    }).then(() => 'saved', (error: Error) => error.name)
+    const file = await api.saveBinaryFile({
+      data: Uint8Array.of(0, 127, 128, 255), fileName: 'test.bin', mimeType: 'application/octet-stream',
+      preference: { locationMode: 'custom' }
+    })
+    return [api.canChooseCustomExportDirectory(), outcome, file.mode]
+  })
+  expect(result).toEqual([false, 'AbortError', 'download'])
+  const saved = await download
+  expect(saved.suggestedFilename()).toBe('test.bin')
+  expect([...await readFile((await saved.path())!)]).toEqual([0, 127, 128, 255])
+  expect(downloads).toBe(1)
+})
 
 async function openStorage(context: BrowserContext, baseURL: string, pages: Page[]) {
   // OPFS gives each browser context a real private filesystem without touching user files.
   await context.route('**/export-storage-test', route => route.fulfill({ contentType: 'text/html', body: '<title>Export storage test</title>' }))
   for (const tab of pages) {
     await tab.goto(new URL('/export-storage-test', baseURL).href)
+    // A fake picker cannot make a browser persist directory handles in
+    // IndexedDB. Cover the real download path above on those browsers.
+    const picker = await tab.evaluate(() => 'showDirectoryPicker' in window)
+    if (test.info().project.name === 'web-chrome') expect(picker).toBe(true)
+    test.skip(!picker, 'Directory picker unavailable on this browser')
     await tab.evaluate(async () => {
       const dir = await navigator.storage.getDirectory()
       Object.defineProperty(window, 'showDirectoryPicker', { configurable: true, value: async () => dir })

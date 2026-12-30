@@ -11,7 +11,7 @@ const server = resolve(process.env.DICOM_VISION_E2E_SERVER_ROOT ??
 const title = 'DicomVision quantitative PET truth'
 const numeric = (page: Page) => page.locator('canvas.viewer-numeric-slice:visible')
 const frame = (page: Page) => page.locator('.stack-slice-slider:visible')
-const windowMax = (page: Page) => page.getByRole('spinbutton', { name: 'Current Display Upper' })
+const windowMax = (page: Page) => page.getByTestId('pet-range-high')
 
 async function enterAndImport(page: Page, url: string, files: string[]) {
   await page.goto(url)
@@ -105,6 +105,7 @@ test('standalone numeric PET Stack restores quantitative display from a download
   await page.getByRole('radio', { name: 'kBq/ml', exact: true }).click()
   const activity = /X:\d+ Y:\d+ 5\.000 kBq\/ml/
   await expectSample(page, activity)
+  await expect(windowMax(page)).toBeEnabled()
   const max = await windowMax(page).inputValue() === '4.25' ? '3.25' : '4.25'
   await windowMax(page).fill(max)
   await windowMax(page).press('Enter')

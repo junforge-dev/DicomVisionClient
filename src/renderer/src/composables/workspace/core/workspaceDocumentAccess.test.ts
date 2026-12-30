@@ -1,7 +1,7 @@
 import { effectScope, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import { createTab } from '../views/viewerWorkspaceTabs'
-import type { FolderSeriesItem, ViewerTabItem } from '../../../types/viewer'
+import type { CornerInfo, FolderSeriesItem, ViewerTabItem } from '../../../types/viewer'
 import { useWorkspaceDocumentAccess } from './workspaceDocumentAccess'
 import { getWorkspaceId, resetWorkspaceIdentityForTest, usesSessionWorkspace } from '../../../services/workspaceIdentity'
 import type { StackWorkspaceEntry } from '../../../rendering/workspace/workspaceDocument'
@@ -23,18 +23,20 @@ function fixture() {
   const captureStack=vi.fn<(tab:ViewerTabItem,s:AbortSignal)=>Promise<Omit<StackWorkspaceEntry,'type'|'source'>|null>>(
     async tab=>tab.viewId ? stackState() : null)
   const dispose=vi.fn(async()=>{})
+  const seriesCornerInfoMap=ref<Record<string,CornerInfo>>({})
+  const seriesCornerInfo:CornerInfo={topLeft:[],topRight:['Synthetic'],bottomLeft:[],bottomRight:[]}
   const stageStack=vi.fn<(s:FolderSeriesItem,e:StackWorkspaceEntry,signal:AbortSignal)=>Promise<{
-    tab:ViewerTabItem;dispose:()=>Promise<void>;edits?:{commit():void;rollback():void}
+    tab:ViewerTabItem;seriesCornerInfo:CornerInfo;dispose:()=>Promise<void>;edits?:{commit():void;rollback():void}
   }>>(async(s)=>({
-    tab:{...createTab(s,'Stack'),viewId:'staged-'+s.seriesId},dispose
+    tab:{...createTab(s,'Stack'),viewId:'staged-'+s.seriesId},dispose,seriesCornerInfo
   }))
-  const access=scope.run(()=>useWorkspaceDocumentAccess({series:lists,tabs,active,selected,externalBusy,
+  const access=scope.run(()=>useWorkspaceDocumentAccess({series:lists,tabs,active,selected,externalBusy,seriesCornerInfoMap,
     scope:()=>'origin/workspace',identify,tags,locate,captureStack,stageStack,resetViewport:vi.fn()}))!
   function open() {
     tabs.value=lists.value.map((s,i)=>({...createTab(s,'Tag'),tagIndex:2-i,tagTotal:3,tagIsLoading:false}))
     active.value=tabs.value[1].key
   }
-  return {lists,tabs,access,active,selected,open,identify,tags,locate,scope,item,captureStack,stageStack,dispose}
+  return {lists,tabs,access,active,selected,seriesCornerInfoMap,seriesCornerInfo,open,identify,tags,locate,scope,item,captureStack,stageStack,dispose}
 }
 
 function openMixed(f:ReturnType<typeof fixture>) {
@@ -88,10 +90,11 @@ describe('mixed Stack and TAG workspace',()=>{
       f.active.value=f.tabs.value[0].key
       f.captureStack.mockResolvedValue({...stackState(),display:{...stackState().display,petUnit:'SUVbw'}})
       const file=await f.access.save(); f.tabs.value=[]
-      f.stageStack.mockImplementationOnce(async s=>({tab:{...createTab(s,'PET'),viewId:'pet-restored'},dispose:f.dispose}))
+      f.stageStack.mockImplementationOnce(async s=>({tab:{...createTab(s,'PET'),viewId:'pet-restored'},seriesCornerInfo:f.seriesCornerInfo,dispose:f.dispose}))
       await f.access.restore(file)
       expect(f.stageStack.mock.calls[0][1].display.petUnit).toBe('SUVbw')
       expect(f.tabs.value[0].viewType).toBe('PET')
+      expect(f.seriesCornerInfoMap.value).toEqual({alpha:f.seriesCornerInfo})
     } finally { f.scope.stop() }
   })
   it('round trips exact Stack state with a TAG page of the same source',async()=>{
@@ -103,6 +106,7 @@ describe('mixed Stack and TAG workspace',()=>{
       f.tabs.value=[]; f.lists.value=[f.item('new-alpha'),f.item('new-beta')]
       await f.access.restore(file)
       expect(f.stageStack.mock.calls[0][1]).toMatchObject({type:'Stack',source:1,...stackState()})
+      expect(f.seriesCornerInfoMap.value).toEqual({'new-beta':f.seriesCornerInfo})
       expect(f.tabs.value.map(t=>[t.viewType,t.seriesId])).toEqual([['Stack','new-beta'],['Tag','new-beta']])
       expect(f.active.value).toBe(f.tabs.value[0].key)
       expect(f.dispose).not.toHaveBeenCalled()
@@ -117,7 +121,45 @@ describe('mixed Stack and TAG workspace',()=>{
       await expect(f.access.restore(file)).rejects.toThrow('failed to load TAG')
       expect(f.dispose).toHaveBeenCalledTimes(1)
       expect(f.tabs.value).toEqual([])
+      expect(f.seriesCornerInfoMap.value).toEqual({})
       expect(f.lists.value.map(s=>s.seriesId)).toEqual(['beta','alpha'])
+    } finally { f.scope.stop() }
+  })
+  it('keeps the previous series labels when the final source check rejects the staged Stack',async()=>{
+    const f=fixture()
+    try {
+      openMixed(f)
+      const file=await f.access.save()
+      f.tabs.value=[]
+      f.seriesCornerInfoMap.value={beta:{...f.seriesCornerInfo,topRight:['Existing']}}
+      const before=f.seriesCornerInfoMap.value
+      const original=f.identify.getMockImplementation()!
+      f.identify.mockImplementationOnce(original).mockImplementationOnce(async ids=>{
+        expect(f.seriesCornerInfoMap.value).toBe(before)
+        return (await original(ids)).map(r=>({...r,fingerprint:'e'.repeat(64)}))
+      })
+      await expect(f.access.restore(file)).rejects.toThrow('workspace-changed')
+      expect(f.dispose).toHaveBeenCalledOnce()
+      expect(f.seriesCornerInfoMap.value).toBe(before)
+      expect(f.seriesCornerInfoMap.value.beta.topRight).toEqual(['Existing'])
+      expect(f.tabs.value).toEqual([])
+    } finally { f.scope.stop() }
+  })
+  it('discards the staged Stack labels if the registration changes during final verification',async()=>{
+    const f=fixture()
+    try {
+      openMixed(f)
+      const file=await f.access.save()
+      f.tabs.value=[]
+      const original=f.identify.getMockImplementation()!
+      f.identify.mockImplementationOnce(original).mockImplementationOnce(async ids=>{
+        f.lists.value[1].dataVersion='volume::'+'d'.repeat(64)
+        return original(ids)
+      })
+      await expect(f.access.restore(file)).rejects.toThrow('workspace-changed')
+      expect(f.dispose).toHaveBeenCalledOnce()
+      expect(f.seriesCornerInfoMap.value).toEqual({})
+      expect(f.tabs.value).toEqual([])
     } finally { f.scope.stop() }
   })
   it('disposes a Stack returned after cancellation',async()=>{
@@ -128,6 +170,7 @@ describe('mixed Stack and TAG workspace',()=>{
       f.stageStack.mockImplementationOnce(async(...args)=>{f.access.cancel();return stage(...args)})
       await expect(f.access.restore(file)).rejects.toThrow('workspace-changed')
       expect(f.dispose).toHaveBeenCalledTimes(1)
+      expect(f.seriesCornerInfoMap.value).toEqual({})
       expect(f.tags).not.toHaveBeenCalled()
     } finally { f.scope.stop() }
   })
@@ -168,7 +211,7 @@ describe('workspace measurement publication',()=>{
       expect(JSON.parse(file).version).toBe(4)
       f.tabs.value=[]
       f.stageStack.mockImplementationOnce(async s=>({tab:{...createTab(s,'Stack'),viewId:'restored'},
-        dispose:f.dispose,edits:{commit:vi.fn(),rollback:vi.fn()}}))
+        seriesCornerInfo:f.seriesCornerInfo,dispose:f.dispose,edits:{commit:vi.fn(),rollback:vi.fn()}}))
       await f.access.restore(file)
       expect(f.stageStack.mock.calls[0][1].measurements).toEqual([manual])
     } finally {f.scope.stop()}
@@ -204,7 +247,7 @@ describe('workspace measurement publication',()=>{
       const file=await f.access.save(); f.tabs.value=[]; f.active.value=''
       const writes:string[]=[]
       f.stageStack.mockImplementation(async s=>({
-        tab:{...createTab(s,'Stack'),viewId:'new-'+s.seriesId},dispose:f.dispose,
+        tab:{...createTab(s,'Stack'),viewId:'new-'+s.seriesId},seriesCornerInfo:f.seriesCornerInfo,dispose:f.dispose,
         edits:{commit:()=>{
           expect(f.tabs.value).toHaveLength(0)
           writes.push(s.seriesId)
@@ -212,6 +255,7 @@ describe('workspace measurement publication',()=>{
         },rollback:()=>{writes.splice(writes.indexOf(s.seriesId),1)}}
       }))
       await expect(f.access.restore(file)).rejects.toThrow('workspace-measurement-conflict')
+      expect(f.seriesCornerInfoMap.value).toEqual({})
       expect(writes).toEqual([])
       expect(f.tabs.value).toEqual([])
       expect(f.active.value).toBe('')

@@ -10,12 +10,16 @@ import * as stackModule from './stackWorkspaceStaging'
 import * as documentModule from './workspaceDocumentAccess'
 import { useViewerWorkspace } from './useViewerWorkspace'
 import { viewerRuntime } from '../../../platform/runtime'
+import { applyViewportCornerInfoPreference, createDefaultViewportCornerInfoPreference } from '../../ui/viewportCornerInfo'
 import * as typedApi from '../../../services/typedApi'
 
 const entry: StackWorkspaceEntry = { type: 'Stack', index: 2, source: 0, display: {
   width: 8, center: 6, zoom: 2, panX: 3, panY: -4, rotation: 90, flipX: true, flipY: false,
   invert: true, preset: 'bw', interpolation: 'nearest', petUnit: 'source'
 } }
+const version = 'volume::' + 'a'.repeat(64)
+const corners = { topRight: ['Synthetic', 'Fixture ID'], topLeft: ['Se: 4'], bottomLeft: ['2.5mm'], bottomRight: [],
+  tags: { patientName: ['Synthetic'], patientSummary: ['Fixture ID'], seriesNumber: ['Se: 4'], sliceThickness: ['2.5mm'] } }
 function setup(modality = 'CT') {
   const series: FolderSeriesItem = { seriesId: 's', instanceCount: 3, modality, folderPath: '/test',
     studyInstanceUid: '1.2', seriesInstanceUid: '1.2.3' }
@@ -29,6 +33,7 @@ function setup(modality = 'CT') {
   let sized = false
   let onLookup = () => {}
   let sliceResponse = (bytes: Uint8Array<ArrayBuffer>, _index: number) => new Response(bytes)
+  let cornerResponse = () => Response.json({ cornerInfo: corners })
   let created = async () => Response.json({ viewId: 'v' })
   let closed = async (_: RequestInit) => Response.json({})
   const requests: { url: string; init: RequestInit; body: Record<string, unknown> }[] = []
@@ -37,6 +42,7 @@ function setup(modality = 'CT') {
     requests.push({ url, init, body })
     if (url.endsWith('/create')) { onCreate(); return created() }
     if (url.endsWith('/close')) return closed(init)
+    if (url.endsWith('/dicom/cornerInfo')) return cornerResponse()
     if (url.endsWith('/tags')) return Response.json({ seriesId: 's', index: body.index, total: 3, sopInstanceUid: '1.2.3.' + (body.index + 2) })
     if (url.endsWith('/frame-indices')) {
       onLookup()
@@ -75,6 +81,7 @@ function setup(modality = 'CT') {
   })
   return { staging, requests, tabs, owner, series, sources, ctrl, bind, edit: (fn: typeof edit) => { edit = fn },
     onLookup: (fn: typeof onLookup) => { onLookup = fn },
+    cornerResponse: (fn: typeof cornerResponse) => { cornerResponse = fn },
     sliceResponse: (fn: typeof sliceResponse) => { sliceResponse = fn },
     onCreate: (fn: typeof onCreate) => { onCreate = fn },
     created: (fn: typeof created) => { created = fn }, closed: (fn: typeof closed) => { closed = fn },
@@ -95,6 +102,57 @@ it('restores the requested layer when only getRandomValues is available', async 
     await dispose()
   }
 })
+
+it.each(['CT', 'PT'])('stages verified %s series labels separately from mutable slice corners', async modality => {
+  const f = setup(modality)
+  f.series.dataVersion = version
+  f.edit(h => {
+    h.dataVersion = version
+    h.metadata.cornerInfo = { topLeft: ['Im: 3/3'], topRight: [], bottomLeft: [], bottomRight: [], tags: { imageIndex: ['Im: 3/3'] } }
+  })
+  f.cornerResponse(() => Response.json({ cornerInfo: corners }, { headers: { 'X-DicomVision-Data-Version': version } }))
+  const lease = await f.stage()
+  try {
+    expect(f.requests.find(r => r.url.endsWith('/view/create'))?.body).toMatchObject({
+      seriesId: f.series.seriesId, expectedDataVersion: version
+    })
+    const request = f.requests.filter(r => r.url.endsWith('/dicom/cornerInfo'))
+    expect(request).toHaveLength(1)
+    expect(request[0].url).toBe(f.owner.origin + '/api/v1/dicom/cornerInfo')
+    expect(request[0].body).toEqual({ seriesId: f.series.seriesId })
+    expect(request[0].init.signal).toBe(f.ctrl.signal)
+    expect(new Headers(request[0].init.headers).get('X-DicomVision-Workspace-Id')).toBe(f.owner.workspace)
+    expect(lease.seriesCornerInfo).toEqual(corners)
+    const prefs = createDefaultViewportCornerInfoPreference()
+    const info = lease.tab.cornerInfo!
+    expect(applyViewportCornerInfoPreference(info, prefs)).toMatchObject({
+      topLeft: ['Se: 4', 'Im: 3/3'], topRight: ['Synthetic', 'Fixture ID'], bottomLeft: expect.arrayContaining(['2.5mm'])
+    })
+    expect(applyViewportCornerInfoPreference(info, { ...prefs, topRight: [] }).topRight).toEqual([])
+  } finally { await lease.dispose() }
+})
+
+it.each(['missing', 'mismatch', 'frame', 'owner', 'abort', 'replaced', 'conflict'])(
+  'never binds a restored view with %s series corner evidence', async reason => {
+    const f = setup()
+    f.series.dataVersion = version
+    f.edit(h => { h.dataVersion = reason === 'frame' ? 'volume::' + 'b'.repeat(64) : version })
+    f.cornerResponse(() => {
+      if (reason === 'owner') f.owner.workspace = 'other'
+      if (reason === 'abort') f.ctrl.abort()
+      if (reason === 'replaced') f.sources[0] = { ...f.series }
+      const actual = reason === 'mismatch' ? 'volume::' + 'b'.repeat(64) : version
+      return Response.json({ cornerInfo: corners }, {
+        status: reason === 'conflict' ? 409 : 200,
+        headers: reason === 'missing' ? {} : { 'X-DicomVision-Data-Version': actual }
+      })
+    })
+    await expect(f.stage()).rejects.toThrow(/workspace-(changed|unavailable)/)
+    expect(getSliceViewport('v')).toBeUndefined()
+    expect(f.bind).not.toHaveBeenCalled()
+    expect(f.requests.filter(r => r.url.endsWith('/close'))).toHaveLength(1)
+  }
+)
 
 async function drawOnTwoFrames() {
   const f = setup()
@@ -140,6 +198,7 @@ it.each([false, true])('restores editable anchors and only visible overlays (wit
     expect(lease.tab.measurements ?? []).toEqual([])
     lease.edits!.commit()
     expect(lease.tab.measurements).toHaveLength(1)
+    expect(lease.tab.cornerInfo?.topRight).toEqual(corners.topRight)
     expect(slicePresentation(getSliceViewport('v')!).measurements).toEqual(lease.tab.measurements)
     lease.edits!.rollback()
     expect(localStorage.length).toBe(0)
@@ -467,7 +526,7 @@ describe('detached workspace Stack', () => {
     const tabs = ref<ViewerTabItem[]>([]), active = ref(''), selected = ref('')
     const series = ref([f.series])
     const access = scope.run(() => documentModule.useWorkspaceDocumentAccess({
-      tabs, active, selected, series, externalBusy: ref(false), scope: () => 'owner',
+      tabs, active, selected, series, seriesCornerInfoMap: ref({}), externalBusy: ref(false), scope: () => 'owner',
       async identify() { return [{ seriesId: 's', instanceCount: 3, fingerprint }] },
       tags: vi.fn(), locate: vi.fn(), captureStack: f.staging.captureStack,
       stageStack: f.staging.stageStack, resetViewport: () => { throw Error('publication failed') }

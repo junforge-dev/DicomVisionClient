@@ -3,7 +3,7 @@ import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fr
 import { tmpdir } from 'node:os'
 import { dirname, join, isAbsolute } from 'node:path'
 import test from 'node:test'
-import { getPackageVersion } from './mac-release-utils.mjs'
+import { clientRoot, getPackageVersion, resolveElectronBuilderCommand } from './mac-release-utils.mjs'
 import { checkSmokeLaunch, runSmokeTest } from './verify-mac-artifact.mjs'
 
 // The substitute has no UI. Write the observed values outside the disposable
@@ -82,4 +82,41 @@ test('a link in place of the reader cannot launch another copy', { skip: process
   await symlink(other.executable, executable)
   await assert.rejects(runSmokeTest(app), /executable/)
   await assert.rejects(access(other.executable + '.log'), { code: 'ENOENT' })
+})
+
+test('the local builder isolates the Electron download from its DMG helper', () => {
+  const mirror = 'https://github.com/electron/electron/releases/download/'
+  const keep = {
+    ELECTRON_BUILDER_BINARIES_MIRROR: 'https://tools.example.invalid/',
+    npm_config_electron_builder_binaries_mirror: 'https://npm-tools.example.invalid/',
+    CUSTOM_DMGBUILD_PATH: '/local/dmgbuild',
+    HTTPS_PROXY: 'http://proxy.example.invalid/', ELECTRON_GET_USE_PROXY: '1',
+    CSC_NAME: 'Example', DICOM_VISION_MAC_NOTARIZE_MODE: 'required'
+  }
+  const input = Object.freeze({
+    ...keep, ELECTRON_MIRROR: mirror, npm_config_electron_mirror: 'https://npm.example.invalid/',
+    NPM_CONFIG_ELECTRON_MIRROR: 'unused', npm_package_config_electron_mirror: 'unused'
+  })
+  const { command, baseArgs, env } = resolveElectronBuilderCommand(input)
+  assert.equal(command, process.execPath)
+  assert.deepEqual(baseArgs, [
+    join(clientRoot, 'node_modules', 'electron-builder', 'cli.js'), '-c.electronDownload.mirror=' + mirror
+  ])
+  assert.deepEqual(env, keep)
+})
+
+test('no mirror means builder defaults, and npm-only Electron settings stay explicit', () => {
+  const defaults = resolveElectronBuilderCommand({})
+  assert.equal(defaults.baseArgs.length, 1)
+  for (const name of ['npm_config_electron_mirror', 'NPM_CONFIG_ELECTRON_MIRROR', 'npm_package_config_electron_mirror']) {
+    const { baseArgs, env } = resolveElectronBuilderCommand({
+      [name]: 'https://runtime.example.invalid/', ELECTRON_CUSTOM_DIR: 'release',
+      npm_config_electron_custom_filename: 'runtime.zip'
+    })
+    assert.deepEqual(baseArgs.slice(1), [
+      '-c.electronDownload.mirror=https://runtime.example.invalid/',
+      '-c.electronDownload.customDir=release', '-c.electronDownload.customFilename=runtime.zip'
+    ])
+    assert.deepEqual(env, {})
+  }
 })

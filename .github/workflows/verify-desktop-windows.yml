@@ -12,7 +12,7 @@ on:
         description: Full reviewed DicomVisionServer commit for the 3.6.1 pair
         type: string
         required: true
-        default: 'a026cf17b55fa99b7832886fdce8081077636a06'
+        default: 'f9ac404bb366e121e3ff547c0668919b9acf59c4'
 
 permissions:
   contents: read
@@ -23,7 +23,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 60
     env:
-      SERVER_SHA: ${{ inputs.server_sha || 'a026cf17b55fa99b7832886fdce8081077636a06' }}
+      SERVER_SHA: ${{ inputs.server_sha || 'f9ac404bb366e121e3ff547c0668919b9acf59c4' }}
       UV_FROZEN: '1'
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       ELECTRON_MIRROR: https://github.com/electron/electron/releases/download/

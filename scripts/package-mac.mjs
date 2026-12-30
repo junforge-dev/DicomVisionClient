@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dirname } from 'node:path'
 import {
-  createMacBuildEnv, expandMacArch, normalizeReleaseMode, resolveSigningPlan
+  createMacBuildEnv, expandMacArch, normalizeReleaseMode, resolveSigningPlan, runElectronBuilder
 } from './mac-release-utils.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -85,8 +85,8 @@ if (!existsSync(stagedServerBundlePath) || !hasMacServerExecutable()) {
 
 const signingPlan = resolveSigningPlan(args)
 const buildEnv = createMacBuildEnv({ ...args, signingPlan })
-run('npx', [
-  'electron-builder', '--mac', 'dmg', 'zip', `--${args.arch}`, '--publish', 'never',
+runElectronBuilder([
+  '--mac', 'dmg', 'zip', `--${args.arch}`, '--publish', 'never',
   `-c.mac.identity=${signingPlan.identity ?? 'null'}`,
   '-c.afterPack=scripts/mac-after-pack.cjs',
   '-c.afterSign=scripts/mac-after-sign.cjs'

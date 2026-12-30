@@ -34,7 +34,8 @@ export function run(command, args, options = {}) {
   }
   if (!options.allowFailure && result.status !== 0) {
     const suffix = options.capture && result.stderr ? `\n${result.stderr}` : ''
-    throw new Error(`${command} ${args.join(' ')} failed with exit code ${result.status}${suffix}`)
+    const label = options.label ?? `${command} ${args.join(' ')}`
+    throw new Error(`${label} failed with exit code ${result.status}${suffix}`)
   }
 
   return result
@@ -107,26 +108,28 @@ export function runNpm(args, options = {}) {
   return run(npm.command, [...npm.baseArgs, ...args], options)
 }
 
-export function resolveElectronBuilderCommand() {
-  const binaryName = process.platform === 'win32' ? 'electron-builder.cmd' : 'electron-builder'
-  const localBinaryPath = resolve(clientRoot, 'node_modules', '.bin', binaryName)
-  if (existsSync(localBinaryPath)) {
-    return {
-      command: localBinaryPath,
-      baseArgs: []
-    }
+export function resolveElectronBuilderCommand(source = process.env) {
+  // npm exec would re-read .npmrc. @electron/get also applies Electron overrides
+  // to generic downloads, including the separate dmg-builder tool archive.
+  const env = { ...source }
+  const baseArgs = [resolve(clientRoot, 'node_modules', 'electron-builder', 'cli.js')]
+  for (const option of ['mirror', 'customDir', 'customFilename']) {
+    const snake = option.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase())
+    const keys = [
+      `ELECTRON_${snake.toUpperCase()}`,
+      `npm_config_electron_${option.toLowerCase()}`, `NPM_CONFIG_ELECTRON_${snake.toUpperCase()}`,
+      `npm_config_electron_${snake}`, `npm_package_config_electron_${option}`, `npm_package_config_electron_${snake}`
+    ]
+    const value = keys.map(key => env[key]?.trim()).find(Boolean)
+    if (value) baseArgs.push(`-c.electronDownload.${option}=${value}`)
+    for (const key of keys) delete env[key]
   }
-
-  const npm = resolveNpmCommand()
-  return {
-    command: npm.command,
-    baseArgs: [...npm.baseArgs, 'exec', 'electron-builder', '--']
-  }
+  return { command: process.execPath, baseArgs, env }
 }
 
 export function runElectronBuilder(args, options = {}) {
-  const builder = resolveElectronBuilderCommand()
-  return run(builder.command, [...builder.baseArgs, ...args], options)
+  const { command, baseArgs, env } = resolveElectronBuilderCommand(options.env)
+  return run(command, [...baseArgs, ...args], { ...options, env, label: 'electron-builder' })
 }
 
 export function getPackageVersion() {

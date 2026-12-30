@@ -1,3 +1,4 @@
+import { ChangedSeries, changedSeriesMessage, sourcesOfView } from '../views/changedSeries'
 import { boundedZoom, fittedScale, zoomRange } from '../views/zoomRange'
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { checkedClipToken, clipOrigin, type ClipStroke } from '../volume/volumeClipFrame'
@@ -31,7 +32,7 @@ import { createMprGesturePreview, MPR_GESTURE_PREVIEW } from '../segmentation/mp
 import { wireMprSegmentationConfig } from '../../measurements/mprSegmentationThreshold'
 import { petRangeRequest, petAutoRange, petWindowGuard, petWindowTarget } from '../operations/petIntensityRange'
 import { deliveryVersion, interruptSegmentation, MPR_SEGMENTATION_OFFLINE, segmentationOffline, segmentationRejected, segmentationRejectionText, settleSegmentation, type SegmentationDelivery } from '../segmentation/mprSegmentationDelivery'
-import { DRAWING_WARNING, getDrawingFrameIdentity, getPresentedFrameIdentity, getPresentedMprDataVersion } from '../../../rendering/presentedExportFrame'
+import { DRAWING_WARNING, isVolumeDataVersion, getDrawingFrameIdentity, getPresentedFrameIdentity, getPresentedMprDataVersion } from '../../../rendering/presentedExportFrame'
 import { rejectAnnotationEdit } from '../../annotations/annotationEditor'
 import type { DicomUploadProgress, LoadFolderResponse, postDicomUpload } from '../../../services/typedApi'
 import {
@@ -410,6 +411,7 @@ interface ViewerWorkspaceState {
 type WorkspaceStatusToastTone = 'info' | 'success' | 'warning' | 'error'
 
 interface WorkspaceStatusToast {
+  sourceChanged?: boolean
   id: number
   message: string
   tone: WorkspaceStatusToastTone
@@ -483,6 +485,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
   const isLoadingFolder = ref(false)
   const isViewLoading = ref(false)
   const seriesList = ref<FolderSeriesItem[]>([])
+  const registeredVersions = computed(() => new Map(seriesList.value.map(s => [s.seriesId, s.dataVersion])))
   const selectedSeriesId = ref('')
   const viewerTabs = ref<ViewerTabItem[]>([])
   const activeTabKey = ref('')
@@ -557,6 +560,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
       ? bindViewSilentlyWithAck(id) : Promise.resolve(false)
   })
   const workspaceDocument = useWorkspaceDocumentAccess({
+    seriesCornerInfoMap,
     captureStack: stackStaging.captureStack, stageStack: stackStaging.stageStack,
     series:seriesList,tabs:viewerTabs,active:activeTabKey,selected:selectedSeriesId,
     externalBusy:computed(()=>isLoadingFolder.value || isViewLoading.value),
@@ -698,16 +702,41 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
 
   // A successful upload or bind can precede decoding. Retire only the warning
   // for this recovery, once a replacement is actually visible in the active pane.
-  let reopenWarning: { id: number; tabKey?: string; missingViewId?: string } | undefined
+  let reopenWarning: {
+    id: number
+    tabKey?: string
+    missingViewId?: string
+    changedSources?: Map<string, string | undefined>
+  } | undefined
+  function showRenderError(detail: string, changedSources?: readonly string[]): void {
+    showStatusToast(detail, 'error')
+    if (changedSources?.length) {
+      if (statusToast.value) statusToast.value.sourceChanged = true
+      reopenWarning = {
+        id: statusToastId,
+        changedSources: new Map(changedSources.map(id => [id, registeredVersions.value.get(id)]))
+      }
+    }
+  }
   watch(() => {
     const toast = statusToast.value
     if (!toast || toast.id !== reopenWarning?.id) return
     const tab = activeTab.value
     if (!tab || (reopenWarning.tabKey && reopenWarning.tabKey !== tab.key)) return
     const viewId = getActiveViewIdForTab(tab)
-    if (viewId && viewId !== reopenWarning.missingViewId && getPresentedFrameIdentity(viewId, activeViewportKey.value)) {
-      return toast.id
+    if (!viewId || viewId === reopenWarning.missingViewId) return
+    const frame = getPresentedFrameIdentity(viewId, activeViewportKey.value)
+    if (!frame) return
+    const sources = reopenWarning.changedSources
+    if (sources) {
+      // Do not dismiss on an unrelated tab, a successful upload alone or
+      // a frame that still belongs to the previous registration.
+      const ids = sourcesOfView(tab, viewId)
+      if (!ids.some(id => sources.has(id) && registeredVersions.value.get(id) !== sources.get(id))) return
+      if (!ids.every(id => (ids.length === 1 ? frame.dataVersion : frame.sourceDataVersions?.[id]) ===
+        registeredVersions.value.get(id))) return
     }
+    return toast.id
   }, id => {
     if (id !== undefined && statusToast.value?.id === id) dismissStatusToast()
   }, { flush: 'post' })
@@ -1448,14 +1477,14 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
   const slabReadings = createMprSlabReading(
     key => viewerTabs.value.find(tab => tab.key === key),
     key => {
-      if (activeTabKey.value !== key || !socketMatchesOwner()) return
+      if (activeTabKey.value !== key || !socketMatchesOwner() || statusToast.value?.sourceChanged) return
       showStatusToast(locale.value === 'zh-CN' ? '厚层设置未确认，正在重新获取影像。'
         : 'Slab change not confirmed. Reloading the image.', 'warning')
       void views.renderTabInBackground(key, true)
     },
     () => activeTab.value,
     key => {
-      if (activeTabKey.value !== key || !socketMatchesOwner()) return
+      if (activeTabKey.value !== key || !socketMatchesOwner() || statusToast.value?.sourceChanged) return
       showStatusToast(locale.value === 'zh-CN' ? '翻层未确认，请核对当前显示的层号。'
         : 'Slice change not confirmed. Check the displayed slice number.', 'warning')
     }
@@ -1463,6 +1492,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
   provide(MPR_SLAB_READING, slabReadings)
   const fusionReadings = createFusionReading(id => views.findTabByViewId(id), id => {
     if (!activeTab.value || getActiveViewIdForTab(activeTab.value, activeViewportKey.value) !== id) return
+    if (statusToast.value?.sourceChanged) return
     showStatusToast(locale.value === 'zh-CN' ? '融合图像更新未确认，请核对显示的层号和色表。'
       : 'Fusion update not confirmed. Check the displayed slice and palette.', 'warning')
   })
@@ -3900,11 +3930,19 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
       return pending
     }
 
+    const pinned = pinWorkspaceRequest(backendOwner())
+    const expected = registeredVersions.value.get(seriesId)
     const request = loadTypedApi()
-      .then(({ postApi }) => postApi('GetCornerInfoApiV1DicomCornerInfoPost', { seriesId }))
-      .then((data) => {
-        const normalized = normalizeCornerInfo(data)
+      .then(({ getSeriesCorners }) => getSeriesCorners(seriesId, pinned))
+      .catch(error => {
+        if (error?.response?.status === 409) throw new ChangedSeries()
+        throw error
+      })
+      .then(({ data, version }) => {
         if (loadingSeriesCornerInfo.get(seriesId) !== request) return createEmptyCornerInfo()
+        if (expected !== registeredVersions.value.get(seriesId) ||
+            (expected !== undefined && (!isVolumeDataVersion(version) || version !== expected))) throw new ChangedSeries()
+        const normalized = normalizeCornerInfo(data)
         seriesCornerInfoMap.value = {
           ...seriesCornerInfoMap.value,
           [seriesId]: normalized
@@ -3950,7 +3988,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
     ensureSeriesCornerInfo,
     isViewLoading,
     message,
-    onBackgroundRenderError: detail => showStatusToast(detail, 'error'),
+    onBackgroundRenderError: showRenderError,
     onLayoutReset: discardLayoutDrops,
     onViewUnavailable: (notice) => {
       viewUnavailableNotice.value = notice
@@ -4274,6 +4312,36 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
       : null
   }
 
+  // A registration may have succeeded even if its response was lost. A
+  // cached series label or an unchanged logical ID cannot authenticate pixels.
+  function reportChangedView(tab: ViewerTabItem, viewId: string): void {
+    views.markSourceChanged(viewId)
+    const sources = sourcesOfView(tab, viewId)
+    if (tab.key === activeTabKey.value) showRenderError(changedSeriesMessage(locale.value), sources)
+    if (tab.viewType === 'Stack' || tab.viewType === 'PET') {
+      if (!tab.imageSrc) views.closeTab(tab.key)
+      else rollbackRemoteStackNavigation(viewId)
+    } else if (tab.viewType === 'CompareStack' || tab.viewType === 'Layout') {
+      rollbackRemoteStackNavigation(viewId)
+    }
+  }
+
+  function rejectChangedFrame(
+    tab: ViewerTabItem, viewId: string, version?: string | null, seriesId?: string | null,
+    paired?: Record<string, string>
+  ): boolean {
+    const sources = sourcesOfView(tab, viewId)
+    const changed = sources.some(id => {
+      const expected = registeredVersions.value.get(id)
+      if (expected === undefined) return false
+      const received = sources.length === 1 ? version : paired?.[id]
+      return !isVolumeDataVersion(received) || expected !== received ||
+        (sources.length === 1 && !!seriesId && id !== seriesId)
+    })
+    if (changed) reportChangedView(tab, viewId)
+    return changed
+  }
+
   function handleImageUpdate(...args: unknown[]): void {
     const normalized = normalizeImageUpdateArgs(args)
     if (!normalized) {
@@ -4290,7 +4358,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
     if (!tab) {
       return
     }
-    if (shouldDropStaleVolumeImageUpdate(tab, payload)) {
+    if (rejectChangedFrame(tab, viewId, payload.dataVersion, null, payload.sourceDataVersions) || shouldDropStaleVolumeImageUpdate(tab, payload)) {
       return
     }
     applyThreeDFrameTransportUpdate(payload)
@@ -4341,7 +4409,9 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
   }
 
   function handleSliceResult(header: SliceHeader, binary: ArrayBuffer | Uint8Array): void {
-    if (!socketMatchesOwner() || !header.viewId || !views.findTabByViewId(header.viewId)) return
+    if (!socketMatchesOwner() || !header.viewId) return
+    const tab = views.findTabByViewId(header.viewId)
+    if (!tab || rejectChangedFrame(tab, header.viewId, header.dataVersion, header.metadata?.seriesId, header.metadata?.sourceDataVersions)) return
     try {
       const view = acceptSlice(header, binary)
       if (view && socketMatchesOwner()) observeSocketSlice(header)
@@ -4367,7 +4437,10 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
   onBeforeUnmount(unsubscribeSlices)
   const unsubscribeSliceErrors = subscribeSliceErrors(error => {
     // Stack navigation failures are shown on the affected canvas, including Compare.
-    if (!error.reason) handleImageError(error)
+    if (error.reason === 'source-changed') {
+      const tab = views.findTabByViewId(error.viewId)
+      if (tab) reportChangedView(tab, error.viewId)
+    } else if (!error.reason) handleImageError(error)
   })
   onBeforeUnmount(unsubscribeSliceErrors)
 
@@ -4377,7 +4450,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
       return
     }
     const tab = views.findTabByViewId(viewId)
-    if (!tab || shouldDropStaleVolumeImageUpdate(tab, payload)) {
+    if (!tab || rejectChangedFrame(tab, viewId, payload.dataVersion, null, payload.sourceDataVersions) || shouldDropStaleVolumeImageUpdate(tab, payload)) {
       return
     }
     applyThreeDFrameTransportUpdate(payload)
@@ -4588,7 +4661,16 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
     }
   }
 
-  function handleImageError(error: ({ message?: string } & Partial<ViewImageResponse>) | undefined): void {
+  function handleImageError(error: ({ message?: string; code?: string } & Partial<ViewImageResponse>) | undefined): void {
+    if (error?.viewId && error.code === 'source-changed') {
+      const tab = views.findTabByViewId(error.viewId)
+      if (!tab) return
+      if (error.mprBatchId) views.failMprFrameBatch(error)
+      reportChangedView(tab, error.viewId)
+      if ((tab.viewType === 'MPR' && !Object.values(tab.viewportImages ?? {}).some(Boolean)) ||
+          (tab.viewType === '3D' && !tab.imageSrc)) views.closeTab(tab.key)
+      return
+    }
     if (error?.viewId && error.message === missingStackInstance) {
       rollbackRemoteStackNavigation(error.viewId)
       if (views.findTabByViewId(error.viewId)?.key === activeTabKey.value) {

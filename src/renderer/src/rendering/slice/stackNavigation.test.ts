@@ -25,8 +25,9 @@ function scroll(delta = 1, viewId = 'v') {
 function dragBy(drag: NonNullable<ReturnType<typeof beginStackRangeDrag>>, delta: number) {
   drag.move(getSliceViewport('v')!.requestedIndex! + delta, () => scroll(delta))
 }
-function reply(request: SliceRequest, type: string) {
+function reply(request: SliceRequest, type: string, version = 'version') {
   const h = header(request.sliceIndex!, type, request.viewId)
+  h.dataVersion = version
   h.requestId = request.requestId
   h.generation = request.generation
   const json = new TextEncoder().encode(JSON.stringify(h)), data = new ArrayBuffer(json.length + 8)
@@ -325,6 +326,27 @@ describe('Stack and PET navigation over a slow link', () => {
     const expected = action === 'close' ? 5 : 31
     expect(getSliceViewport('v')).toMatchObject({ source: 'slice:v:f' + expected, requestedIndex: expected })
     expect(errors).not.toHaveBeenCalled()
+  })
+
+  it.each(['Stack', 'PET'])('keeps the last verified %s plane when a registered series was replaced', async type => {
+    open(31, type)
+    vi.mocked(api.post).mockImplementationOnce(async (_, body) => reply(body as SliceRequest, type, 'replacement'))
+    scroll()
+    await tick(100)
+    expect(errors).toHaveBeenCalledWith({ viewId: 'v', reason: 'source-changed', message: 'Slice source changed.' })
+    expect(getSliceViewport('v')).toMatchObject({ source: 'slice:v:f31', requestedIndex: 31 })
+  })
+
+  it.each(['source-changed', 'another-conflict'])('recognizes a %s response while keeping the painted plane', async code => {
+    open()
+    const data = new TextEncoder().encode(JSON.stringify({ detail: { code } })).buffer
+    vi.mocked(api.post).mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data } })
+    scroll()
+    await tick(100)
+    expect(errors).toHaveBeenCalledWith(expect.objectContaining({
+      reason: code === 'source-changed' ? 'source-changed' : 'load-failure'
+    }))
+    expect(getSliceViewport('v')).toMatchObject({ source: 'slice:v:f31', requestedIndex: 31 })
   })
 
   it('recovers from a failed latest request and ignores a late failure of the obsolete one', async () => {

@@ -21,6 +21,45 @@ export function layoutIdentity(root:HTMLElement,scope:CprPngScope) {
     p.box.x-box.x,p.box.y-box.y,p.box.width,p.box.height,p.canvas.width,p.canvas.height])])
 }
 
+// WebKit can add EXIF even to a new canvas. Only handle canvas-generated
+// bytes here. Keep image and color chunks intact, without re-encoding pixels.
+const pngSignature = [137, 80, 78, 71, 13, 10, 26, 10]
+const metadata = new Set(['eXIf', 'tEXt', 'iTXt', 'zTXt'])
+export function stripCanvasPngMetadata(bytes: Uint8Array): Uint8Array {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const invalid = () => new Error('Invalid canvas PNG')
+  if (!pngSignature.every((byte, index) => bytes[index] === byte)) throw invalid()
+
+  const keep: Uint8Array[] = []
+  let start = 0, removed = 0, hasPixels = false
+  for (let offset = 8; offset + 12 <= bytes.length;) {
+    const length = view.getUint32(offset)
+    const end = offset + length + 12
+    const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8))
+    if (end > bytes.length || (offset === 8 && (type !== 'IHDR' || length !== 13))) throw invalid()
+    if (metadata.has(type)) {
+      keep.push(bytes.subarray(start, offset))
+      removed += end - offset
+      start = end
+    }
+    if (type === 'IDAT') hasPixels = true
+    if (type === 'IEND') {
+      if (length || end !== bytes.length || !hasPixels) throw invalid()
+      if (!removed) return bytes
+      const output = new Uint8Array(bytes.length - removed)
+      let cursor = 0
+      for (const part of keep) {
+        output.set(part, cursor)
+        cursor += part.length
+      }
+      output.set(bytes.subarray(start), cursor)
+      return output
+    }
+    offset = end
+  }
+  throw invalid()
+}
+
 export async function captureCprPng(root:HTMLElement,scope:CprPngScope,zh:boolean):Promise<Uint8Array> {
   const {panes,box}=layout(root,scope),ratio=window.devicePixelRatio || 1
   const width=Math.round(box.width*ratio),height=Math.round(box.height*ratio)
@@ -57,5 +96,5 @@ export async function captureCprPng(root:HTMLElement,scope:CprPngScope,zh:boolea
     } finally {URL.revokeObjectURL(url)}
   }
   const blob=await new Promise<Blob>((resolve,reject)=>out.toBlob(b=>b?resolve(b):reject(new Error('PNG encoding failed')),'image/png'))
-  return new Uint8Array(await blob.arrayBuffer())
+  return stripCanvasPngMetadata(new Uint8Array(await blob.arrayBuffer()))
 }

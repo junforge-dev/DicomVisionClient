@@ -19,6 +19,7 @@ import { copySliceDisplays, getSliceViewport, invalidateCachedSeries, resizeSlic
 import { getBackendOrigin, onApiBaseURLChange, resolveBackendAssetUrl } from '../../../services/apiBase'
 import { getWorkspaceId, onWorkspaceIdRotation, pinWorkspaceRequest, workspaceHeaders } from '../../../services/workspaceIdentity'
 import { stripVolumeCornerInfo } from '../../ui/viewportCornerInfo'
+import { changedSeriesMessage, isChangedSeries, sourcesOfView } from './changedSeries'
 import {
   bindInitialViewWithAck,
   FIRST_STACK_TRANSFER_LIMIT_MS,
@@ -246,7 +247,7 @@ interface ViewerWorkspaceViewsOptions {
   isViewLoading: Ref<boolean>
   message: Ref<string>
   onViewUnavailable?: (notice: ViewUnavailableNotice) => void
-  onBackgroundRenderError?: (message: string) => void
+  onBackgroundRenderError?: (message: string, changedSources?: readonly string[]) => void
   ensureBackendConnection?: () => Promise<void>
   onBeforeCloseTab?: (tab: ViewerTabItem) => void
   onLayoutReset?: (tabKey: string) => void
@@ -807,6 +808,9 @@ export function resolveLocalAiDisplayTarget(tab: ViewerTabItem | null, viewportK
 export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   const viewSizeCache = new Map<string, string>()
   const viewSizeRequests = new Map<string, ViewSizeRequests>()
+  // The server never reuses an expired view ID. Retrying its initial
+  // bind or size on every layout pass cannot recover it.
+  const staleSourceViews = new Set<string>()
   const initialViewBindings = new Map<string, InitialViewBinding>()
   const initialPanePresets = new Map<string, string>()
   let disposed = false
@@ -818,6 +822,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     for (const viewId of new Set(options.viewerTabs.value.flatMap(getTabViewIds))) options.onReleaseView?.(viewId)
     viewSizeRequests.forEach(clearPendingStack)
     viewSizeRequests.clear()
+    staleSourceViews.clear()
     initialViewBindings.forEach(entry => entry.resume?.())
     initialViewBindings.clear()
     initialPanePresets.clear()
@@ -1225,6 +1230,11 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     closeTab(tabKey)
   }
 
+  function notifySourceChanged(...seriesIds: string[]): void {
+    options.message.value = changedSeriesMessage(locale.value)
+    options.onBackgroundRenderError?.(options.message.value, seriesIds)
+  }
+
   function handleOpenSeriesViewFailure(error: unknown, seriesId: string, viewType: ViewType, tabKey: string): void {
     const detail = resolveBackendErrorDetail(error)
     const guardedViewType = viewType === 'MPR' || viewType === '3D' || viewType === '4D' ? viewType : null
@@ -1232,6 +1242,10 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       closeTab(tabKey)
     } else {
       closeIncompleteTab(tabKey)
+    }
+    if (isChangedSeries(error)) {
+      notifySourceChanged(seriesId)
+      return
     }
     if (isSeriesMissingError(error)) {
       removeSeries(seriesId)
@@ -1755,11 +1769,19 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     if (ownerRevision !== revision) throw new Error('workspace-changed')
   }
 
+  // A completed import can change the registration while the browser still
+  // shows the earlier row (for example if the HTTP response was lost).
+  function selectedDataVersion(seriesId: string) {
+    return options.seriesList.value.find(series => series.seriesId === seriesId)?.dataVersion
+  }
+
   async function createOwnedView(payload: ViewCreateRequest) {
     const revision = ownerRevision
+    const expectedDataVersion = selectedDataVersion(payload.seriesId)
     const { postApi } = await loadTypedApi()
     checkOwner(revision)
-    const result = await postApi('CreateViewApiV1ViewCreatePost', payload)
+    const result = await postApi('CreateViewApiV1ViewCreatePost',
+      expectedDataVersion ? { ...payload, expectedDataVersion } : payload)
     checkOwner(revision)
     return result
   }
@@ -1821,10 +1843,14 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     owner: { origin: string; workspace: string },
     release: (ids: string[]) => void
   ): Promise<Record<FusionPaneKey, string>> {
+    const expectedDataVersion = selectedDataVersion(ctSeriesId)
+    const expectedSecondaryDataVersion = selectedDataVersion(petSeriesId)
     const { postApi } = await loadTypedApi()
     return createPaneViewIds(FUSION_PANE_KEYS, paneKey => postApi('CreateViewApiV1ViewCreatePost', {
       seriesId: ctSeriesId,
       secondarySeriesId: petSeriesId,
+      ...(expectedDataVersion && { expectedDataVersion }),
+      ...(expectedSecondaryDataVersion && { expectedSecondaryDataVersion }),
       viewType: getCreateViewTypeForFusionPane(paneKey),
       fusionPaneRole: paneKey,
       viewGroupKey
@@ -5248,8 +5274,17 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     if (frame?.mode === 'remote' && frame.frameId && isVolumeDataVersion(frame.dataVersion)) return current
   }
 
+  function markSourceChanged(viewId: string): void {
+    if (!findTabByViewId(viewId)) return
+    staleSourceViews.add(viewId)
+    forgetInitialBinding(viewId)
+    clearPendingStack(viewSizeRequests.get(viewId))
+    viewSizeRequests.delete(viewId)
+    viewSizeCache.delete(viewId)
+  }
+
   async function postViewSizeUpdate(update: ViewSizeUpdate | null, binding: 'auto' | 'silent' | 'confirmed' = 'auto'): Promise<void> {
-    if (disposed || !update) {
+    if (disposed || !update || staleSourceViews.has(update.viewId)) {
       return
     }
     if (getSliceViewport(update.viewId)) {
@@ -5268,7 +5303,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     const current = () => viewSizeRequests.get(update.viewId) === requests
     await requests.deduper.run(update, binding === 'auto', async () => {
       const { postApi } = await loadTypedApi()
-      if (!current()) return
+      if (!current() || staleSourceViews.has(update.viewId)) return
       // setSize already schedules a frame for subscribers. A layout resize
       // can race the initial silent bind, so share its acknowledgement.
       const initialBinding = initialViewBindings.get(update.viewId)
@@ -5333,7 +5368,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
         conditionalVolumeResize = response?.success === true && response.viewId === update.viewId && volumeSession?.() === true
       } catch (error) {
         if (!current()) return
-        if (requests.pendingStack?.sent === update.size) failInitialStackFrame(update.viewId)
+        if (isChangedSeries(error)) markSourceChanged(update.viewId)
+        else if (requests.pendingStack?.sent === update.size) failInitialStackFrame(update.viewId)
         throw error
       }
       if (!current()) return
@@ -5579,6 +5615,11 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   function reportBackgroundRenderError(tabKey: string, viewIds: string[], error: unknown): void {
     const active = options.viewerTabs.value.find(item => item.key === options.activeTabKey.value)
     if (!active || active.key !== tabKey || !getTabViewIds(active).some(id => viewIds.includes(id))) return
+    if (isChangedSeries(error)) {
+      const changed = viewIds.filter(id => staleSourceViews.has(id)).flatMap(id => sourcesOfView(active, id))
+      notifySourceChanged(...new Set(changed))
+      return
+    }
     const detail = resolveBackendErrorDetail(error)
     const title = viewMessage('影像渲染失败，请重试或重新加载序列。', 'Could not render the image. Retry or reload the series.')
     const message = detail ? title + ' ' + detail : title
@@ -6243,6 +6284,10 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       if (current() && options.activeTabKey.value === tabKey) options.message.value = ''
     } catch (error) {
       if (!current() || (accepted ? options.activeTabKey.value !== tabKey : !requested())) return
+      if (isChangedSeries(error)) {
+        notifySourceChanged(ctSeriesId, petSeriesId)
+        return
+      }
       const message = getBackendStatusCode(error) === 422
         ? viewMessage(
           '无法融合这组 PET/CT。请核对患者标识、签发机构和空间信息。',
@@ -6408,6 +6453,10 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       if (!current()) return
       finishViewLoading(loading)
       closeIncompleteTab(tabKey)
+      if (isChangedSeries(error)) {
+        notifySourceChanged(sourceSeriesId, targetSeriesId)
+        return
+      }
       options.message.value = viewMessage('2D 对比视图打开失败。', 'Failed to open the 2D compare view.')
       console.error(viewerDiagnostic('Failed to open a compare view.', error))
     } finally {
@@ -6450,7 +6499,10 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       }
     } catch (error) {
       revokeLayoutSlotImages(seeded)
-      if (current()) options.message.value = resolveBackendErrorDetail(error) || viewMessage('布局窗口加载失败。', 'Failed to load the layout viewport.')
+      if (current()) {
+        if (isChangedSeries(error)) notifySourceChanged(sourceSeries.seriesId)
+        else options.message.value = resolveBackendErrorDetail(error) || viewMessage('布局窗口加载失败。', 'Failed to load the layout viewport.')
+      }
       return
     } finally {
       layoutOpenRequests.finish(sourceKey, request.token)
@@ -6633,7 +6685,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       return current()
     } catch (error) {
       if (current()) {
-        options.message.value = resolveBackendErrorDetail(error) || viewMessage('布局窗口加载失败。', 'Failed to load the layout viewport.')
+        if (isChangedSeries(error)) notifySourceChanged(payload.series.seriesId)
+        else options.message.value = resolveBackendErrorDetail(error) || viewMessage('布局窗口加载失败。', 'Failed to load the layout viewport.')
       }
       return false
     } finally {
@@ -6725,6 +6778,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     const uniqueViewIds = Array.from(new Set(viewIds.filter((viewId): viewId is string => Boolean(viewId))))
     uniqueViewIds.forEach((viewId) => {
       volumesAwaitingConfig.delete(viewId)
+      staleSourceViews.delete(viewId)
       forgetInitialBinding(viewId)
       initialPanePresets.delete(viewId)
       clearPendingStack(viewSizeRequests.get(viewId))
@@ -6843,6 +6897,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     activateTab,
     retireWorkspace,
     failInitialStackFrame,
+    markSourceChanged,
     closeTab,
     closeOtherTabs,
     ensureMprVolumeView,

@@ -1,3 +1,4 @@
+import { readdir } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { fixturePath } from './support/fixturePath'
 import { confirmWebUpload } from './web-upload'
@@ -6,9 +7,13 @@ test('mobile probe reads the painted original and clears on navigation and rotat
   test.skip(!isMobile)
   await page.setViewportSize({ width: 320, height: 568 })
   await page.goto('/m')
+  // Playwright can miss WebKit's directory input event even when the review dialog is open.
+  const phase = ['e2e-four-d-series', '0']
+  const files = (await readdir(fixturePath(...phase))).filter(name => name.endsWith('.dcm')).sort()
+  expect(files).toHaveLength(16)
   const picker = page.waitForEvent('filechooser')
-  await page.getByTestId('mobile-load-local').tap()
-  await (await picker).setFiles(fixturePath('e2e-four-d-series', '0'))
+  await page.getByTestId('mobile-load-files').tap()
+  await (await picker).setFiles(files.map(name => fixturePath(...phase, name)))
   await confirmWebUpload(page)
   const slider = page.getByTestId('mobile-slice-range')
   const image = page.locator('canvas.viewer-numeric-slice:visible, img.viewer-image-buffer--active:visible').first()

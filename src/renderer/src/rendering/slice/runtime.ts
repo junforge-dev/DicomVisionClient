@@ -49,7 +49,7 @@ const measurementDrafts = new Set<string>()
 type SliceListener = (view: SliceViewport) => void
 const listeners = new Map<SliceListener, 'all' | 'display'>()
 const navigationListeners = new Set<(viewId: string) => void>()
-interface SliceError { viewId: string; message: string; reason?: 'download-timeout' | 'load-failure' }
+interface SliceError { viewId: string; message: string; reason?: 'download-timeout' | 'load-failure' | 'source-changed' }
 const sliceErrors = new Set<(error: SliceError) => void>()
 onMeasurementStorageError((viewId, message) => sliceErrors.forEach(listener => listener({ viewId, message })))
 const sliceCache = new SliceCache((typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 64 : 128) * 1024 * 1024)
@@ -344,17 +344,21 @@ const SLICE_IDLE_MS = 15_000
 const SLICE_TIMEOUT_MS = 60_000
 
 class SliceDownloadTimeout extends Error {}
+class SliceSourceChanged extends Error {}
 
 export const missingStackInstance = 'DICOM instance does not contain SOPInstanceUID'
 
-function isMissingStackInstance(error: unknown): boolean {
-  if (!isAxiosError(error) || error.response?.status !== 400) return false
-  const data = error.response.data
-  if (!(data instanceof ArrayBuffer) || data.byteLength > 4096) return false
+function sliceFailureReason(error: unknown): 'missing' | 'changed' | null {
+  if (!isAxiosError(error) || !error.response) return null
+  const { status, data } = error.response
+  // Browser and embedded contexts can have distinct ArrayBuffer prototypes.
+  if ((status !== 400 && status !== 409) || !Number.isSafeInteger(data?.byteLength) || data.byteLength > 4096) return null
   try {
-    return JSON.parse(new TextDecoder().decode(data))?.detail === missingStackInstance
+    const detail = JSON.parse(new TextDecoder().decode(data))?.detail
+    if (status === 409 && detail?.code === 'source-changed') return 'changed'
+    return status === 400 && detail === missingStackInstance ? 'missing' : null
   } catch {
-    return false
+    return null
   }
 }
 
@@ -431,11 +435,12 @@ function requestStackIndex(view: SliceViewport, index: number): void {
       const current = viewports.get(viewId)?.frame.header
       if (h.requestId !== requestId || h.generation !== generation || h.viewId !== viewId ||
           (m.viewId != null && m.viewId !== viewId) || m.slice_info?.current !== sliceIndex ||
-          m.slice_info.total !== source.metadata.slice_info?.total || m.viewType !== source.metadata.viewType ||
-          m.seriesId !== source.metadata.seriesId || h.dataVersion !== source.dataVersion ||
+          m.viewType !== source.metadata.viewType ||
           current?.dataVersion !== source.dataVersion || current.metadata.seriesId !== source.metadata.seriesId) {
         throw new Error('The slice response does not match the requested Stack frame.')
       }
+      if (m.seriesId !== source.metadata.seriesId || h.dataVersion !== source.dataVersion ||
+          m.slice_info.total !== source.metadata.slice_info?.total) throw new SliceSourceChanged()
       return frame
     }, frame => {
       const previous = viewports.get(viewId)
@@ -456,11 +461,14 @@ function requestStackIndex(view: SliceViewport, index: number): void {
       if (current) restoreStackPosition(current)
       // Keep network and decoder details out of the UI. A missing instance
       // retains its existing explanation and source recovery action.
-      const failure: SliceError = error instanceof SliceDownloadTimeout
-        ? { viewId, message: 'Slice download timed out.', reason: 'download-timeout' }
-        : isMissingStackInstance(error)
-          ? { viewId, message: missingStackInstance }
-          : { viewId, message: 'Slice loading failed.', reason: 'load-failure' }
+      const reason = sliceFailureReason(error)
+      const failure: SliceError = error instanceof SliceSourceChanged || reason === 'changed'
+        ? { viewId, message: 'Slice source changed.', reason: 'source-changed' }
+        : error instanceof SliceDownloadTimeout
+          ? { viewId, message: 'Slice download timed out.', reason: 'download-timeout' }
+          : reason === 'missing'
+            ? { viewId, message: missingStackInstance }
+            : { viewId, message: 'Slice loading failed.', reason: 'load-failure' }
       sliceErrors.forEach(listener => listener(failure))
     })
     sliceQueues.set(viewId, queue)

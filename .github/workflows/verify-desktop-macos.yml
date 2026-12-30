@@ -20,10 +20,10 @@ jobs:
           - runner: macos-15-intel
             arch: x64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 55
     env:
       ARCH: ${{ matrix.arch }}
-      SERVER_SHA: 'a026cf17b55fa99b7832886fdce8081077636a06'
+      SERVER_SHA: 'f9ac404bb366e121e3ff547c0668919b9acf59c4'
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       ELECTRON_MIRROR: https://github.com/electron/electron/releases/download/
       npm_config_electron_mirror: https://github.com/electron/electron/releases/download/
@@ -66,11 +66,15 @@ jobs:
           python -m pip install --disable-pip-version-check uv==0.11.26
           uv sync --frozen --python 3.13
 
-      - name: Check startup logic and create runner-only packages
+      - name: Install locked desktop dependencies and check startup isolation
         working-directory: DicomVisionClient
         run: |
           npm ci --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
           node_modules/.bin/vitest run src/main/startupCheck.test.ts
+
+      - name: Create local ZIP and DMG on this runner
+        working-directory: DicomVisionClient
+        run: |
           npm run release:mac -- --arch "$ARCH" --sign never --notarize never
 
       - name: Verify ZIP, DMG, hidden reader and embedded service shutdown

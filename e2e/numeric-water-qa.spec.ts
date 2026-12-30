@@ -30,7 +30,7 @@ async function openWaterQa(page: Page, input: string | { name: string; mimeType:
   return { report, canvas }
 }
 
-test('water report follows the visible numeric CT slice', async ({ page, isMobile }, testInfo) => {
+test('water report follows the visible numeric CT slice', async ({ page, browserName, isMobile }, testInfo) => {
   test.skip(isMobile || process.env.VITE_CLIENT_SLICE_RENDERING !== '1')
   const { report, canvas } = await openWaterQa(page, fixturePath('e2e-water-series'))
   const value = report.locator('tr').filter({ hasText: '准确性' }).locator('td')
@@ -68,8 +68,13 @@ test('water report follows the visible numeric CT slice', async ({ page, isMobil
   try {
     await printPage.setContent((await page.locator('iframe[title="QA 报告预览"]').getAttribute('srcdoc'))!)
     await printPage.locator('img').evaluate(img => (img as HTMLImageElement).decode())
-    const pdf = await printPage.pdf({ format: 'A4', preferCSSPageSize: true, path: testInfo.outputPath('water-qa.pdf') })
-    expect(pdf.subarray(0,5).toString()).toBe('%PDF-')
+    await printPage.emulateMedia({ media: 'print' })
+    await expect(printPage.locator('body')).toContainText(expected + ' HU')
+    await expect(printPage.locator('img').first()).toBeVisible()
+    if (browserName === 'chromium') {
+      const pdf = await printPage.pdf({ format: 'A4', preferCSSPageSize: true, path: testInfo.outputPath('water-qa.pdf') })
+      expect(pdf.subarray(0,5).toString()).toBe('%PDF-')
+    }
   } finally { await printPage.close() }
   await page.keyboard.press('Escape')
   await expect(page.locator('iframe[title="QA 报告预览"]')).toHaveCount(0)

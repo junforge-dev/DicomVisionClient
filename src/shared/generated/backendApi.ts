@@ -1892,6 +1892,8 @@ export interface ViewCreateRequest {
   seriesId: string
   viewType: 'Stack' | 'MPR' | '3D' | 'PET' | 'AX' | 'COR' | 'SAG' | 'FusionCTAxial' | 'FusionPETAxial' | 'FusionOverlayAxial' | 'FusionPETCoronalMip'
   secondarySeriesId?: string | null
+  expectedDataVersion?: string
+  expectedSecondaryDataVersion?: string
   fusionPaneRole?: string | null
   viewGroupKey?: string | null
   fourDPhaseIndex?: number | null

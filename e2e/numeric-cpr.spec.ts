@@ -506,6 +506,8 @@ for(const [label,folder] of fixtures) test('CPR calibrated plane measurements pe
   await page.getByTitle('导出 CPR PNG').click()
   const savedPng=await png
   if(label==='synthetic MR')await savedPng.saveAs(test.info().outputPath('cpr-measured-mr.png'))
+  // Mouse and box coordinates are CSS pixels. The PNG uses the display scale.
+  const ratio=await page.evaluate(()=>window.devicePixelRatio)
   const ink=await page.evaluate(async ({data,l,r,row,edge,bottom,top})=>{
     const im=new Image();im.src='data:image/png;base64,'+data;await im.decode()
     const canvas=document.createElement('canvas');canvas.width=im.width;canvas.height=im.height
@@ -516,10 +518,13 @@ for(const [label,folder] of fixtures) test('CPR calibrated plane measurements pe
     let line=0,roi=0
     for(let x=l+3;x<r-3;x++)if(near.some(d=>green(x,row+d)))line++
     for(let y=top+3;y<bottom-3;y++)if(near.some(d=>green(edge+d,y)))roi++
-    return [line/(r-l-6),roi/(bottom-top-6)]
-  },{data:(await readFile((await savedPng.path())!)).toString('base64'),l:x-box.x,r:X-box.x,row:y-box.y,
-    edge:right-box.x,top:top-box.y,bottom:bottom-box.y})
-  expect(Math.min(...ink)).toBeGreaterThan(.85)
+    return {width:im.width,height:im.height,line:line/(r-l-6),roi:roi/(bottom-top-6)}
+  },{data:(await readFile((await savedPng.path())!)).toString('base64'),
+    l:(x-box.x)*ratio,r:(X-box.x)*ratio,row:(y-box.y)*ratio,
+    edge:(right-box.x)*ratio,top:(top-box.y)*ratio,bottom:(bottom-box.y)*ratio})
+  expect(ink.width).toBe(Math.round(box.width*ratio))
+  expect(ink.height).toBe(Math.round(box.height*ratio))
+  expect(Math.min(ink.line,ink.roi)).toBeGreaterThan(.85)
   await section.locator('..').hover()
   await page.mouse.wheel(0,80);await expect(section).toHaveAttribute('data-column','1')
   await expect(roi).toHaveCount(0)
@@ -868,6 +873,9 @@ test.describe('CPR result PNG',()=>{
       await exportScope.selectOption(scope)
       const target=scope==='combined'?page.locator('.cpr-panes'):page.getByTestId('cpr-'+scope)
       const size=(await target.boundingBox())!, ratio=await page.evaluate(()=>devicePixelRatio)
+      // Move keyboard focus off the separator. WebKit draws its focus ring
+      // over the adjacent image, and that UI is not part of the exported SVG.
+      await exportScope.focus()
       const screenshot=await page.screenshot({animations:'disabled'})
       const roles=mode==='focused'?['section']:mode==='reading'?['strip','section']:scope==='combined'?['source','secondary','strip','section']:[scope]
       const regions=await Promise.all(roles.map(async role=>{

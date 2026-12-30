@@ -1,6 +1,6 @@
 import { computed, onScopeDispose, ref, watch, type InjectionKey, type Ref } from 'vue'
 import type { DicomTagsResponse, SourceIdentity } from '@shared/generated/backendApi'
-import type { FolderSeriesItem, ViewerTabItem } from '../../../types/viewer'
+import type { CornerInfo, FolderSeriesItem, ViewerTabItem } from '../../../types/viewer'
 import { bindWorkspaceSources, decodeWorkspaceDocument, encodeWorkspaceDocument, type StackWorkspaceEntry, type WorkspaceDocument } from '../../../rendering/workspace/workspaceDocument'
 import { createTab } from '../views/viewerWorkspaceTabs'
 import { isPetSeries } from '../views/seriesViewSupport'
@@ -11,12 +11,13 @@ interface MeasurementCommit { commit():void; rollback():void }
 
 interface Options {
   series:Ref<FolderSeriesItem[]>; tabs:Ref<ViewerTabItem[]>; active:Ref<string>; selected:Ref<string>
+  seriesCornerInfoMap:Ref<Record<string,CornerInfo>>
   externalBusy:Readonly<Ref<boolean>>; scope:()=>string
   identify:(ids:string[], signal:AbortSignal)=>Promise<SourceIdentity[]>
   tags:(id:string,index:number,signal:AbortSignal,expectedDataVersion?:string)=>Promise<DicomTagsResponse>
   captureStack:(tab:ViewerTabItem,signal:AbortSignal)=>Promise<Omit<StackWorkspaceEntry,'source'|'type'>|null>
   stageStack:(series:FolderSeriesItem,entry:StackWorkspaceEntry,signal:AbortSignal)=>Promise<{
-    tab:ViewerTabItem;dispose:()=>void|Promise<void>;edits?:MeasurementCommit
+    tab:ViewerTabItem;seriesCornerInfo:CornerInfo;dispose:()=>void|Promise<void>;edits?:MeasurementCommit
   }>
   locate:(signal:AbortSignal)=>Promise<boolean>
   resetViewport:()=>void
@@ -54,7 +55,7 @@ export function useWorkspaceDocumentAccess(o:Options) {
     // Observe identities here; capture() independently compares all portable display/measurement state.
     const stop=watch([o.scope,o.externalBusy,()=>o.tabs.value.length,...(trackView ? [
       o.series,o.selected,o.active,
-      ()=>JSON.stringify(o.series.value.map(s=>[s.seriesId,s.instanceCount])),
+      ()=>JSON.stringify(o.series.value.map(s=>[s.seriesId,s.instanceCount,s.dataVersion])),
       ()=>JSON.stringify(o.tabs.value.map(t=>[t.key,t.seriesId,t.viewType,t.viewId,t.imageSrc,t.tagIndex,t.tagIsLoading,t.tagLoadError]))
     ] : [])],()=>ctrl.abort(),{flush:'sync'})
     const check=()=>{if (disposed || ctrl.signal.aborted || owner!==o.scope()) fail('workspace-changed')}
@@ -117,9 +118,11 @@ export function useWorkspaceDocumentAccess(o:Options) {
       check()
       const items=bound.map(id=>available.find(s=>s.seriesId===id)!)
       const tabs:ViewerTabItem[]=[]
+      const seriesCorners=new Map<string,CornerInfo>()
       const disposers:(()=>void|Promise<void>)[]=[]
       const edits:MeasurementCommit[]=[], attempted:MeasurementCommit[]=[]
       const before={series:o.series.value,tabs:o.tabs.value,selected:o.selected.value,active:o.active.value}
+      let previousCorners:Record<string,CornerInfo>|undefined
       let publishing=false
       try {
         for (const entry of doc.tabs) {
@@ -133,6 +136,7 @@ export function useWorkspaceDocumentAccess(o:Options) {
               fail('workspace-changed')
             if (Boolean(entry.measurements?.length)!==Boolean(staged.edits)) fail('workspace-changed')
             if (staged.edits) edits.push(staged.edits)
+            seriesCorners.set(s.seriesId,staged.seriesCornerInfo)
             tabs.push(staged.tab)
             continue
           }
@@ -159,6 +163,11 @@ export function useWorkspaceDocumentAccess(o:Options) {
         for(const edit of edits) { attempted.push(edit); edit.commit() }
         o.resetViewport()
         publishing=true
+        // Later frames merge against the same series labels as the first one.
+        if (seriesCorners.size) {
+          previousCorners=o.seriesCornerInfoMap.value
+          o.seriesCornerInfoMap.value={...previousCorners,...Object.fromEntries(seriesCorners)}
+        }
         o.series.value=[...items,...before.series.filter(s=>!bound.includes(s.seriesId))]
         o.tabs.value=tabs
         o.selected.value=doc.selected===null?'':items[doc.selected].seriesId
@@ -166,6 +175,7 @@ export function useWorkspaceDocumentAccess(o:Options) {
       } catch (error) {
         try {
           if (publishing) {
+            if (previousCorners) o.seriesCornerInfoMap.value=previousCorners
             o.tabs.value=before.tabs; o.series.value=before.series
             o.selected.value=before.selected; o.active.value=before.active
           }
