@@ -253,6 +253,14 @@ def check_decoders(executable):
             result["segRoundtripVoxels"] == 16, "Frozen codec or SEG round trip failed")
 
 
+def reader_mode(phase, output):
+    if output.strip() == f"default {phase} passed":
+        return "default"
+    if phase in ("baseline", "rollback") and output.strip() == f"isolated {phase} passed":
+        return "legacy-vtk-isolated"
+    raise RuntimeError("Missing installed reader acknowledgement")
+
+
 def exercise(work):
     require_disposable_host(os.environ)
     require(sys.platform == "win32" and work.parent.samefile(os.environ["RUNNER_TEMP"]), "Hosted temp path required")
@@ -295,9 +303,9 @@ def exercise(work):
     def reader(phase):
         output = subprocess.check_output(["node", CLIENT / "e2e/check-installed-windows.mjs", phase,
                                           target / EXE, profile, phantom], timeout=300, text=True)
-        require(output.strip().endswith(f"{phase} passed"), "Missing installed reader acknowledgement")
+        mode = reader_mode(phase, output)
         report("Installed reader", phase=phase, markers=["left", "right", "left"], owned_service=True,
-               checked_profile=True, shutdown=True)
+               checked_profile=True, shutdown=True, startup=mode, default_startup_passed=mode == "default")
 
     with (
         offline_apps([old, new, target / EXE, target / BACKEND]),

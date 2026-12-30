@@ -104,6 +104,18 @@ WEB_PORT=127.0.0.1:18082 VITE_CLIENT_SLICE_RENDERING=1 \
 3. **手工定制的站点请继续按原方式更新。** 上传更新会核对原模板中 `backend` 的 `/data` 挂载和默认卷声明，发现目录绑定、外置卷或非标准布局时会提前停止。该检查只识别模板的常见改动。历史命令行参数、外置配置和其他手工改动仍需人工核对，源码标记也不能证明挂载一致。若没有可核实的部署记录，先查清旧项目和 `/data`，再决定是否迁移。
 4. 如需回退，先暂停写入并核实没有在途部署。保存失败现场，用备份的配套源码、模板、环境和原项目名恢复，再检查挂载、代理、`/health`、`/` 和 `/m`。不要运行 `down -v`。旧版部署脚本可能覆盖 `.env`，不要直接用它恢复自定义站点。
 
+**回退官方 3.6.0 静态包。** 旧版 `sw.js` 激活时会删除同源下其他应用的 Cache Storage，并可能在断网时返回上次访问的页面。请保留 3.6.1 的缓存脚本、入口重新验证规则和访问控制。先在隔离环境验证，勿将旧包原样解压到运行站点。
+
+在 3.6.1 客户端根目录执行以下命令。输入须为未修改的原版 ZIP，输出须为尚不存在、位于站点外的目录。命令会校验归档摘要，保留旧版页面和资源，只替换 `sw.js`。它不会部署或修改输入包。
+
+```sh
+python3 scripts/prepare_web_rollback.py DicomVision-web-v3.6.0.zip rollback-web
+```
+
+使用配套的 3.6.0 后端和独立测试数据。旧版后端没有新版的数据源限制，不能依靠新版环境变量限制它。只在受信任的隔离环境中演练。检查登录、设置、其他应用的测试缓存和一套合成图像。确认断网重新打开 `/m` 只显示重试页。重新升级后再核对授权与上传目的地。
+
+**Rolling back the 3.6.0 static site.** The original worker can erase unrelated same-origin caches and serve a previous page offline. Run the command above from the 3.6.1 client checkout with the unchanged release ZIP and a new staging directory. Keep the current worker, entry revalidation and access gateway. Pair the staged frontend with the old backend in a trusted, isolated environment only. The old service lacks the new data-source restrictions. Check settings, other applications’ caches, offline navigation and synthetic image loading before restoring access.
+
 **从旧版 Actions 切换来源。** 3.6.0 自动部署可能已把完整 HTTPS 地址写入站点的 `deploy/.env`。请先在受管目录外备份该文件。沿用原地址前，须核实它确实是本站授权的后端。若改为 `same-origin`，先确认当前站点已代理 API 和 WebSocket，再将旧文件中的 `PUBLIC_ORIGIN` 与两个仓库的 `JDCLOUD_PUBLIC_ORIGIN` 一并更新。外层终止 TLS 时按下表配置浏览器来源。原文件仍保留完整地址而工作流改用 `same-origin` 时，上传过程会在切换源码前停止。自动备份仅包含切换时的文件。
 
 **回退到 3.6.0。** 原版 `docker-compose.yml` 在 `services.backend.environment.CORS_ORIGINS` 直接指定了通配符。单改进程变量或 `.env` 无法覆盖。请保留旧模板原件，将站点专用覆盖文件放到所有 `-f` 参数的最后，向该字段传入列有实际浏览器来源的 JSON 数组字符串。3.6.0 不识别 `same-origin` 来源标记。恢复前先用相同参数检查 `config` 中的最终名单、项目、端口和卷，再在受控入口核验浏览器访问限制。

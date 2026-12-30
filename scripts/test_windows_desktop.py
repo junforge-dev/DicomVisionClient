@@ -107,6 +107,16 @@ class VerificationTest(unittest.TestCase):
         (self.root / "preferences").write_text("browser")
         self.assertEqual(windows.settings_path(self.root), self.root / "preferences-store/ui-preferences.json")
 
+    def test_only_legacy_phases_may_report_a_separate_worker(self):
+        for phase in ("baseline", "upgrade", "restart", "rollback"):
+            self.assertEqual(windows.reader_mode(phase, f"default {phase} passed\n"), "default")
+        for phase in ("baseline", "rollback"):
+            self.assertEqual(windows.reader_mode(phase, f"isolated {phase} passed"), "legacy-vtk-isolated")
+        for phase in ("upgrade", "restart"):
+            for output in ("", f"isolated {phase} passed", "default baseline passed", f"{phase} passed"):
+                with self.subTest(phase=phase, output=output), self.assertRaises(RuntimeError):
+                    windows.reader_mode(phase, output)
+
     def test_firewall_cleanup_on_reader_failure(self):
         with mock.patch.object(windows, "powershell") as invoke:
             with self.assertRaisesRegex(RuntimeError, "reader"), windows.offline_apps([self.root / windows.EXE]):

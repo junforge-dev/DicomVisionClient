@@ -1,7 +1,7 @@
 // Called only from scripts/verify_windows_desktop.py on a disposable Windows VM.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readFile, stat } from 'node:fs/promises'
+import { open, readFile, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -74,6 +74,93 @@ export function isolatedEnvironment(env, profile) {
   }
 }
 
+// Restrict CI output to known milestones. Backend and IPC messages can contain
+// paths, command lines, private profile contents and individual DICOM tags.
+const milestones = [
+  ['initialized', /application initialized env=/i],
+  ['lifespan', /Waiting for application startup/i],
+  ['vtk', /vtk(?:Win32|OpenGL|Render|Generic|Error|[ :])|OpenGL (?:version|support|context)|wglCreateContext/i],
+  ['renderer', /3D transport configuration/i],
+  ['started', /Application startup complete/i],
+  ['listening', /Uvicorn running on/i],
+  ['import', /(?:ModuleNotFoundError|ImportError|DLL load failed)/],
+  ['traceback', /Traceback \(most recent call last\)/],
+  ['socket', /WinError 100(?:13|48|49|61)|address already in use/i]
+]
+
+export function classifyStartup(status, log) {
+  const message = status.error || ''
+  const exit = message.match(/^Backend exited before becoming ready\. Exit code:\s*(-?\d{1,10})$/)
+  const result = status.ready && !status.error && !status.starting ? 'ready'
+    : exit ? 'exited'
+    : message.startsWith('Timed out waiting for backend') ? 'service-timeout'
+    : message.includes('executable was not found') ? 'missing'
+    : message ? 'startup-error' : 'probe-timeout'
+  return {
+    result, starting: status.starting === true, ready: status.ready === true,
+    exit: exit ? '0x' + (Number(exit[1]) >>> 0).toString(16).padStart(8, '0') : null,
+    logged: log.length > 0, log: milestones.filter(([, pattern]) => pattern.test(log)).map(([key]) => key)
+  }
+}
+
+export function canIsolateLegacyRenderer(phase, summary) {
+  if (!['baseline', 'rollback'].includes(phase) || !['exited', 'service-timeout', 'probe-timeout'].includes(summary.result)) return false
+  if (summary.health === 'ok' || summary.log.some(key => ['renderer', 'started', 'listening', 'import', 'socket'].includes(key))) return false
+  return summary.log.includes('lifespan') || summary.log.includes('vtk') || summary.exit === '0xc0000005'
+}
+
+class StartupFailure extends Error {
+  constructor(summary) {
+    super('Installed backend did not become ready: ' + summary.result)
+    this.summary = summary
+  }
+}
+
+async function backendLog(path, offset) {
+  const file = await open(path, 'r').catch(() => null)
+  if (!file) return ''
+  try {
+    const bytes = Buffer.alloc(128 * 1024)
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, offset)
+    return bytes.toString('utf8', 0, bytesRead)
+  } finally {
+    await file.close()
+  }
+}
+
+export async function waitForStartup(readStatus, limit = 100000) {
+  const started = Date.now()
+  const origins = new Set()
+  while (true) {
+    const status = await readStatus()
+    origins.add(status.origin)
+    const ms = Date.now() - started
+    if (status.ready || (status.error && !status.starting) || ms >= limit)
+      return { status, ms, origins: origins.size }
+    await new Promise(resolve => setTimeout(resolve, 300))
+  }
+}
+
+async function directHealth(origin) {
+  if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin)) return 'unavailable'
+  try {
+    const reply = await fetch(origin + '/health', { redirect: 'error', signal: AbortSignal.timeout(5000) })
+    return reply.status === 200 && (await reply.json()).status === 'ok' ? 'ok' : 'bad-response'
+  } catch (error) {
+    return error.cause?.code === 'ECONNREFUSED' ? 'refused' : 'unreachable'
+  }
+}
+
+async function startup(page, phase, isolated, path, offset) {
+  const { status, ms, origins } = await waitForStartup(() => page.evaluate(() => window.viewerApi.getBackendStatus()))
+  const summary = classifyStartup(status, await backendLog(path, offset))
+  summary.health = await directHealth(status.origin)
+  console.error('Reader startup', JSON.stringify({ phase, isolated, ms, origins, ...summary }))
+  if (summary.result !== 'ready') throw new StartupFailure(summary)
+  assert.equal(summary.health, 'ok')
+  return status.origin
+}
+
 function checkListener(origin, pid, executable) {
   assert.match(origin, /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/)
   // A healthy process already listening on the development port cannot pass.
@@ -89,7 +176,7 @@ function checkListener(origin, pid, executable) {
   })
 }
 
-async function exercise([phase, executablePath, profile, folder]) {
+async function exercise([phase, executablePath, profile, folder], isolated = false) {
   assert.equal(process.platform, 'win32')
   assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted')
   assert.ok(['baseline', 'upgrade', 'restart', 'rollback'].includes(phase))
@@ -103,9 +190,16 @@ async function exercise([phase, executablePath, profile, folder]) {
     const store = (await stat(join(profile, 'preferences'))).isFile() ? 'preferences-store' : 'preferences'
     return JSON.parse(await readFile(join(profile, store, 'ui-preferences.json'), 'utf8'))
   }
+  const log = join(profile, 'logs', 'backend.log')
+  const offset = await stat(log).then(file => file.size, () => 0)
+  const env = isolatedEnvironment(process.env, profile)
+  if (isolated) {
+    assert.equal(version, '3.6.0')
+    env.VTK_RENDER_PROCESS_ENABLED = 'true'
+  }
   const app = await electron.launch({
     executablePath, cwd: dirname(executablePath), timeout: 60000,
-    env: isolatedEnvironment(process.env, profile),
+    env,
     args: [
       '--disable-background-networking', '--disable-component-update', '--disable-sync',
       '--proxy-server=http://127.0.0.1:1', '--proxy-bypass-list=127.0.0.1;localhost',
@@ -129,17 +223,10 @@ async function exercise([phase, executablePath, profile, folder]) {
     await expect(page.locator('#app[data-v-app] .app-main-layout')).toBeVisible()
     assert.equal(fileURLToPath(page.url()).toLowerCase(),
       join(dirname(executablePath), 'resources/app.asar/out/renderer/index.html').toLowerCase())
-    if (baseline) await page.locator('.app-initial-locale').getByRole('button', { name: /English/ }).click()
+    if (baseline && !isolated) await page.locator('.app-initial-locale').getByRole('button', { name: /English/ }).click()
     await expect(page.locator('.app-initial-locale')).toHaveCount(0)
-    await expect.poll(() => page.evaluate(async () => (await window.viewerApi.getBackendStatus()).ready),
-      { timeout: 100000 }).toBe(true)
-    const status = await page.evaluate(() => window.viewerApi.getBackendStatus())
-    assert.ok(status.ready && !status.error && !status.starting)
-    origin = status.origin
+    origin = await startup(page, phase, isolated, log, offset)
     checkListener(origin, processInfo.pid, server)
-    const response = await fetch(origin + '/health', { redirect: 'error', signal: AbortSignal.timeout(5000) })
-    assert.equal(response.status, 200)
-    assert.equal((await response.json()).status, 'ok')
 
     const cards = page.locator('.series-list-card')
     await expect(cards).toHaveCount(1)
@@ -189,9 +276,18 @@ async function exercise([phase, executablePath, profile, folder]) {
       return error.cause?.code
     }
   }).toBe('ECONNREFUSED')
-  console.log(phase, 'passed')
+  console.log(isolated ? 'isolated' : 'default', phase, 'passed')
 }
 
 if (process.argv[1] && resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
-  await exercise(process.argv.slice(2))
+  const args = process.argv.slice(2)
+  try {
+    await exercise(args)
+  } catch (error) {
+    if (!(error instanceof StartupFailure) || !canIsolateLegacyRenderer(args[0], error.summary)) throw error
+    // 3.6.0 runs its VTK check before HTTP startup. An isolated comparison
+    // still has to pass every reader assertion. Never retry the candidate.
+    console.error('::warning::3.6.0 default startup failed. Retrying with its separate VTK worker.')
+    await exercise(args, true)
+  }
 }
