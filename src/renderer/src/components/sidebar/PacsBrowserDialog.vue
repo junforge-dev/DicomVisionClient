@@ -1,12 +1,24 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { protectBackendWork } from '../../composables/workspace/core/backendRestart'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { VBtn, VDatePicker, VDialog, VLocaleProvider, VMenu } from 'vuetify/components'
 import { zhHans } from 'vuetify/locale'
 import type { PacsSeriesItem, PacsStudyItem } from '@shared/generated/backendApi'
 import AppIcon from '../AppIcon.vue'
+import { listTitles } from '../../utils/listTitles'
+import { formatTransferSyntaxes } from './transferSyntax'
 import { toApiPacsDicomwebProfile, toApiPacsDimseProfile } from '../../composables/pacs/pacsProfileApi'
+import { pacsProfileIssue } from '../../composables/pacs/pacsProfileUtils'
+import {
+  checkedDownload, checkedSeries, checkedStudies, createPacsPageHistory, PacsAmbiguousNameError,
+  PacsSelectionError, patientFields, seriesFingerprint, seriesRequest
+} from '../../composables/pacs/pacsSelection'
+import { getBackendOrigin, onApiBaseURLChange } from '../../services/apiBase'
+import { beginDicomRegistration, currentRegistration } from '../../services/dicomRegistration'
+import { getWorkspaceId, pinWorkspaceRequest } from '../../services/workspaceIdentity'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
 import { useUiPreferences } from '../../composables/ui/useUiPreferences'
+import PreferencesStorageWarning from './settings/PreferencesStorageWarning.vue'
 import { showDicomJobProgressToast, waitForDicomJob } from '../../composables/workspace/tasks/dicomJobTask'
 import { dispatchWorkspaceStatusToast } from '../../composables/workspace/tasks/workspaceStatus'
 import type { FolderSeriesItem } from '../../types/viewer'
@@ -24,12 +36,12 @@ import {
   cancelPacsWadoSeriesDownloadJob,
   getPacsDimseSeriesDownloadJob,
   getPacsWadoSeriesDownloadJob,
+  postApi,
   postPacsDimseSeriesDownloadJob,
   postPacsSeriesPreview,
   postPacsWadoSeriesDownloadJob,
   type LoadFolderResponse,
-  type PacsSeriesPreviewResponse,
-  type PacsSeriesDownloadJob
+  type PacsSeriesPreviewResponse
 } from '../../services/typedApi'
 
 const props = withDefaults(defineProps<{
@@ -45,14 +57,9 @@ const emit = defineEmits<{
 }>()
 
 const { locale } = useUiLocale()
-const { pacsPreference } = useUiPreferences()
-let typedApiModulePromise: Promise<typeof import('../../services/typedApi')> | null = null
-
-function loadTypedApi(): Promise<typeof import('../../services/typedApi')> {
-  typedApiModulePromise ??= import('../../services/typedApi')
-  return typedApiModulePromise
-}
-
+const { pacsPreference, pendingPacsMigration, preferenceStorageIssue } = useUiPreferences()
+const compactPane = ref<'filters' | 'studies' | 'series'>('filters')
+const studiesQueried = ref(false)
 const isQueryingStudies = ref(false)
 const isQueryingSeries = ref(false)
 const queryError = ref('')
@@ -80,13 +87,22 @@ const studyDateTo = ref('')
 const limit = ref(PACS_LIMIT_DEFAULT)
 const studyOffset = ref(0)
 const seriesOffset = ref(0)
+// PACS offsets refer to raw rows, including duplicate UIDs merged into one card.
+const studyPageSize = ref(0)
+const seriesPageSize = ref(0)
 const studies = ref<PacsStudyItem[]>([])
 const selectedStudyUid = ref('')
 const seriesItems = ref<PacsSeriesItem[]>([])
 const activeSeriesUid = ref('')
 const downloadingSeriesUid = ref('')
-const activeDownloadJobId = ref('')
-const activeDownloadProtocol = ref<'dicomweb' | 'dimse'>('dicomweb')
+protectBackendWork(() => Boolean(downloadingSeriesUid.value))
+interface ActiveDownload {
+  revision: number
+  jobId: string
+  cancel: typeof cancelPacsWadoSeriesDownloadJob | typeof cancelPacsDimseSeriesDownloadJob
+  config: ReturnType<typeof pinWorkspaceRequest>
+}
+let activeDownload: ActiveDownload | null = null
 const isCancellingDownload = ref(false)
 const previewLoadingSeriesUid = ref('')
 const seriesPreviewByUid = ref<Record<string, PacsSeriesPreviewResponse>>({})
@@ -107,14 +123,15 @@ const selectedProfile = computed(() => (
   null
 ))
 const selectedStudy = computed(() => studies.value.find((study) => study.studyInstanceUid === selectedStudyUid.value) ?? null)
-const canQuery = computed(() => Boolean(selectedProfile.value) && !isQueryingStudies.value)
+const profileIssue = computed(() => selectedProfile.value ? pacsProfileIssue(selectedProfile.value, isZh.value) : '')
+const canQuery = computed(() => Boolean(selectedProfile.value) && !profileIssue.value && !isQueryingStudies.value && !downloadingSeriesUid.value)
 const hasPreviousStudyPage = computed(() => studyOffset.value > 0)
-const hasNextStudyPage = computed(() => studies.value.length >= limit.value)
+const hasNextStudyPage = computed(() => studyPageSize.value >= limit.value)
 const hasPreviousSeriesPage = computed(() => seriesOffset.value > 0)
-const hasNextSeriesPage = computed(() => seriesItems.value.length >= PACS_SERIES_LIMIT)
-const studyPageLabel = computed(() => (studies.value.length ? `${studyOffset.value + 1}-${studyOffset.value + studies.value.length}` : '0'))
+const hasNextSeriesPage = computed(() => seriesPageSize.value >= PACS_SERIES_LIMIT)
+const studyPageLabel = computed(() => (studies.value.length ? `${studyOffset.value + 1}-${studyOffset.value + studyPageSize.value}` : '0'))
 const seriesPageLabel = computed(() => (
-  isQueryingSeries.value ? '...' : seriesItems.value.length ? `${seriesOffset.value + 1}-${seriesOffset.value + seriesItems.value.length}` : '0'
+  isQueryingSeries.value ? '...' : seriesItems.value.length ? `${seriesOffset.value + 1}-${seriesOffset.value + seriesPageSize.value}` : '0'
 ))
 const selectedProfileLabel = computed(() => selectedProfile.value?.name ?? (isZh.value ? '未选择配置' : 'No profile selected'))
 const isSelectedProfileDimse = computed(() => selectedProfile.value?.protocol === 'dimse')
@@ -142,18 +159,77 @@ const studyDateToModel = computed<Date | null>({
     studyDateTo.value = formatPacsDateValue(value)
   }
 })
-const downloadedSeriesByUid = computed(() => {
-  const seriesByUid = new Map<string, FolderSeriesItem>()
-  for (const series of props.loadedSeriesList) {
-    const uid = series.seriesInstanceUid?.trim()
-    if (uid && !seriesByUid.has(uid)) {
-      seriesByUid.set(uid, series)
-    }
+// An identical Series UID can also be present in a local upload or a different PACS.
+// Only reuse a row downloaded by this profile while the exact registered row still exists.
+let downloadedRows = new WeakMap<FolderSeriesItem, string>()
+let pageHistory = createPacsPageHistory()
+let queryRevision = 0
+let owner: { origin: string; workspace: string } | null = null
+
+function resetSeries(): void {
+  ++queryRevision
+  seriesItems.value = []
+  activeSeriesUid.value = ''
+  seriesOffset.value = 0
+  seriesPageSize.value = 0
+  isQueryingSeries.value = false
+  previewLoadingSeriesUid.value = ''
+  seriesPreviewByUid.value = {}
+  seriesPreviewErrorsByUid.value = {}
+}
+
+function resetStudies(keepPages = false): void {
+  if (!keepPages) pageHistory = createPacsPageHistory()
+  resetSeries()
+  compactPane.value = 'filters'
+  studiesQueried.value = false
+  studyOffset.value = 0
+  studyPageSize.value = 0
+  isQueryingStudies.value = false
+  selectedStudyUid.value = ''
+  studies.value = []
+  queryError.value = ''
+}
+
+function resetDownload(): void {
+  activeDownload = null
+  downloadingSeriesUid.value = ''
+  isCancellingDownload.value = false
+}
+
+function resetSource(): void {
+  if (activeDownload) {
+    resetDownload()
+    dispatchWorkspaceStatusToast(isZh.value ? 'PACS 来源已变更，原下载结果将不会打开。' : 'PACS source changed. The previous download will not open.', 'warning')
   }
-  return seriesByUid
-})
+  resetStudies()
+  downloadedRows = new WeakMap()
+  owner = null
+  for (const filter of [studyInstanceUid, patientKeyword, patientId, accessionNumber, studyDescription,
+    modality, seriesInstanceUid, seriesDescription, bodyPartExamined, studyDateFrom, studyDateTo]) filter.value = ''
+  ensureDefaultStudyDateRange()
+}
+
+function isCurrent(revision: number): boolean {
+  if (revision !== queryRevision || !owner) return false
+  if (owner.origin === getBackendOrigin() && owner.workspace === getWorkspaceId()) return true
+  resetSource()
+  return false
+}
+
+function selectionError(error: unknown, fallback: string): string {
+  // The PACS and validation errors can echo the request. Keep their text out of the client.
+  if (error instanceof PacsAmbiguousNameError) {
+    return isZh.value ? '缺少患者编号，无法确认姓名。请升级服务端后重新查询。'
+      : 'No patient ID and more than one possible name. Upgrade the server and query again.'
+  }
+  if (!(error instanceof PacsSelectionError)) return fallback
+  return isZh.value ? 'PACS 返回的患者、检查、序列或实例数不一致。请重新查询。'
+    : 'The PACS patient, study, series or instance count did not match. Query again.'
+}
+
 const pacsDownloadCopy = computed(() => ({
-  started: isZh.value ? 'PACS 序列下载任务已开始，完成后会打开影像。' : 'PACS series download started. The series will open when ready.',
+  started: isZh.value ? '正在下载 PACS 序列。' : 'Downloading PACS series.',
   preparing: isZh.value ? '正在准备 PACS 下载...' : 'Preparing PACS download...',
   packaging: isZh.value ? 'DICOM 已下载，正在注册序列...' : 'DICOM downloaded, registering series...',
   progress: (processed: number, total: number, percent: number) => (
@@ -180,6 +256,9 @@ watch(
   (isOpen) => {
     if (!isOpen) {
       clearAdvancedFilterScrollTimer()
+      if (!downloadingSeriesUid.value && (isQueryingStudies.value || isQueryingSeries.value || previewLoadingSeriesUid.value)) {
+        resetStudies()
+      }
       return
     }
     ensureDefaultStudyDateRange()
@@ -190,12 +269,19 @@ watch(
 )
 
 watch(selectedProfile, (profile) => {
-  if (profile) {
-    selectedProfileId.value = profile.id
-  }
+  resetSource()
+  selectedProfileId.value = profile?.id ?? ''
+}, { flush: 'sync' })
+
+const unsubscribe = onApiBaseURLChange(resetSource)
+onBeforeUnmount(() => {
+  unsubscribe()
+  clearAdvancedFilterScrollTimer()
+  ++queryRevision
 })
 
 function selectProfile(profileId: string): void {
+  if (downloadingSeriesUid.value) return
   selectedProfileId.value = profileId
   isProfileMenuOpen.value = false
 }
@@ -298,7 +384,7 @@ function selectLimitValue(value: unknown): void {
 }
 
 function queryStudyFirstPage(): void {
-  void queryStudies(0)
+  void queryStudies()
 }
 
 function queryPreviousStudyPage(): void {
@@ -327,8 +413,18 @@ function queryNextSeriesPage(): void {
   }
 }
 
+const studyTitles = computed(() => listTitles(
+  studies.value, study => study.studyInstanceUid,
+  study => study.studyDescription?.trim() || study.patientName?.trim() || (isZh.value ? '未命名检查' : 'Unnamed Study'),
+  formatStudyMeta, isZh.value ? '检查' : 'Study'
+))
+const seriesTitles = computed(() => listTitles(
+  seriesItems.value, getSeriesUid, series => series.seriesDescription?.trim() || (isZh.value ? '未命名序列' : 'Unnamed Series'),
+  formatSeriesMeta
+))
+
 function formatStudyTitle(study: PacsStudyItem): string {
-  return study.studyDescription || study.patientName || study.studyInstanceUid || (isZh.value ? '未命名检查' : 'Unnamed Study')
+  return studyTitles.value.get(study.studyInstanceUid) ?? ''
 }
 
 function isStudySelected(study: PacsStudyItem): boolean {
@@ -362,6 +458,7 @@ function formatStudyMeta(study: PacsStudyItem): string {
   return [
     study.patientName,
     study.patientId,
+    study.patientIdIssuer,
     study.studyDate,
     study.modalitiesInStudy?.join('/'),
     formatCountLabel(study.numberOfStudyRelatedSeries, '个序列', 'series'),
@@ -373,26 +470,26 @@ function formatSeriesMeta(series: PacsSeriesItem): string {
   return [
     series.modality,
     series.seriesNumber ? `#${series.seriesNumber}` : null,
-    formatCountLabel(series.numberOfSeriesRelatedInstances, '张影像', 'images'),
+    formatCountLabel(series.numberOfSeriesRelatedInstances, '个实例', 'instances'),
     series.bodyPartExamined
   ].filter(Boolean).join(' · ')
 }
 
-async function queryStudies(offset = 0): Promise<void> {
+async function queryStudies(offset?: number): Promise<void> {
   const profile = selectedProfile.value
   if (!profile) {
     queryError.value = isZh.value ? '请先在设置中启用一个 PACS 配置。' : 'Enable a PACS profile in settings first.'
     return
   }
 
+  if (profileIssue.value || downloadingSeriesUid.value) return
+  if (owner && !isCurrent(queryRevision)) return
+  resetStudies(offset !== undefined)
+  owner = { origin: getBackendOrigin(), workspace: getWorkspaceId() }
+  const revision = queryRevision
+  const config = pinWorkspaceRequest(owner)
+  compactPane.value = 'studies'
   isQueryingStudies.value = true
-  queryError.value = ''
-  selectedStudyUid.value = ''
-  seriesItems.value = []
-  activeSeriesUid.value = ''
-  seriesOffset.value = 0
-  seriesPreviewByUid.value = {}
-  seriesPreviewErrorsByUid.value = {}
   try {
     const normalizedLimit = normalizePacsLimitValue(limit.value)
     limit.value = normalizedLimit
@@ -409,39 +506,42 @@ async function queryStudies(offset = 0): Promise<void> {
       limit: normalizedLimit,
       offset: normalizedOffset
     }
-    const { postApi } = await loadTypedApi()
     const response = profile.protocol === 'dimse'
       ? await postApi('QueryDimseStudiesApiV1PacsDimseStudiesPost', {
           profile: toApiPacsDimseProfile(profile),
           ...studyQuery
-        })
+        }, config)
       : await postApi('QueryDicomwebStudiesApiV1PacsDicomwebStudiesPost', {
           profile: toApiPacsDicomwebProfile(profile),
           ...studyQuery
-        })
-    studies.value = response.items ?? []
+        }, config)
+    if (!isCurrent(revision)) return
+    studies.value = checkedStudies(response.items ?? [], pageHistory)
+    studiesQueried.value = true
     studyOffset.value = normalizedOffset
+    studyPageSize.value = response.items?.length ?? 0
   } catch (error) {
-    queryError.value = error instanceof Error ? error.message : (isZh.value ? '查询检查失败' : 'Failed to query studies')
+    if (isCurrent(revision)) queryError.value = selectionError(error, isZh.value ? '查询检查失败' : 'Failed to query studies')
   } finally {
-    isQueryingStudies.value = false
+    if (isCurrent(revision)) isQueryingStudies.value = false
   }
 }
 
 async function querySeries(study: PacsStudyItem, offset = 0): Promise<void> {
   const profile = selectedProfile.value
-  if (!profile || !study.studyInstanceUid) return
+  if (!profile || !owner || !isCurrent(queryRevision) || !studies.value.includes(study) || downloadingSeriesUid.value) return
 
+  resetSeries()
+  const revision = queryRevision
+  const config = pinWorkspaceRequest(owner)
   selectedStudyUid.value = study.studyInstanceUid
+  compactPane.value = 'series'
   isQueryingSeries.value = true
   queryError.value = ''
-  seriesItems.value = []
-  activeSeriesUid.value = ''
-  seriesPreviewByUid.value = {}
-  seriesPreviewErrorsByUid.value = {}
   try {
     const normalizedOffset = Math.max(0, Math.trunc(Number(offset) || 0))
     const seriesQuery = {
+      ...patientFields(pageHistory.studies.get(study.studyInstanceUid)?.patient ?? study),
       studyInstanceUid: study.studyInstanceUid,
       seriesInstanceUid: seriesInstanceUid.value.trim() || null,
       modality: modality.value.trim().toUpperCase() || null,
@@ -450,22 +550,23 @@ async function querySeries(study: PacsStudyItem, offset = 0): Promise<void> {
       limit: PACS_SERIES_LIMIT,
       offset: normalizedOffset
     }
-    const { postApi } = await loadTypedApi()
     const response = profile.protocol === 'dimse'
       ? await postApi('QueryDimseSeriesApiV1PacsDimseSeriesPost', {
           profile: toApiPacsDimseProfile(profile),
           ...seriesQuery
-        })
+        }, config)
       : await postApi('QueryDicomwebSeriesApiV1PacsDicomwebSeriesPost', {
           profile: toApiPacsDicomwebProfile(profile),
           ...seriesQuery
-        })
-    seriesItems.value = response.items ?? []
+        }, config)
+    if (!isCurrent(revision)) return
+    seriesItems.value = checkedSeries(study, response.items ?? [], pageHistory)
     seriesOffset.value = normalizedOffset
+    seriesPageSize.value = response.items?.length ?? 0
   } catch (error) {
-    queryError.value = error instanceof Error ? error.message : (isZh.value ? '查询序列失败' : 'Failed to query series')
+    if (isCurrent(revision)) queryError.value = selectionError(error, isZh.value ? '查询序列失败' : 'Failed to query series')
   } finally {
-    isQueryingSeries.value = false
+    if (isCurrent(revision)) isQueryingSeries.value = false
   }
 }
 
@@ -487,7 +588,7 @@ function formatSeriesPreviewSummary(preview: PacsSeriesPreviewResponse | null | 
   return [
     formatCountLabel(preview.instanceCount, '张影像', 'images'),
     preview.rows && preview.columns ? `${preview.columns}x${preview.rows}` : null,
-    preview.transferSyntaxes?.[0] ?? null,
+    formatTransferSyntaxes(preview.transferSyntaxes, isZh.value),
     preview.isCompressed ? (isZh.value ? '压缩' : 'Compressed') : null,
     preview.hasMultiFrameInstances
       ? (isZh.value ? `多帧${preview.numberOfFrames ? ` ${preview.numberOfFrames}` : ''}` : `Multi-frame${preview.numberOfFrames ? ` ${preview.numberOfFrames}` : ''}`)
@@ -498,6 +599,8 @@ function formatSeriesPreviewSummary(preview: PacsSeriesPreviewResponse | null | 
 
 async function previewSeries(series: PacsSeriesItem): Promise<void> {
   const profile = selectedProfile.value
+  const revision = queryRevision
+  if (!owner || !isCurrent(revision) || !seriesItems.value.includes(series) || downloadingSeriesUid.value) return
   const seriesUid = getSeriesUid(series)
   setActiveSeries(series)
   if (profile?.protocol === 'dimse') {
@@ -513,43 +616,40 @@ async function previewSeries(series: PacsSeriesItem): Promise<void> {
   }
 
   previewLoadingSeriesUid.value = seriesUid
+  // A failed refresh must not leave a previous thumbnail beside the error.
+  delete seriesPreviewByUid.value[seriesUid]
   seriesPreviewErrorsByUid.value = { ...seriesPreviewErrorsByUid.value, [seriesUid]: '' }
   try {
+    const selection = seriesRequest(series)
     const preview = await postPacsSeriesPreview({
+      ...selection,
       profile: toApiPacsDicomwebProfile(profile),
-      studyInstanceUid: series.studyInstanceUid,
-      seriesInstanceUid: seriesUid,
       thumbnail: true
-    })
+    }, pinWorkspaceRequest(owner))
+    if (!isCurrent(revision)) return
+    if (preview.studyInstanceUid !== series.studyInstanceUid || preview.seriesInstanceUid !== seriesUid ||
+        (selection.expectedInstanceCount && preview.instanceCount !== selection.expectedInstanceCount)) {
+      throw new PacsSelectionError()
+    }
+    if (preview.thumbnailSrc && !/^data:image\/(?:jpeg|png|webp);base64,/i.test(preview.thumbnailSrc)) {
+      preview.thumbnailSrc = null
+      preview.thumbnailError = 'invalid'
+    }
     seriesPreviewByUid.value = { ...seriesPreviewByUid.value, [seriesUid]: preview }
   } catch (error) {
+    if (!isCurrent(revision)) return
     seriesPreviewErrorsByUid.value = {
       ...seriesPreviewErrorsByUid.value,
-      [seriesUid]: error instanceof Error ? error.message : (isZh.value ? '预览失败' : 'Preview failed')
+      [seriesUid]: selectionError(error, isZh.value ? '预览失败' : 'Preview failed')
     }
   } finally {
-    previewLoadingSeriesUid.value = ''
-  }
-}
-
-function buildDownloadedLoadResponse(job: PacsSeriesDownloadJob): LoadFolderResponse | null {
-  const seriesList = job.seriesList ?? []
-  if (!seriesList.length && !job.removedSeriesIds?.length && !job.retiredMaskSeriesIds?.length) {
-    return null
-  }
-
-  return {
-    seriesId: job.seriesId ?? seriesList[0]?.seriesId ?? null,
-    seriesList,
-    changedSeriesIds: job.changedSeriesIds,
-    removedSeriesIds: job.removedSeriesIds,
-    retiredMaskSeriesIds: job.retiredMaskSeriesIds
+    if (isCurrent(revision)) previewLoadingSeriesUid.value = ''
   }
 }
 
 function getDownloadedSeries(series: PacsSeriesItem): FolderSeriesItem | null {
-  const uid = getSeriesUid(series)
-  return uid ? downloadedSeriesByUid.value.get(uid) ?? null : null
+  const key = seriesFingerprint(series)
+  return props.loadedSeriesList.find(row => downloadedRows.get(row) === key) ?? null
 }
 
 function isSeriesDownloaded(series: PacsSeriesItem): boolean {
@@ -580,6 +680,7 @@ function openDownloadedSeries(series: PacsSeriesItem): void {
 }
 
 async function handleSeriesAction(series: PacsSeriesItem): Promise<void> {
+  if (!isCurrent(queryRevision) || !seriesItems.value.includes(series) || downloadingSeriesUid.value) return
   setActiveSeries(series)
   if (isSeriesDownloaded(series)) {
     openDownloadedSeries(series)
@@ -589,97 +690,100 @@ async function handleSeriesAction(series: PacsSeriesItem): Promise<void> {
   await downloadSeries(series)
 }
 
-async function cancelActiveDownload(): Promise<void> {
-  const jobId = activeDownloadJobId.value
-  if (!jobId || isCancellingDownload.value) {
-    return
-  }
-
-  isCancellingDownload.value = true
+async function requestCancellation(download: ActiveDownload): Promise<void> {
   try {
-    if (activeDownloadProtocol.value === 'dimse') {
-      await cancelPacsDimseSeriesDownloadJob(jobId)
-    } else {
-      await cancelPacsWadoSeriesDownloadJob(jobId)
-    }
-    dispatchWorkspaceStatusToast(isZh.value ? 'PACS 下载任务已取消' : 'PACS download cancelled', 'info', {
-      durationMs: 3600
-    })
-  } catch (error) {
-    const message = error instanceof Error ? error.message : (isZh.value ? '取消 PACS 下载失败' : 'Failed to cancel PACS download')
-    queryError.value = message
-    dispatchWorkspaceStatusToast(message, 'error', { durationMs: 6000 })
-  } finally {
+    await download.cancel(download.jobId, download.config)
+    // Only the final job status proves cancellation. A completed registration can win the race.
+  } catch {
+    if (activeDownload !== download || !isCurrent(download.revision)) return
     isCancellingDownload.value = false
+    queryError.value = isZh.value ? '取消 PACS 下载失败。请重试。' : 'Could not cancel PACS download. Try again.'
   }
+}
+
+function cancelActiveDownload(): void {
+  if (!activeDownload || isCancellingDownload.value) return
+  isCancellingDownload.value = true
+  // The user may cancel before the server returns the created job ID.
+  if (activeDownload.jobId) void requestCancellation(activeDownload)
 }
 
 async function downloadSeries(series: PacsSeriesItem): Promise<void> {
   const profile = selectedProfile.value
   const seriesUid = getSeriesUid(series)
-  if (!profile || !series.studyInstanceUid || !seriesUid || downloadingSeriesUid.value) {
-    return
-  }
+  if (!profile || !owner || !series.studyInstanceUid || !seriesUid || activeDownload) return
 
+  const config = pinWorkspaceRequest(owner)
+  const download: ActiveDownload = {
+    revision: queryRevision, config, jobId: '',
+    cancel: profile.protocol === 'dimse' ? cancelPacsDimseSeriesDownloadJob : cancelPacsWadoSeriesDownloadJob
+  }
+  const current = () => activeDownload === download && isCurrent(download.revision)
+  activeDownload = download
   setActiveSeries(series)
   downloadingSeriesUid.value = seriesUid
-  activeDownloadProtocol.value = profile.protocol
   queryError.value = ''
+  let interrupted: (() => void) | undefined
   try {
+    const selection = seriesRequest(series)
+    const registration = beginDicomRegistration(config)
+    interrupted = registration.interrupted
     const initialJob = profile.protocol === 'dimse'
-      ? await postPacsDimseSeriesDownloadJob({
-          profile: toApiPacsDimseProfile(profile),
-          studyInstanceUid: series.studyInstanceUid,
-          seriesInstanceUid: seriesUid
-        })
-      : await postPacsWadoSeriesDownloadJob({
-          profile: toApiPacsDicomwebProfile(profile),
-          studyInstanceUid: series.studyInstanceUid,
-          seriesInstanceUid: seriesUid
-        })
-    activeDownloadJobId.value = initialJob.jobId
-    showDicomJobProgressToast(initialJob, pacsDownloadCopy.value)
+      ? await postPacsDimseSeriesDownloadJob({ profile: toApiPacsDimseProfile(profile), ...selection }, registration.config)
+      : await postPacsWadoSeriesDownloadJob({ profile: toApiPacsDicomwebProfile(profile), ...selection }, registration.config)
+    if (!current()) return
+    if (!initialJob.jobId) throw new PacsSelectionError()
+    registration.receive(initialJob)
+    download.jobId = initialJob.jobId
+    if (isCancellingDownload.value) await requestCancellation(download)
 
-    const getDownloadJob = profile.protocol === 'dimse'
-      ? getPacsDimseSeriesDownloadJob
-      : getPacsWadoSeriesDownloadJob
-    const finishedJob = await waitForDicomJob(initialJob, getDownloadJob, {
+    const getJob = profile.protocol === 'dimse' ? getPacsDimseSeriesDownloadJob : getPacsWadoSeriesDownloadJob
+    const finishedJob = await waitForDicomJob(initialJob, async (id, poll) => {
+      if (!current() || !currentRegistration(initialJob)) return { ...initialJob, status: 'cancelled' as const }
+      const result = await getJob(id, { ...config, ...poll })
+      if (result.jobId !== id) throw new PacsSelectionError()
+      return result
+    }, {
       timeoutMessage: isZh.value ? 'PACS 下载任务等待超时' : 'PACS download job timed out',
-      onProgress: (job) => showDicomJobProgressToast(job, pacsDownloadCopy.value)
+      onProgress: job => {
+        if (current() && currentRegistration(initialJob)) showDicomJobProgressToast(job, pacsDownloadCopy.value)
+      }
     })
-
-    if (finishedJob.status === 'failed') {
-      throw new Error(finishedJob.error || (isZh.value ? 'PACS 序列下载失败' : 'PACS series download failed'))
-    }
-
+    if (!current() || !currentRegistration(initialJob)) return
+    if (finishedJob.status === 'failed') throw new Error('PACS download failed')
     if (finishedJob.status === 'cancelled') {
-      dispatchWorkspaceStatusToast(isZh.value ? 'PACS 下载任务已取消' : 'PACS download cancelled', 'info', {
-        durationMs: 3600
-      })
+      dispatchWorkspaceStatusToast(isZh.value ? 'PACS 下载任务已取消' : 'PACS download cancelled', 'info', { durationMs: 3600 })
       return
     }
 
-    const loadResponse = buildDownloadedLoadResponse(finishedJob)
-    if (!loadResponse) {
-      throw new Error(isZh.value ? 'PACS 序列已下载，但没有可打开的 DICOM 序列。' : 'PACS series downloaded, but no readable series was returned.')
+    const response = checkedDownload(finishedJob, series)
+    const cancelledTooLate = isCancellingDownload.value
+    if (cancelledTooLate) response.seriesId = null
+    registration.receive(response)
+    emit('seriesLoaded', response)
+    interrupted = undefined
+    if (response.seriesId) {
+      const selected = response.seriesList?.[0]
+      void nextTick(() => {
+        if (!selected || !isCurrent(download.revision) || !currentRegistration(response)) return
+        const row = props.loadedSeriesList.find(item => item.seriesId === selected.seriesId && item.folderPath === selected.folderPath &&
+          item.seriesInstanceUid === selected.seriesInstanceUid && item.studyInstanceUid === selected.studyInstanceUid)
+        if (row) downloadedRows.set(row, seriesFingerprint(series))
+      })
     }
-
-    emit('seriesLoaded', loadResponse)
     emit('close')
-    const loadedSeriesCount = loadResponse.seriesList?.length ?? 0
-    dispatchWorkspaceStatusToast(isZh.value ? 'PACS 序列已下载并打开' : 'PACS series downloaded and opened', 'success', {
-      durationMs: 3600,
-      progressLabel: formatCountLabel(loadedSeriesCount, '个序列', 'series') ?? '0',
-      progressPercent: 100
-    })
+    const message = cancelledTooLate
+      ? (isZh.value ? '下载已完成，无法取消。已更新列表，未自动打开。' : 'Download already finished. The list was updated without opening the series.')
+      : (isZh.value ? 'PACS 序列已导入。' : 'PACS series imported.')
+    dispatchWorkspaceStatusToast(message, 'success', { durationMs: 3600, progressPercent: 100 })
   } catch (error) {
-    const message = error instanceof Error ? error.message : (isZh.value ? 'PACS 序列下载失败' : 'PACS series download failed')
+    if (!current()) return
+    const message = selectionError(error, isZh.value ? 'PACS 下载失败，请重新查询所选序列。' : 'PACS download failed. Query the selected series again.')
     queryError.value = message
     dispatchWorkspaceStatusToast(message, 'error', { durationMs: 6000 })
   } finally {
-    downloadingSeriesUid.value = ''
-    activeDownloadJobId.value = ''
-    activeDownloadProtocol.value = 'dicomweb'
+    interrupted?.()
+    if (activeDownload === download) resetDownload()
   }
 }
 </script>
@@ -687,7 +791,7 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
 <template>
   <VDialog v-model="isDialogOpen" width="96vw" max-width="1480" scrollable>
     <div class="theme-shell-panel pacs-browser-dialog overflow-hidden rounded-[28px] border shadow-[0_28px_90px_rgba(0,0,0,0.5)]">
-      <div class="flex items-start justify-between gap-4 border-b border-[var(--theme-border-soft)] px-6 py-5">
+      <div class="pacs-browser-header flex items-start justify-between gap-4 border-b border-[var(--theme-border-soft)] px-6 py-5">
         <div class="min-w-0">
           <div class="flex items-center gap-3 text-[var(--theme-text-primary)]">
             <span class="grid h-11 w-11 shrink-0 place-items-center rounded-2xl border border-[color:color-mix(in_srgb,var(--theme-accent)_28%,var(--theme-border-soft))] bg-[color:color-mix(in_srgb,var(--theme-accent)_13%,transparent)] text-[var(--theme-accent)]">
@@ -695,20 +799,36 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
             </span>
             <div>
               <div class="text-xl font-semibold">{{ isZh ? 'PACS 浏览器' : 'PACS Browser' }}</div>
-              <div class="mt-1 text-sm leading-6 text-[var(--theme-text-secondary)]">
+              <div class="pacs-browser-subtitle mt-1 text-sm leading-6 text-[var(--theme-text-secondary)]">
                 {{ isZh ? '通过 DICOMweb / DIMSE 查询检查和序列。' : 'Query studies and series through DICOMweb or DIMSE.' }}
               </div>
             </div>
           </div>
         </div>
-        <VBtn class="pacs-dialog-close-button h-11! w-11! min-w-0! rounded-2xl!" variant="flat" @click="emit('close')">
+        <VBtn :aria-label="isZh ? '关闭 PACS 浏览器' : 'Close PACS browser'" class="pacs-dialog-close-button h-11! w-11! min-w-0! rounded-2xl!" variant="flat" @click="emit('close')">
           <AppIcon name="close" :size="22" />
         </VBtn>
       </div>
 
-      <div class="pacs-browser-body grid gap-0 overflow-hidden lg:grid-cols-[330px_minmax(0,1fr)]">
+      <nav class="pacs-pane-switch" :aria-label="isZh ? 'PACS 浏览' : 'Browse PACS'">
+        <button type="button" :aria-pressed="compactPane === 'filters'" @click="compactPane = 'filters'">
+          {{ isZh ? '筛选' : 'Filters' }}
+        </button>
+        <button
+          type="button" :aria-pressed="compactPane === 'studies'" :disabled="!studiesQueried && !isQueryingStudies"
+          @click="compactPane = 'studies'"
+        >
+          {{ isZh ? '检查' : 'Studies' }}
+        </button>
+        <button type="button" :aria-pressed="compactPane === 'series'" :disabled="!selectedStudy" @click="compactPane = 'series'">
+          {{ isZh ? '序列' : 'Series' }}
+        </button>
+      </nav>
+      <div v-if="profileIssue || queryError" role="alert" class="pacs-compact-alert">{{ profileIssue || queryError }}</div>
+      <div :data-pane="compactPane" class="pacs-browser-body grid gap-0 overflow-hidden lg:grid-cols-[330px_minmax(0,1fr)]">
         <aside class="pacs-filter-panel min-h-0 border-b border-[var(--theme-border-soft)] lg:border-b-0 lg:border-r">
           <div ref="pacsFilterScrollRef" class="pacs-filter-scroll flex flex-col gap-4 p-5" :class="{ 'pacs-filter-scroll--advanced-open': isAdvancedFiltersOpen }">
+            <PreferencesStorageWarning v-if="pendingPacsMigration && preferenceStorageIssue === 'write'" />
             <div class="grid gap-1.5">
               <span class="pacs-field-label">{{ isZh ? '配置' : 'Profile' }}</span>
               <VMenu
@@ -724,7 +844,7 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
                     type="button"
                     class="pacs-select-trigger"
                     :class="{ 'pacs-select-trigger--open': isProfileMenuOpen }"
-                    :disabled="!enabledProfiles.length"
+                    :disabled="!enabledProfiles.length || Boolean(downloadingSeriesUid)"
                   >
                     <span class="truncate">{{ selectedProfileLabel }}</span>
                     <AppIcon name="chevron-down" :size="17" />
@@ -983,26 +1103,28 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
         </aside>
 
         <main class="pacs-browser-main min-h-0 min-w-0 overflow-hidden p-5">
-          <div v-if="queryError" class="mb-4 rounded-2xl border border-[color:color-mix(in_srgb,#ef4444_34%,var(--theme-border-soft))] bg-[color:color-mix(in_srgb,#ef4444_10%,var(--theme-surface-card))] px-4 py-3 text-sm leading-6 text-[color:color-mix(in_srgb,#ef4444_72%,var(--theme-text-primary))]">
-            {{ queryError }}
+          <div v-if="profileIssue || queryError" role="alert" class="pacs-wide-alert mb-4 rounded-2xl border border-[color:color-mix(in_srgb,#ef4444_34%,var(--theme-border-soft))] bg-[color:color-mix(in_srgb,#ef4444_10%,var(--theme-surface-card))] px-4 py-3 text-sm leading-6 text-[color:color-mix(in_srgb,#ef4444_72%,var(--theme-text-primary))]">
+            {{ profileIssue || queryError }}
           </div>
 
           <div class="pacs-result-layout grid h-full min-h-0 gap-4 xl:grid-cols-[minmax(420px,1fr)_minmax(360px,430px)]">
-            <section class="pacs-result-section min-h-0 min-w-0 overflow-hidden">
+            <section class="pacs-result-section pacs-studies min-h-0 min-w-0 overflow-hidden">
               <div class="mb-3 flex items-center justify-between gap-3">
                 <div class="text-sm font-semibold text-[var(--theme-text-primary)]">{{ isZh ? '检查' : 'Studies' }}</div>
                 <div class="flex items-center gap-2">
-                  <button type="button" class="pacs-page-button" :disabled="!hasPreviousStudyPage || isQueryingStudies" @click="queryPreviousStudyPage">
+                  <button type="button" class="pacs-page-button" :aria-label="isZh ? '上一页检查' : 'Previous studies'" :disabled="!hasPreviousStudyPage || isQueryingStudies || Boolean(downloadingSeriesUid)" @click="queryPreviousStudyPage">
                     <AppIcon name="chevron-left" :size="14" />
                   </button>
                   <span class="rounded-full border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--theme-text-secondary)]">{{ studyPageLabel }}</span>
-                  <button type="button" class="pacs-page-button" :disabled="!hasNextStudyPage || isQueryingStudies" @click="queryNextStudyPage">
+                  <button type="button" class="pacs-page-button" :aria-label="isZh ? '下一页检查' : 'Next studies'" :disabled="!hasNextStudyPage || isQueryingStudies || Boolean(downloadingSeriesUid)" @click="queryNextStudyPage">
                     <AppIcon name="chevron-right" :size="14" />
                   </button>
                 </div>
               </div>
               <div v-if="!studies.length" class="pacs-empty-state grid place-items-center rounded-[24px] border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-6 text-center text-sm leading-6 text-[var(--theme-text-secondary)]">
-                {{ isZh ? '设置查询条件后，点击“查询检查”。' : 'Set filters, then query studies.' }}
+                <span v-if="isQueryingStudies">{{ isZh ? '正在查询检查…' : 'Querying studies…' }}</span>
+                <span v-else-if="studiesQueried">{{ isZh ? '没有符合条件的检查。' : 'No matching studies.' }}</span>
+                <span v-else>{{ isZh ? '设置查询条件后，点击“查询检查”。' : 'Set filters, then query studies.' }}</span>
               </div>
               <div v-else class="pacs-scroll-list pacs-study-list grid gap-2.5 pr-1">
                 <button
@@ -1011,6 +1133,7 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
                   type="button"
                   class="pacs-result-card pacs-study-card rounded-[20px] border px-4 py-3 text-left transition"
                   :class="isStudySelected(study) ? 'pacs-result-card--active' : 'pacs-result-card--inactive'"
+                  :disabled="Boolean(downloadingSeriesUid)"
                   @click="querySeries(study)"
                 >
                   <div class="flex min-h-0 items-start justify-between gap-3">
@@ -1025,15 +1148,15 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
               </div>
             </section>
 
-            <section class="pacs-result-section min-h-0 min-w-0 overflow-hidden">
+            <section class="pacs-result-section pacs-series min-h-0 min-w-0 overflow-hidden">
               <div class="mb-3 flex items-center justify-between gap-3">
                 <div class="text-sm font-semibold text-[var(--theme-text-primary)]">{{ isZh ? '序列' : 'Series' }}</div>
                 <div class="flex items-center gap-2">
-                  <button type="button" class="pacs-page-button" :disabled="!hasPreviousSeriesPage || isQueryingSeries" @click="queryPreviousSeriesPage">
+                  <button type="button" class="pacs-page-button" :aria-label="isZh ? '上一页序列' : 'Previous series'" :disabled="!hasPreviousSeriesPage || isQueryingSeries || Boolean(downloadingSeriesUid)" @click="queryPreviousSeriesPage">
                     <AppIcon name="chevron-left" :size="14" />
                   </button>
                   <span class="rounded-full border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--theme-text-secondary)]">{{ seriesPageLabel }}</span>
-                  <button type="button" class="pacs-page-button" :disabled="!hasNextSeriesPage || isQueryingSeries" @click="queryNextSeriesPage">
+                  <button type="button" class="pacs-page-button" :aria-label="isZh ? '下一页序列' : 'Next series'" :disabled="!hasNextSeriesPage || isQueryingSeries || Boolean(downloadingSeriesUid)" @click="queryNextSeriesPage">
                     <AppIcon name="chevron-right" :size="14" />
                   </button>
                 </div>
@@ -1044,7 +1167,7 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
               <div v-else class="pacs-series-panel flex flex-col rounded-[24px] border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] p-3">
                 <div class="mb-3 border-b border-[var(--theme-border-soft)] px-2 pb-3">
                   <div class="truncate text-sm font-semibold text-[var(--theme-text-primary)]">{{ formatStudyTitle(selectedStudy) }}</div>
-                  <div class="mt-1 truncate text-xs text-[var(--theme-text-secondary)]">{{ selectedStudy.studyDate || '--' }}</div>
+                  <div class="mt-1 truncate text-xs text-[var(--theme-text-secondary)]" :title="formatStudyMeta(selectedStudy)">{{ formatStudyMeta(selectedStudy) || '—' }}</div>
                 </div>
                 <div v-if="isQueryingSeries" class="pacs-series-state px-2 py-10 text-center text-sm text-[var(--theme-text-secondary)]">{{ isZh ? '正在查询序列...' : 'Querying series...' }}</div>
                 <div v-else-if="!seriesItems.length" class="pacs-series-state px-2 py-10 text-center text-sm text-[var(--theme-text-secondary)]">{{ isZh ? '没有返回序列。' : 'No series returned.' }}</div>
@@ -1068,9 +1191,9 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
                           <div
                             class="min-w-0 flex-1 truncate text-sm font-semibold"
                             :class="isSeriesActive(series) ? 'text-[var(--theme-active-foreground)]' : 'text-[var(--theme-text-primary)]'"
-                            :title="series.seriesDescription || series.seriesInstanceUid"
+                            :title="seriesTitles.get(getSeriesUid(series))"
                           >
-                            {{ series.seriesDescription || series.seriesInstanceUid }}
+                            {{ seriesTitles.get(getSeriesUid(series)) }}
                           </div>
                           <span v-if="isSeriesDownloaded(series)" class="pacs-downloaded-badge">
                             <AppIcon name="check" :size="12" />
@@ -1135,12 +1258,12 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
                       <div class="min-w-0">
                         <div class="truncate text-xs font-semibold text-[var(--theme-text-primary)]" :title="formatSeriesPreviewSummary(getSeriesPreview(series))">{{ formatSeriesPreviewSummary(getSeriesPreview(series)) }}</div>
                         <div v-if="getSeriesPreview(series)?.thumbnailError" class="pacs-preview-error mt-1 text-[11px] leading-5 text-[var(--theme-text-muted)]">
-                          {{ getSeriesPreview(series)?.thumbnailError }}
+                          {{ isZh ? '无法显示缩略图' : 'Thumbnail unavailable' }}
                         </div>
                         <div class="mt-2 grid gap-1 text-[11px] leading-5 text-[var(--theme-text-secondary)]">
                           <div>{{ isZh ? '实例数' : 'Instances' }}: {{ getSeriesPreview(series)?.instanceCount ?? 0 }}</div>
                           <div>{{ isZh ? '尺寸' : 'Size' }}: {{ getSeriesPreview(series)?.columns || '--' }} x {{ getSeriesPreview(series)?.rows || '--' }}</div>
-                          <div class="truncate" :title="getSeriesPreview(series)?.transferSyntaxes?.join(', ') || '--'">{{ isZh ? '传输语法' : 'Transfer Syntax' }}: {{ getSeriesPreview(series)?.transferSyntaxes?.join(', ') || '--' }}</div>
+                          <div class="truncate" :title="getSeriesPreview(series)?.transferSyntaxes?.join(', ') || '--'">{{ isZh ? '传输语法' : 'Transfer Syntax' }}: {{ formatTransferSyntaxes(getSeriesPreview(series)?.transferSyntaxes, isZh) || '--' }}</div>
                         </div>
                       </div>
                     </div>
@@ -2006,5 +2129,128 @@ async function downloadSeries(series: PacsSeriesItem): Promise<void> {
   font-weight: 800;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+.pacs-pane-switch,
+.pacs-compact-alert {
+  display: none;
+}
+
+/* Keep each pane usable when three columns or two stacked result lists cannot fit. */
+@media (max-width: 1023px), (max-height: 619px) {
+  .pacs-browser-dialog {
+    display: flex;
+    flex-direction: column;
+    height: min(100dvh - 20px, 940px);
+    max-height: 100%;
+  }
+
+  .pacs-browser-header {
+    flex: none;
+    padding: 8px 14px;
+    align-items: center;
+  }
+
+  .pacs-browser-subtitle,
+  .pacs-wide-alert,
+  .pacs-browser-body[data-pane='filters'] .pacs-browser-main,
+  .pacs-browser-body:not([data-pane='filters']) .pacs-filter-panel,
+  .pacs-browser-body:not([data-pane='studies']) .pacs-studies,
+  .pacs-browser-body:not([data-pane='series']) .pacs-series {
+    display: none;
+  }
+
+  .pacs-pane-switch {
+    display: flex;
+    flex: none;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--theme-border-soft);
+  }
+
+  .pacs-pane-switch button {
+    flex: 1;
+    min-height: 44px;
+    color: var(--theme-text-secondary);
+    font-weight: 600;
+    font-size: 14px;
+    border-bottom: 2px solid transparent;
+  }
+
+  .pacs-pane-switch button[aria-pressed='true'] {
+    color: var(--theme-accent);
+    border-color: currentColor;
+  }
+
+  .pacs-pane-switch button:disabled {
+    color: var(--theme-text-muted);
+  }
+
+  .pacs-compact-alert {
+    display: block;
+    flex: none;
+    max-height: 20dvh;
+    overflow: auto;
+    padding: 8px 12px;
+    font-size: 13px;
+    background: var(--theme-status-danger-surface);
+    color: var(--theme-status-danger-text);
+  }
+
+  .pacs-browser-body,
+  .pacs-result-layout {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+    max-height: none;
+    grid-template-rows: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pacs-filter-footer,
+  .pacs-browser-main {
+    padding: 10px;
+  }
+
+  .pacs-filter-panel {
+    border: 0;
+  }
+
+  .pacs-filter-scroll > * {
+    flex-shrink: 0;
+  }
+
+  .pacs-scroll-list {
+    grid-template-columns: minmax(0, 1fr);
+    scrollbar-gutter: auto;
+    padding-right: 0;
+  }
+
+  .pacs-page-button {
+    width: 40px;
+    height: 40px;
+  }
+
+  .pacs-series-panel {
+    padding: 8px;
+    overflow: auto;
+  }
+
+  .pacs-series-card {
+    max-height: none;
+  }
+
+  .pacs-series-actions :deep(.v-btn) {
+    min-height: 42px;
+  }
+}
+
+@media (max-height: 520px) {
+  .pacs-series-list {
+    flex: none;
+    overflow: visible;
+  }
+
+  .pacs-browser-header {
+    padding-block: 4px;
+  }
 }
 </style>

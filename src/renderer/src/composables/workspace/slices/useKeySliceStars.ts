@@ -1,4 +1,7 @@
-import { ref, type Ref } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, shallowRef } from 'vue'
+import { getPresentedStackIdentity, isVolumeDataVersion } from '../../../rendering/presentedExportFrame'
+import { dispatchWorkspaceStatusToast } from '../tasks/workspaceStatus'
+import type { FolderSeriesItem } from '../../../types/viewer'
 
 const DEFAULT_STORAGE_KEY = 'dicomvision-key-slice-stars'
 const MAX_KEY_SLICE_LABEL_LENGTH = 40
@@ -8,8 +11,34 @@ export interface KeySliceStarItem {
   label?: string
 }
 
-type KeySliceStarStore = Record<string, KeySliceStarItem[]>
-const sharedStores = new Map<string, Ref<KeySliceStarStore>>()
+type Source = Pick<FolderSeriesItem, 'seriesId' | 'instanceCount' | 'isImageSeries'> & {
+  dataVersion?: string | null
+}
+type Selection = Source | null | undefined
+
+/** A registration ID may survive a re-scan. Only an exact ordered source can own an index. */
+export function keySliceSourceKey(series: Selection): string | null {
+  if (!series || series.isImageSeries === false || typeof series.seriesId !== 'string' || !series.seriesId.trim() ||
+      !isVolumeDataVersion(series.dataVersion) || !Number.isSafeInteger(series.instanceCount) || series.instanceCount <= 0) return null
+  return JSON.stringify([series.seriesId, series.dataVersion])
+}
+
+function validIndex(series: Selection, index: unknown): index is number {
+  return !!series && typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < series.instanceCount
+}
+
+/** Only trust a presented original. A slider or a requested layer can lead the pixels. */
+export function keySliceSource(series: Selection, viewId?: string | null, viewportKey = 'single') {
+  if (!series || !viewId || !keySliceSourceKey(series)) return null
+  const frame = getPresentedStackIdentity(viewId, viewportKey, series.seriesId)
+  const source = frame?.stackSource
+  if (!frame?.frameId?.trim() || !frame.dataVersion || frame.dataVersion !== series.dataVersion || !source || !source.sopInstanceUid?.trim() ||
+      source.total !== series.instanceCount || !validIndex(series, source.index)) return null
+  return {
+    seriesId: series.seriesId, dataVersion: frame.dataVersion,
+    instanceCount: source.total, sliceIndex: source.index, sopInstanceUid: source.sopInstanceUid
+  }
+}
 
 export interface ParsedSliceLabel {
   current: number
@@ -18,121 +47,90 @@ export interface ParsedSliceLabel {
 }
 
 function getStorage(): Storage | null {
-  if (typeof window === 'undefined') {
-    return null
-  }
-
   try {
-    return window.localStorage
+    return typeof window === 'undefined' ? null : window.localStorage
   } catch {
     return null
   }
 }
 
-function normalizeSliceIndex(value: unknown): number | null {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
-    return null
-  }
-
-  const numeric = Number(value)
-  if (!Number.isFinite(numeric) || numeric < 0) {
-    return null
-  }
-  return Math.trunc(numeric)
+function labelOf(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim().slice(0, MAX_KEY_SLICE_LABEL_LENGTH) || undefined : undefined
 }
 
-function normalizeSliceLabel(value: unknown): string | undefined {
-  const label = String(value ?? '').trim().slice(0, MAX_KEY_SLICE_LABEL_LENGTH)
-  return label.length > 0 ? label : undefined
-}
-
-function normalizeSliceStarItem(value: unknown): KeySliceStarItem | null {
-  if (typeof value === 'number' || typeof value === 'string') {
-    const sliceIndex = normalizeSliceIndex(value)
-    return sliceIndex === null ? null : { sliceIndex }
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+function decode(serialized: string | null): unknown {
+  try {
+    return serialized ? JSON.parse(serialized) : null
+  } catch {
     return null
   }
-
-  const rawItem = value as { sliceIndex?: unknown; index?: unknown; label?: unknown }
-  const sliceIndex = normalizeSliceIndex(rawItem.sliceIndex ?? rawItem.index)
-  if (sliceIndex === null) {
-    return null
-  }
-
-  const label = normalizeSliceLabel(rawItem.label)
-  return label ? { sliceIndex, label } : { sliceIndex }
 }
 
-function normalizeSliceItems(values: unknown): KeySliceStarItem[] {
-  if (!Array.isArray(values)) {
-    return []
-  }
+// Legacy records have no evidence of the underlying files. Leave the old key byte-for-byte
+// intact. Only retain a boolean indicator, never its labels or indexes, for the sidebar.
+function legacyIds(value: unknown): Set<string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return new Set()
+  return new Set(Object.entries(value).filter(([, items]) =>
+    Array.isArray(items) && items.some(item => {
+      const index = item && typeof item === 'object' ? item.sliceIndex ?? item.index : item
+      return (typeof index === 'number' || typeof index === 'string' && /^\d+$/.test(index)) &&
+        Number.isSafeInteger(Number(index)) && Number(index) >= 0
+    })
+  ).map(([id]) => id))
+}
 
+function itemsFor(series: Source, raw: unknown): KeySliceStarItem[] {
   const byIndex = new Map<number, KeySliceStarItem>()
-  for (const value of values) {
-    const item = normalizeSliceStarItem(value)
-    if (item) {
-      byIndex.set(item.sliceIndex, item)
-    }
+  if (!Array.isArray(raw)) return []
+  for (const item of raw) {
+    const sliceIndex = item?.sliceIndex
+    if (!validIndex(series, sliceIndex)) continue
+    const label = labelOf(item.label)
+    byIndex.set(sliceIndex, label ? { sliceIndex, label } : { sliceIndex })
   }
   return [...byIndex.values()].sort((a, b) => a.sliceIndex - b.sliceIndex)
 }
 
-function normalizeSliceIndexes(values: unknown): number[] {
-  return normalizeSliceItems(values).map((item) => item.sliceIndex)
-}
+const revision = shallowRef(0)
+// A temporary draft must not overwrite edits made by another tab while
+// storage was unavailable. Retain the exact value from before the failure.
+type Snapshot = { encoded: string | null; original: string | null | undefined }
+const inMemory = new Map<string, Snapshot>()
 
-function normalizeStore(value: unknown): KeySliceStarStore {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return {}
-  }
-
-  return Object.fromEntries(
-    Object.entries(value)
-      .map(([seriesId, items]) => [seriesId, normalizeSliceItems(items)] as const)
-      .filter(([seriesId, items]) => Boolean(seriesId) && items.length > 0)
-  )
-}
-
-function readStore(storageKey: string): KeySliceStarStore {
-  const storage = getStorage()
-  if (!storage) {
-    return {}
-  }
-
+function read(key: string): Snapshot {
+  const draft = inMemory.get(key)
+  if (draft) return draft
+  let original: string | null | undefined
   try {
-    return normalizeStore(JSON.parse(storage.getItem(storageKey) ?? '{}'))
+    original = getStorage()?.getItem(key)
   } catch {
-    return {}
+    original = undefined
   }
+  return { encoded: original ?? null, original }
 }
 
-function writeStore(storageKey: string, store: KeySliceStarStore): void {
+function write(key: string, items: KeySliceStarItem[], { original }: Snapshot, onFailure?: () => void) {
+  const encoded = items.length ? JSON.stringify(items) : null
   const storage = getStorage()
-  if (!storage) {
-    return
-  }
-
   try {
-    storage.setItem(storageKey, JSON.stringify(normalizeStore(store)))
+    if (!storage || original === undefined || storage.getItem(key) !== original) throw new Error('Storage unavailable')
+    if (encoded === null) storage.removeItem(key)
+    else storage.setItem(key, encoded)
+    inMemory.delete(key)
   } catch {
-    // localStorage may be unavailable or full; keep the in-memory state usable.
+    inMemory.set(key, { encoded, original })
+    onFailure?.()
   }
+  revision.value++
 }
 
-function resolveSharedStore(storageKey: string): Ref<KeySliceStarStore> {
-  const storedValue = readStore(storageKey)
-  const existing = sharedStores.get(storageKey)
-  if (existing) {
-    existing.value = storedValue
-    return existing
-  }
-
-  const nextStore = ref<KeySliceStarStore>(storedValue)
-  sharedStores.set(storageKey, nextStore)
-  return nextStore
+export function useViewerKeySliceStars(locale: { readonly value: string }) {
+  return useKeySliceStars(DEFAULT_STORAGE_KEY, () => {
+    dispatchWorkspaceStatusToast(locale.value === 'zh-CN'
+      ? '关键切片更改仅在当前页面有效，刷新后会丢失。请检查浏览器存储或其他页面的更改。'
+      : 'Bookmark changes are temporary and will be lost on reload. Check storage or edits in other tabs.',
+    'warning', { durationMs: 6500 })
+  })
 }
 
 export function parseSliceLabel(sliceLabel: string | null | undefined): ParsedSliceLabel | null {
@@ -155,96 +153,82 @@ export function parseSliceLabel(sliceLabel: string | null | undefined): ParsedSl
   }
 }
 
-export function useKeySliceStars(storageKey = DEFAULT_STORAGE_KEY) {
-  const starredBySeries = resolveSharedStore(storageKey)
-
-  function persist(nextStore: KeySliceStarStore): void {
-    starredBySeries.value = normalizeStore(nextStore)
-    writeStore(storageKey, starredBySeries.value)
+export function useKeySliceStars(storageKey = DEFAULT_STORAGE_KEY, onFailure?: () => void) {
+  const prefix = storageKey + ':v2:'
+  if (typeof window !== 'undefined' && getCurrentScope()) {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === storageKey || event.key.startsWith(prefix)) revision.value++
+    }
+    window.addEventListener('storage', onStorage)
+    onScopeDispose(() => window.removeEventListener('storage', onStorage))
   }
 
-  function getStarredSliceIndexes(seriesId: string | null | undefined): number[] {
-    if (!seriesId) {
-      return []
-    }
-    return normalizeSliceIndexes(starredBySeries.value[seriesId])
+  const unverified = computed(() => {
+    void revision.value
+    return legacyIds(decode(read(storageKey).encoded))
+  })
+  function hasUnverifiedStars(seriesId: string | undefined | null): boolean {
+    return !!seriesId && unverified.value.has(seriesId)
   }
 
-  function getStarredSlices(seriesId: string | null | undefined): KeySliceStarItem[] {
-    if (!seriesId) {
-      return []
-    }
-    return normalizeSliceItems(starredBySeries.value[seriesId])
+  // One bucket per source, not one snapshot of the entire browser. Re-read it before
+  // each mutation so that another tab cannot silently replace unrelated annotations.
+  function bucket(source: Selection) {
+    const key = keySliceSourceKey(source)
+    return key && prefix + key
   }
 
-  function isSliceStarred(seriesId: string | null | undefined, sliceIndex: number | null | undefined): boolean {
-    const normalizedIndex = normalizeSliceIndex(sliceIndex)
-    return Boolean(seriesId && normalizedIndex !== null && getStarredSliceIndexes(seriesId).includes(normalizedIndex))
+  function getStarredSlices(source: Selection): KeySliceStarItem[] {
+    void revision.value
+    const key = bucket(source)
+    return source && key ? itemsFor(source, decode(read(key).encoded)) : []
   }
 
-  function toggleSliceStar(seriesId: string | null | undefined, sliceIndex: number | null | undefined): boolean {
-    const normalizedIndex = normalizeSliceIndex(sliceIndex)
-    if (!seriesId || normalizedIndex === null) {
-      return false
-    }
-
-    const existing = getStarredSlices(seriesId)
-    const isExisting = existing.some((item) => item.sliceIndex === normalizedIndex)
-    const nextItems = isExisting
-      ? existing.filter((item) => item.sliceIndex !== normalizedIndex)
-      : [...existing, { sliceIndex: normalizedIndex }].sort((a, b) => a.sliceIndex - b.sliceIndex)
-    const nextStore = { ...starredBySeries.value }
-
-    if (nextItems.length > 0) {
-      nextStore[seriesId] = nextItems
-    } else {
-      delete nextStore[seriesId]
-    }
-    persist(nextStore)
-    return !isExisting
+  function getStarredSliceIndexes(source: Selection): number[] {
+    return getStarredSlices(source).map(item => item.sliceIndex)
   }
 
-  function updateSliceStarLabel(
-    seriesId: string | null | undefined,
-    sliceIndex: number | null | undefined,
-    label: string | null | undefined
-  ): boolean {
-    const normalizedIndex = normalizeSliceIndex(sliceIndex)
-    if (!seriesId || normalizedIndex === null || !isSliceStarred(seriesId, normalizedIndex)) {
-      return false
-    }
+  function isSliceStarred(source: Selection, sliceIndex: number | null | undefined): boolean {
+    return validIndex(source, sliceIndex) && getStarredSliceIndexes(source).includes(sliceIndex)
+  }
 
-    const normalizedLabel = normalizeSliceLabel(label)
-    const nextItems = getStarredSlices(seriesId).map((item) => {
-      if (item.sliceIndex !== normalizedIndex) {
-        return item
-      }
-      return normalizedLabel ? { ...item, label: normalizedLabel } : { sliceIndex: item.sliceIndex }
-    })
-    persist({
-      ...starredBySeries.value,
-      [seriesId]: nextItems
-    })
+  function toggleSliceStar(source: Selection, sliceIndex: number | null | undefined): boolean {
+    const key = bucket(source)
+    if (!key || !source || !validIndex(source, sliceIndex)) return false
+    const snapshot = read(key)
+    const existing = itemsFor(source, decode(snapshot.encoded))
+    const starred = existing.some(item => item.sliceIndex === sliceIndex)
+    write(key, starred ? existing.filter(item => item.sliceIndex !== sliceIndex) : [...existing, { sliceIndex }], snapshot, onFailure)
+    return !starred
+  }
+
+  function updateSliceStarLabel(source: Selection, sliceIndex: number | null | undefined, text: string | null | undefined): boolean {
+    const key = bucket(source)
+    if (!key || !source || !validIndex(source, sliceIndex)) return false
+    const snapshot = read(key)
+    const items = itemsFor(source, decode(snapshot.encoded))
+    const item = items.find(it => it.sliceIndex === sliceIndex)
+    if (!item) return false
+    item.label = labelOf(text)
+    write(key, items, snapshot, onFailure)
     return true
   }
 
-  function clearSeriesStars(seriesId: string | null | undefined): boolean {
-    if (!seriesId || !starredBySeries.value[seriesId]?.length) {
-      return false
-    }
-
-    const nextStore = { ...starredBySeries.value }
-    delete nextStore[seriesId]
-    persist(nextStore)
+  function clearSeriesStars(source: Selection): boolean {
+    const key = bucket(source)
+    if (!key || !source) return false
+    const snapshot = read(key)
+    if (!itemsFor(source, decode(snapshot.encoded)).length) return false
+    write(key, [], snapshot, onFailure)
     return true
   }
 
-  function getStarredSliceCount(seriesId: string | null | undefined): number {
-    return getStarredSliceIndexes(seriesId).length
+  function getStarredSliceCount(source: Selection): number {
+    return getStarredSlices(source).length
   }
 
   return {
-    starredBySeries,
+    hasUnverifiedStars,
     getStarredSlices,
     getStarredSliceIndexes,
     getStarredSliceCount,

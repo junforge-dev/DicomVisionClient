@@ -55,6 +55,12 @@ function multiplyMatrixVector(matrix: number[][], vector: number[]): [number, nu
   return matrix.map((row) => row.reduce((sum, value, index) => sum + value * vector[index]!, 0)) as [number, number, number]
 }
 
+export function isVolumeQuaternion(value: unknown): value is [number, number, number, number] {
+  if (!Array.isArray(value) || value.length !== 4 || !value.every(Number.isFinite)) return false
+  const length = Math.hypot(...value)
+  return Number.isFinite(length) && length > 1e-12
+}
+
 function quaternionToMatrix(quaternion: [number, number, number, number]): number[][] {
   const [x, y, z, w] = normalizeQuaternion(quaternion)
   return [
@@ -121,7 +127,7 @@ export function resolveVolumeOrientationFace(
   quaternion: [number, number, number, number] | null | undefined,
   maxAngleDegrees = VOLUME_ORIENTATION_SNAP_DEGREES
 ): VolumeOrientationFace | null {
-  if (!quaternion) {
+  if (!isVolumeQuaternion(quaternion)) {
     return null
   }
   const rotation = quaternionToMatrix(quaternion)
@@ -137,4 +143,31 @@ export function resolveVolumeOrientationFace(
   }
   const angle = Math.acos(Math.max(-1, Math.min(1, bestDot))) * 180 / Math.PI
   return angle <= Math.max(0, maxAngleDegrees) ? bestFace : null
+}
+
+export const VOLUME_CUBE_PERSPECTIVE = 520
+const CUBE_HALF_EDGE = 22
+
+// The frame stores a model rotation, not a camera pose. Rotate each face's
+// patient axes once, then express them in CSS (right, down, toward the eye).
+// Compose each button independently to avoid flattened nested 3D transforms.
+export function projectVolumeCube(quaternion: [number, number, number, number] | null | undefined) {
+  if (!isVolumeQuaternion(quaternion)) return []
+  const rotation = quaternionToMatrix(quaternion)
+  function project(axis: number[]): [number, number, number] {
+    const [l, p, s] = multiplyMatrixVector(rotation, axis)
+    return [l, -s, -p]
+  }
+
+  return VOLUME_ORIENTATION_FACES.flatMap(label => {
+    const normal = FACE_NORMALS[label]
+    const up = FACE_UP[label]
+    const z = project(normal)
+    // A back-facing control must be absent from hit testing and tab order.
+    if (z[2] * VOLUME_CUBE_PERSPECTIVE <= CUBE_HALF_EDGE) return []
+    const x = project(cross(up, normal))
+    const y = project(up).map(value => -value)
+    const center = z.map(value => CUBE_HALF_EDGE * value)
+    return [{ label, matrix: [...x, 0, ...y, 0, ...z, 0, ...center, 1] }]
+  })
 }

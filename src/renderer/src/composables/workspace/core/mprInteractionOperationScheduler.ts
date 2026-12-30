@@ -273,6 +273,11 @@ export function createMprInteractionOperationScheduler<TPayload extends Schedula
     emitters.forEach((_, key) => cancelKey(key))
   }
 
+  function cancelOperation(operationKey: string, payload: SchedulableViewOperation): void {
+    const key = getOperationQueueKey(operationKey, payload)
+    if (key) cancelKey(key)
+  }
+
   function recordBackendPreview(feedbackKey: string, mprRevision?: number | null): void {
     const now = getNow()
     const lastBackendPreview = lastBackendPreviewByKey.get(feedbackKey)
@@ -318,6 +323,7 @@ export function createMprInteractionOperationScheduler<TPayload extends Schedula
 
   return {
     cancel,
+    cancelOperation,
     emit,
     flush,
     recordBackendPreview

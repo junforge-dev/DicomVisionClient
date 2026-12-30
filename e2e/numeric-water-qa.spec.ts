@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
@@ -19,6 +20,7 @@ async function openWaterQa(page: Page, input: string | { name: string; mimeType:
   const choose = page.waitForEvent('filechooser')
   await page.getByRole('button', { name: typeof input === 'string' ? /^上传文件夹/ : /^上传文件 / }).click()
   await (await choose).setFiles(input)
+  await confirmWebUpload(page)
   await page.locator('.series-list-card > button').first().dblclick()
   const canvas = page.locator(process.env.VITE_CLIENT_SLICE_RENDERING === '1' ? 'canvas.viewer-numeric-slice' : 'img.viewer-image').first()
   await expect(canvas).toBeVisible()
@@ -495,6 +497,7 @@ test.describe('local water QA reference pair', () => {
     const choose = page.waitForEvent('filechooser')
     await page.getByTestId('mobile-load-local').click()
     await (await choose).setFiles(fixturePath('e2e-water-series'))
+    await confirmWebUpload(page)
     await expect(page.locator('canvas.viewer-numeric-slice').first()).toBeVisible()
     const close = page.locator('.mobile-shell__sheet-close')
     if (await close.isVisible()) await close.click()
@@ -581,6 +584,7 @@ test.describe('local water QA reference pair', () => {
       const pick = reopened.waitForEvent('filechooser')
       await reopened.getByTestId('mobile-load-local').tap()
       await (await pick).setFiles(fixturePath('e2e-water-series'))
+      await confirmWebUpload(reopened)
       await expect(reopened.locator('canvas.viewer-numeric-slice').first()).toBeVisible()
       const sheetClose = reopened.locator('.mobile-shell__sheet-close')
       if (await sheetClose.isVisible()) await sheetClose.tap()

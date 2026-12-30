@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { readFile } from 'node:fs/promises'
 import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
@@ -68,6 +69,7 @@ test('a replacement file with identical UIDs and geometry cannot inherit or expo
     const pick = page.waitForEvent('filechooser')
     await page.getByRole('button', { name: /^上传文件 / }).click()
     await (await pick).setFiles({ name: 'sample.dcm', mimeType: 'application/dicom', buffer })
+    await confirmWebUpload(page)
     await page.locator('.series-list-card > button').first().dblclick()
     await expect(canvas).toBeVisible()
     return canvas.evaluate(async (element: HTMLCanvasElement) => {

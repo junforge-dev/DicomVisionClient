@@ -43,9 +43,25 @@ jobs:
       - name: Select Remote rendering
         if: matrix.mode == 'remote'
         run: echo 'VITE_CLIENT_SLICE_RENDERING=0' >> "$GITHUB_ENV"
+      - name: Check mobile startup dependencies and deferred PACS controls
+        working-directory: DicomVisionClient
+        run: node scripts/check-web-mobile-entry.mjs
+      - name: Check MPR thresholds and interrupted gestures
+        working-directory: DicomVisionClient
+        run: npm run test:e2e -- e2e/mpr-hu-interval.spec.ts e2e/mpr-threshold-measurements.spec.ts e2e/mpr-segmentation-source.spec.ts e2e/pet-intensity-range.spec.ts
       - name: Exercise MPR export and ramp measurements
         working-directory: DicomVisionClient
-        run: npm run test:e2e -- --project=web-chrome e2e/mpr-freeform-export.spec.ts e2e/ramp-qa.spec.ts
+        run: npm run test:e2e -- --project=web-chrome e2e/mpr-freeform-export.spec.ts e2e/ramp-qa.spec.ts e2e/montage-source.spec.ts e2e/desktop-key-slices.spec.ts
+      - name: Check mobile comparisons and volume controls with fresh inputs
+        working-directory: DicomVisionClient
+        run: npm run test:e2e -- --project=mobile-chrome e2e/mobile-compare-edges.spec.ts e2e/mobile-reading-layout.spec.ts e2e/mobile-workspace-change.spec.ts e2e/mobile-key-slices.spec.ts
+      - name: Verify presented frames across desktop and mobile study changes
+        working-directory: DicomVisionClient
+        run: npm run test:e2e -- e2e/viewport-ownership.spec.ts
+      - name: Check pixel centers, cursor reads and captured PNGs
+        if: matrix.mode == 'default'
+        working-directory: DicomVisionClient
+        run: npm run test:e2e -- --project=web-chrome e2e/pixel-center.spec.ts e2e/numeric-renderer-resources.spec.ts
       - name: Exercise the Remote viewer on desktop and mobile
         if: matrix.mode == 'remote'
         working-directory: DicomVisionClient

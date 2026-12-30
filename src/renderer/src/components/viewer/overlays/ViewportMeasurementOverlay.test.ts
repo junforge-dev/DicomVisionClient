@@ -58,6 +58,32 @@ describe('ViewportMeasurementOverlay', () => {
       expect(values()).toContain('2.375 kBq/ml')
     } finally { wrapper.unmount() }
   })
+  it('keeps PET values and units in a compact card for narrow ROIs, including after moving the label', async () => {
+    const row = { measurementId: 'pet', toolType: 'rect' as const,
+      points: [{ x: .44, y: .42 }, { x: .57, y: .62 }],
+      labelLines: ['Width 42.9 mm', 'Height 60.5 mm', 'Area 2594.8 mm2',
+        'Mean 7.5e-07 g/ml (SUVbw)', 'Min 7.5e-07 g/ml (SUVbw)', 'Max 7.5e-07 g/ml (SUVbw)', 'SD 0 g/ml (SUVbw)'] }
+    const wrapper = mount(ViewportMeasurementOverlay, { props: {
+      imageFrame: { left: 0, top: 0, width: 305, height: 354 }, measurements: [row] } })
+    try {
+      expect(wrapper.find('.compact-roi').exists()).toBe(true)
+      expect(wrapper.get('.roi-stat-unit').text()).toBe('g/ml (SUVbw)')
+      expect(wrapper.findAll('.text-right').map(node => node.text())).toEqual([
+        '42.9 mm', '60.5 mm', '2594.8 mm2', ...Array(3).fill('7.5e-07 g/ml (SUVbw)'), '0 g/ml (SUVbw)'
+      ])
+      await wrapper.setProps({ labelViewId: 'stack',
+        measurements: [{ ...row, labelPosition: { x: .2, y: .6 }, labelMoveToken: 'saved' }] })
+      expect(wrapper.find('.compact-roi').exists()).toBe(true)
+      expect(wrapper.findAll('.roi-stat-unit')).toHaveLength(1)
+      await wrapper.setProps({ measurements: [{ ...row, labelLines: [...row.labelLines.slice(0, -1), 'SD 0 kBq/ml'] }] })
+      expect(wrapper.find('.roi-stat-unit').exists()).toBe(false)
+      expect(wrapper.findAll('.text-right').at(-1)?.text()).toBe('0 kBq/ml')
+      await wrapper.setProps({ measurements: [row], viewportSize: { width: 850, height: 710 } })
+      expect(wrapper.find('.roi-stat-unit').exists()).toBe(false)
+      expect(wrapper.find('.compact-roi').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it('preserves offscreen line geometry instead of clamping it to the viewport edge', () => {
     const wrapper = mount(ViewportMeasurementOverlay, {
       props: {
@@ -148,6 +174,29 @@ describe('ViewportMeasurementOverlay', () => {
     expect(wrapper.text()).toContain('ROI')
   })
 
+  it('keeps action buttons fixed while the copied outline receives its first result', async () => {
+    const draft = {
+      measurementId: 'copy',
+      toolType: 'freeform' as const,
+      points: [
+        { x: .32, y: .32 }, { x: .68, y: .32 }, { x: .68, y: .68 },
+        { x: .59, y: .42 }, { x: .32, y: .68 }
+      ]
+    }
+    const wrapper = mount(ViewportMeasurementOverlay, {
+      props: {
+        imageFrame: { left: 0, top: 0, width: 390, height: 360 },
+        draftMeasurementMode: 'selected',
+        draftMeasurement: { ...draft, labelLines: [] }
+      }
+    })
+    const buttons = wrapper.get('button').element.parentElement!
+    const before = [buttons.style.left, buttons.style.top]
+    await wrapper.setProps({ draftMeasurement: { ...draft, labelLines: ['Area: 105 mm²'] } })
+    expect([buttons.style.left, buttons.style.top]).toEqual(before)
+    wrapper.unmount()
+  })
+
   it('shows copy and delete actions for selected draft measurement', async () => {
     const wrapper = mount(ViewportMeasurementOverlay, {
       props: {
@@ -176,12 +225,26 @@ describe('ViewportMeasurementOverlay', () => {
     expect(buttons[0]?.attributes('aria-label')).toBe('复制测量')
     expect(buttons[1]?.attributes('aria-label')).toBe('删除测量')
 
+    for (const button of buttons) {
+      // WebKit does not synthesize a touch click after a cancelled pointerdown.
+      const pressed = new Event('pointerdown', { bubbles: true, cancelable: true })
+      expect(button.element.dispatchEvent(pressed)).toBe(true)
+      await button.trigger('pointercancel')
+    }
+    expect(wrapper.emitted('copySelectedMeasurement')).toBeUndefined()
+    expect(wrapper.emitted('deleteSelectedMeasurement')).toBeUndefined()
     await buttons[0]!.trigger('click')
-    await buttons[1]!.trigger('pointerdown')
+    await buttons[1]!.trigger('click')
 
     expect(wrapper.emitted('copySelectedMeasurement')).toHaveLength(1)
     expect(wrapper.emitted('deleteSelectedMeasurement')).toHaveLength(1)
     expect(wrapper.emitted('deleteSelectedMeasurement')?.[0]).toEqual(['m-selected'])
+
+    // Replacing a selection while pressed must also replace the target button.
+    const oldButton = buttons[1]!.element
+    await wrapper.setProps({ draftMeasurement: { ...wrapper.props('draftMeasurement')!, measurementId: 'second' } })
+    expect(wrapper.findAll('button')[1]?.element).not.toBe(oldButton)
+    wrapper.unmount()
   })
 
   it('shows handles for a moving draft measurement', () => {

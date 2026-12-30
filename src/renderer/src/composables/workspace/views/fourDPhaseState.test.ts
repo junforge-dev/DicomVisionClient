@@ -11,7 +11,8 @@ import {
   hasReadyFourDPhaseCache,
   isFourDPhaseDisplayed,
   normalizeFourDPhaseItems,
-  resolveFourDInitialPhaseIndex
+  resolveFourDInitialPhaseIndex,
+  resolveFourDSelection
 } from './fourDPhaseState'
 
 function emptyCornerInfo(): CornerInfo {
@@ -101,6 +102,42 @@ describe('fourDPhaseState', () => {
         status: 'ready'
       }
     ])
+  })
+
+  it('keeps the source of the three displayed planes while a later phase is being prepared', () => {
+    const views = { 'mpr-ax': 'a', 'mpr-cor': 'c', 'mpr-sag': 's' }
+    const tab = createFourDTab({
+      fourDPhaseIndex: 1, viewportViewIds: views, fourDPhaseViewIds: { 0: views },
+      fourDPhaseCache: { 0: { status: 'ready' }, 1: { status: 'loading' } }
+    })
+    expect(resolveFourDSelection(tab)).toEqual({
+      requestedIndex: 1, displayedIndex: 0, seriesId: 'phase-0', locked: true
+    })
+    const next = { 'mpr-ax': 'aa', 'mpr-cor': 'cc', 'mpr-sag': 'ss' }
+    tab.fourDPhaseViewIds = { 0: views, 1: next }
+    tab.viewportViewIds = { ...views, 'mpr-cor': 'cc' }
+    expect(resolveFourDSelection(tab)).toEqual({
+      requestedIndex: 1, displayedIndex: -1, seriesId: '', locked: true
+    })
+    tab.viewportViewIds = next
+    expect(resolveFourDSelection(tab).locked).toBe(true)
+    tab.fourDPhaseCache = { 1: { status: 'ready' } }
+    expect(resolveFourDSelection(tab)).toEqual({
+      requestedIndex: 1, displayedIndex: 1, seriesId: 'phase-1', locked: false
+    })
+    tab.fourDPhaseViewIds[0] = next
+    expect(resolveFourDSelection(tab)).toMatchObject({ displayedIndex: -1, seriesId: '', locked: true })
+  })
+
+  it('allows unbound previews and never treats a failed request as a displayed phase', () => {
+    const tab = createFourDTab({ fourDPhaseIndex: 1 })
+    expect(resolveFourDSelection(tab)).toMatchObject({ displayedIndex: 1, seriesId: 'phase-1', locked: false })
+    tab.fourDPhaseItems![1].seriesId = null
+    expect(resolveFourDSelection(tab).seriesId).toBe('')
+    tab.fourDPhaseItems![0].seriesId = null
+    expect(resolveFourDSelection(tab).seriesId).toBe(tab.seriesId)
+    tab.fourDPhaseCache = { 1: { status: 'error' } }
+    expect(resolveFourDSelection(tab)).toMatchObject({ displayedIndex: -1, seriesId: '', locked: true })
   })
 
   it('clamps phase keys and initial indexes without leaking NaN', () => {

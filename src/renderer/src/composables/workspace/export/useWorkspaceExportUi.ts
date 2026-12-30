@@ -141,12 +141,13 @@ export function useWorkspaceExportUi(copy: ComputedRef<WorkspaceExportCopy>, inp
       try {
         const body = JSON.parse(new TextDecoder().decode(error.response.data))
         if (typeof body.detail === 'string') detail = body.detail
+        else if (typeof body.detail?.code === 'string') detail = body.detail.code
       } catch { /* Non-JSON responses use the original error message. */ }
     }
     clearExportNoticeTimer()
     exportNotice.value = {
       canOpenLocation: false,
-      message: detail ? copy.value.exportFailureDetails?.get(detail) ?? detail : copy.value.exportFailedMessage,
+      message: (detail && copy.value.exportFailureDetails?.get(detail)) || copy.value.exportFailedMessage,
       title: copy.value.exportFailed
     }
   }

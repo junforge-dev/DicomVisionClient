@@ -17,6 +17,7 @@
     "vite.renderer.shared.ts",
     "renderer-release.ts",
     "vite.web.config.ts",
+    "vite.viewer-assets.ts",
     "src/main/**/*.ts",
     "src/preload/**/*.ts",
     "src/shared/**/*.ts"

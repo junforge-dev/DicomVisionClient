@@ -1,3 +1,6 @@
+import { matchesMontageSource } from '../../../rendering/montageSource'
+import { viewerDiagnostic } from '../../../services/viewerDiagnostic'
+
 export type MontageTileStatus = 'loading' | 'ready' | 'error'
 
 export interface MontageTileState {
@@ -7,6 +10,7 @@ export interface MontageTileState {
   batchRevision?: number
   displayRevision?: number
   requestUrl?: string
+  renderIntent?: 'preview' | 'final'
   errorCode?: 'backend-incompatible' | 'request-failed' | 'invalid-image'
   errorMessage?: string
   httpStatus?: number
@@ -15,6 +19,7 @@ export interface MontageTileState {
 export interface MontageTileRequest {
   index: number
   url: string
+  dataVersion?: string
   headers?: Record<string, string>
   displayRevision?: number
   renderIntent?: 'preview' | 'final'
@@ -84,6 +89,7 @@ export function createMontageTileLoader(options: MontageTileLoaderOptions) {
   const retainedOrder: number[] = []
   let activeBatch: Batch | null = null
   let pendingRequests: MontageTileRequest[] | null = null
+  let failedVisibleBatch: string | null = null
   let visibleIndexes = new Set<number>()
   let revision = 0
   let disposed = false
@@ -93,7 +99,11 @@ export function createMontageTileLoader(options: MontageTileLoaderOptions) {
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([key, value]) => `${key}:${value}`)
       .join('|')
-    return `${request.url}|${headers}|display:${request.displayRevision ?? 0}`
+    return `${request.url}|${headers}|source:${request.dataVersion ?? ''}|display:${request.displayRevision ?? 0}`
+  }
+
+  function batchKey(requests: MontageTileRequest[]): string {
+    return JSON.stringify(requests.map(request => [request.index, request.renderIntent, requestKey(request)]))
   }
 
   function requestsMatchCommitted(requests: MontageTileRequest[]): boolean {
@@ -157,6 +167,9 @@ export function createMontageTileLoader(options: MontageTileLoaderOptions) {
       Object.assign(error, parsed)
       throw error
     }
+    if (!matchesMontageSource(response, request.dataVersion, request.index)) {
+      throw Object.assign(new Error('Montage source changed'), { status: 409 })
+    }
     const blob = await response.blob()
     if (!blob.size || (blob.type && !blob.type.startsWith('image/'))) {
       const error = new Error('The server response is not a valid image')
@@ -187,7 +200,7 @@ export function createMontageTileLoader(options: MontageTileLoaderOptions) {
         try {
           blobs.set(request.index, await fetchTile(request, batch))
         } catch (error) {
-          if (!batch.cancelled && !isAbortError(error)) {
+          if (!batch.cancelled && !isAbortError(error) && (failure as Partial<ParsedRequestError> | null)?.status !== 409) {
             failure = error
           }
           return
@@ -201,7 +214,18 @@ export function createMontageTileLoader(options: MontageTileLoaderOptions) {
     }
     if (failure != null || blobs.size !== batch.requests.length) {
       const structured = failure as Error & Partial<ParsedRequestError>
+      // Mount, measurement and delayed display sync can request the same tiles.
+      // Once Retry is visible, none of those should replace it under the pointer.
+      if (batch.requests.some(request =>
+        request.renderIntent !== 'preview' && (structured?.status === 409 || !imageUrls.has(request.index))
+      )) {
+        failedVisibleBatch = batchKey(batch.requests)
+      }
       batch.requests.forEach((request) => {
+        if (structured?.status === 409) {
+          committedKeys.delete(request.index)
+          revokeImage(request.index)
+        }
         const currentImage = imageUrls.get(request.index)
         options.onStateChange(request.index, {
           status: 'error',
@@ -241,6 +265,7 @@ export function createMontageTileLoader(options: MontageTileLoaderOptions) {
       options.onStateChange(request.index, {
         status: 'ready',
         imageSrc,
+        renderIntent: request.renderIntent,
         batchRevision: batch.revision,
         displayRevision: request.displayRevision,
         requestUrl: request.url
@@ -262,18 +287,17 @@ export function createMontageTileLoader(options: MontageTileLoaderOptions) {
     void runBatch(batch)
       .catch((error) => {
         if (!batch.cancelled && !disposed) {
-          console.warn('Montage tile batch failed.', error)
+          console.warn(viewerDiagnostic('Montage tile batch failed.', error))
         }
       })
       .finally(() => {
-        if (activeBatch === batch) {
-          activeBatch = null
-        }
+        // A cancelled request can finish after another workspace has already
+        // started a new batch with its own queue.
+        if (activeBatch !== batch) return
+        activeBatch = null
         const next = pendingRequests
         pendingRequests = null
-        if (next && !requestsMatchCommitted(next)) {
-          startBatch(next)
-        }
+        if (next) sync(next)
       })
   }
 
@@ -283,13 +307,16 @@ export function createMontageTileLoader(options: MontageTileLoaderOptions) {
     }
     visibleIndexes = new Set(requests.map((request) => request.index))
     if (!requests.length) {
+      failedVisibleBatch = null
       pendingRequests = null
       cancelBatch(activeBatch)
       activeBatch = null
       return true
     }
-    if (requestsMatchCommitted(requests) && !activeBatch) {
-      return false
+    if (!activeBatch) {
+      if (failedVisibleBatch !== null && failedVisibleBatch === batchKey(requests)) return false
+      failedVisibleBatch = null
+      if (requestsMatchCommitted(requests)) return false
     }
     if (activeBatch) {
       if (
@@ -312,16 +339,17 @@ export function createMontageTileLoader(options: MontageTileLoaderOptions) {
     if (disposed) {
       return
     }
-    committedKeys.delete(request.index)
-    sync([request])
+    retryBatch([request])
   }
 
   function retryBatch(requests: MontageTileRequest[]): void {
+    failedVisibleBatch = null
     requests.forEach((request) => committedKeys.delete(request.index))
     sync(requests)
   }
 
   function clear(): void {
+    failedVisibleBatch = null
     pendingRequests = null
     cancelBatch(activeBatch)
     activeBatch = null

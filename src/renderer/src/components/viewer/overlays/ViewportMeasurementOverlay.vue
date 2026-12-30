@@ -24,6 +24,7 @@ import {
   getOverlayHandlePointsFromRectBounds,
   getOverlayRectBoundsFromScreenPoints,
   toOverlayScreenPoint,
+  type OverlayRectBounds,
   type OverlayScreenPoint
 } from './overlayGeometry'
 import { buildAlignmentGuideGeometry, type AlignmentGuideGeometry } from './alignmentGuideGeometry'
@@ -38,7 +39,8 @@ interface RenderedMeasurement {
   labelLines: string[]
   labelMoveToken?: string
   labelStyle: { left: string; top: string; translate: string; maxWidth: string } | null
-  rectBounds: { left: number; top: number; width: number; height: number } | null
+  rectBounds: OverlayRectBounds | null
+  automaticRoi: OverlayRectBounds | null
   roiTransform?: string
   smoothPathD: string
   presentationVertices?: string
@@ -50,6 +52,8 @@ interface RenderedMeasurement {
 interface ParsedLabelLine {
   key: string | null
   value: string
+  heading?: string
+  suffix?: string
 }
 
 const committedStrokeOuter = 'rgba(3,15,24,0.92)'
@@ -63,11 +67,13 @@ const { overlayCopy } = useUiLocale()
 const props = withDefaults(
   defineProps<{
     labelViewId?: string
+    labelGuides?: readonly OverlayRectBounds[]
     draftMeasurementMode?: DraftMeasurementMode | null
     draftMeasurement?: MeasurementDraft | null
     focusState?: 'focus' | 'context' | 'neutral'
     hideDraftHandles?: boolean
     measurements?: MeasurementOverlay[]
+    viewportSize?: { width: number; height: number }
     imageFrame: {
       left: number
       top: number
@@ -227,7 +233,8 @@ function buildRenderedMeasurement(
   }
 
   const screenPoints = points.map((point) => toOverlayScreenPoint(props.imageFrame, point))
-  if (toolType === 'freeform' || toolType === 'rect' || toolType === 'ellipse') {
+  const isRoi = toolType === 'freeform' || toolType === 'rect' || toolType === 'ellipse'
+  if (isRoi) {
     labelLines = labelLines.filter(line => allowPerimeterLabel(line, toolType, showPerimeter.value))
   }
   const projectedRoi = (toolType === 'rect' || toolType === 'ellipse') && points.length === 4
@@ -240,7 +247,8 @@ function buildRenderedMeasurement(
   const anchor = (key === 'draft' && props.draftMeasurementMode !== 'selected' && local?.labelMoveToken &&
     draft?.labelMoveToken === local.labelMoveToken ? draft.labelPosition : undefined)
     ?? local?.labelPosition
-  const labelPosition = anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y)
+  const hasAnchor = anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y)
+  const labelPosition = hasAnchor
     ? { x: props.imageFrame.left + Math.max(8, anchor.x * props.imageFrame.width),
         y: props.imageFrame.top + Math.max(8, anchor.y * props.imageFrame.height) }
     : getLabelPosition(toolType, screenPoints, rectBounds)
@@ -268,6 +276,7 @@ function buildRenderedMeasurement(
     labelLines,
     labelMoveToken: !props.draftMeasurement || props.draftMeasurementMode === 'selected' ? local?.labelMoveToken : undefined,
     mode,
+    automaticRoi: isRoi && !hasAnchor ? rectBounds : null,
     rectBounds: projectedRoi ? { left:0, top:0, width:1, height:1 } : rectBounds,
     roiTransform,
     presentationVertices: presentationPolyline ? screenPoints.map(p => p.x + ',' + p.y).join(' ') : undefined,
@@ -281,7 +290,9 @@ function buildRenderedMeasurement(
         : '',
     closesSmoothPath,
     alignmentGuide: buildAlignmentGuideGeometry(toolType, screenPoints, props.viewportTransform),
-    labelStyle: labelLines.length && labelPosition
+    // Selection actions need the same anchor before and after the first
+    // statistics arrive. Label visibility still depends on the actual text.
+    labelStyle: labelPosition
       ? {
           left: `${Math.round(labelPosition.x)}px`,
           top: `${Math.round(labelPosition.y)}px`,
@@ -402,12 +413,20 @@ function getInnerStroke(measurement: RenderedMeasurement): string {
     : measurementStylePreference.value.editingColor
 }
 
+function compactRoi(measurement: RenderedMeasurement) {
+  const { width, height } = props.viewportSize ?? props.imageFrame
+  // Keep the same dimensions after dragging a label to a saved anchor.
+  const roi = ['rect', 'ellipse', 'freeform'].includes(measurement.toolType)
+  return roi && width < 520 && height >= 300 &&
+    measurement.labelLines.length >= 4 && measurement.labelLines.length <= 8
+}
+
 function getLabelClass(measurement: RenderedMeasurement): string {
   const focusClass =
     props.focusState === 'focus'
       ? 'ring-1 ring-cyan-200/22 shadow-[0_18px_34px_rgba(0,0,0,0.4)]'
       : props.focusState === 'context'
-        ? 'border-slate-600/35 bg-[rgba(7,12,18,0.72)] text-slate-300 shadow-[0_8px_18px_rgba(0,0,0,0.18)]'
+        ? 'border-slate-600/35 bg-[rgba(7,12,18,0.92)] text-slate-100 shadow-[0_8px_18px_rgba(0,0,0,0.18)]'
         : ''
   if (measurement.mode === 'selected' || measurement.mode === 'moving') {
     return `z-[12] border-amber-300/60 bg-[rgba(40,20,6,0.97)] text-amber-50 shadow-[0_16px_32px_rgba(0,0,0,0.4)] ${focusClass}`
@@ -488,18 +507,33 @@ function parseLabelLine(line: string): ParsedLabelLine {
   }
 }
 
-function isKeyValueLabelLine(line: string): boolean {
-  return parseLabelLine(line).key != null
+// A single, explicit unit above the four statistics saves several wrapped
+// lines in a narrow pane. Keep every original unit in the accessible text.
+function labelRows(measurement: RenderedMeasurement) {
+  const rows = measurement.labelLines.map(parseLabelLine)
+  if (!compactRoi(measurement)) return rows
+  const tail = rows.slice(-4)
+  if (tail.map(r => r.key).join() !== 'Mean,Min,Max,SD') return rows
+  const units = tail.map(r => r.value.match(/^\S+(\s+.+)$/)?.[1])
+  const suffix = units[0]
+  if (!suffix || suffix.length < 6 || !units.every(u => u === suffix)) return rows
+  tail[0].heading = suffix.trim()
+  for (const row of tail) {
+    row.value = row.value.slice(0, -suffix.length)
+    row.suffix = suffix
+  }
+  return rows
 }
 </script>
 
 <template>
   <div
-    class="pointer-events-none absolute inset-0 transition-opacity duration-150"
-    :class="props.focusState === 'focus' ? 'z-[11] opacity-100' : props.focusState === 'context' ? 'z-[4] opacity-[0.48]' : 'z-[4] opacity-100'"
+    class="pointer-events-none absolute inset-0"
+    :class="props.focusState === 'focus' ? 'z-[11]' : 'z-[4]'"
   >
     <svg
-      class="absolute inset-0"
+      class="absolute inset-0 transition-opacity duration-150"
+      :class="{ 'opacity-[0.48]': props.focusState === 'context' }"
       aria-hidden="true"
       shape-rendering="geometricPrecision"
       width="100%"
@@ -709,8 +743,12 @@ function isKeyValueLabelLine(line: string): boolean {
       v-for="measurement in allRenderedMeasurements"
       :key="`${measurement.key}-label`"
       v-show="measurement.labelLines.length && measurement.labelStyle"
-      class="absolute z-[5] w-max rounded-lg border px-2 py-1 text-[12px] leading-4 shadow-[0_10px_24px_rgba(0,0,0,0.28)] [text-rendering:geometricPrecision] [transform:translateZ(0)]"
-      :class="getLabelClass(measurement)"
+      class="absolute z-[5] w-max rounded-lg border px-2 text-[12px] shadow-[0_10px_24px_rgba(0,0,0,0.28)] [text-rendering:geometricPrecision] [transform:translateZ(0)]"
+      :class="[getLabelClass(measurement), { 'compact-roi': compactRoi(measurement) }, imageFrame.height < 255 && measurement.labelLines.length > 4
+        ? 'py-0.5 leading-[13px]' : 'py-1 leading-4']"
+      :label-guides="labelGuides"
+      :automatic-roi="measurement.automaticRoi"
+      :viewport-size="viewportSize"
       :placement="measurement.labelStyle"
       :frame="imageFrame"
       :view-id="labelViewId"
@@ -718,24 +756,26 @@ function isKeyValueLabelLine(line: string): boolean {
       :token="measurement.labelMoveToken"
       @shape-preview="previewShape(measurement.key, $event)"
     >
-      <div
-        v-for="(line, index) in measurement.labelLines"
-        :key="`${measurement.key}-label-${index}`"
-        class="font-mono whitespace-nowrap"
-        :class="
-          isKeyValueLabelLine(line)
-            ? (line.startsWith('CT ') || line.startsWith('PET ') || line.startsWith('Perimeter ')
-              ? 'grid grid-cols-[max-content_minmax(0,1fr)] items-baseline gap-x-2'
-              : 'grid min-w-[11.5rem] grid-cols-[2.8rem_minmax(0,1fr)] items-baseline gap-x-0.5')
-            : 'block w-fit'
-        "
-      >
-        <template v-if="parseLabelLine(line).key">
-          <span class="text-slate-300/78">{{ parseLabelLine(line).key }}</span>
-          <span class="text-right">{{ parseLabelLine(line).value }}</span>
-        </template>
-        <span v-else class="col-span-2">{{ parseLabelLine(line).value }}</span>
-      </div>
+      <template v-for="(row, index) in labelRows(measurement)" :key="index">
+        <div v-if="row.heading" aria-hidden="true" class="roi-stat-unit">{{ row.heading }}</div>
+        <div
+          class="font-mono whitespace-nowrap"
+          :class="
+            row.key
+              ? (/^(CT|PET|Perimeter) /.test(measurement.labelLines[index])
+                ? 'grid grid-cols-[max-content_minmax(0,1fr)] items-baseline gap-x-2'
+                : ['grid grid-cols-[2.8rem_minmax(0,1fr)] items-baseline gap-x-0.5',
+                  imageFrame.width < 500 ? 'min-w-[6.5rem]' : 'min-w-[11.5rem]'])
+              : 'block w-fit'
+          "
+        >
+          <template v-if="row.key">
+            <span class="text-slate-300/78">{{ row.key }}</span>
+            <span class="text-right">{{ row.value }}<span v-if="row.suffix" class="sr-only">{{ row.suffix }}</span></span>
+          </template>
+          <span v-else class="col-span-2">{{ row.value }}</span>
+        </div>
+      </template>
     </MeasurementLabelBox>
 
     <!-- A movable label may overlap a selected handle after rotating or mirroring the view. -->
@@ -753,10 +793,13 @@ function isKeyValueLabelLine(line: string): boolean {
 
     <div
       v-if="selectedDraftActionStyle"
+      :key="renderedDraftMeasurement?.measurementId ?? undefined"
       class="pointer-events-auto absolute z-[14] inline-flex items-center gap-1 rounded-xl border border-amber-300/45 bg-[rgba(23,14,7,0.97)] px-1.5 py-1 shadow-[0_18px_34px_rgba(0,0,0,0.42)] backdrop-blur"
       :class="props.focusState === 'focus' ? 'ring-1 ring-amber-200/24' : ''"
       :style="selectedDraftActionStyle"
-      @pointerdown.stop.prevent
+      @pointerdown.stop
+      @pointerup.stop
+      @pointercancel.stop
     >
       <button
         type="button"
@@ -772,11 +815,40 @@ function isKeyValueLabelLine(line: string): boolean {
         class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-red-300/18 bg-red-400/10 text-red-100 transition hover:bg-red-400/18"
         :title="overlayCopy.delete"
         :aria-label="overlayCopy.deleteMeasurement"
-        @pointerdown.stop.prevent="emit('deleteSelectedMeasurement', renderedDraftMeasurement?.measurementId ?? undefined)"
-        @click.stop.prevent
+        @click.stop="emit('deleteSelectedMeasurement', renderedDraftMeasurement?.measurementId ?? undefined)"
       >
         <AppIcon name="trash" :size="16" />
       </button>
     </div>
   </div>
 </template>
+
+<style scoped>
+/* Keep all significant digits and units. A hanging key lets long SUV units use
+   the next full line instead of taking the whole width of a small fusion pane. */
+.compact-roi {
+  width: max(103px, 25%);
+  padding: 3px 4px;
+  line-height: 13.5px;
+}
+.compact-roi .roi-stat-unit {
+  margin-top: 1px;
+  border-top: 1px solid #94a3b866;
+  text-align: right;
+}
+.compact-roi > div {
+  display: flow-root;
+  min-width: 0;
+  font-family: Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+}
+.compact-roi > div > span:first-child:not(:only-child) {
+  float: left;
+  padding-right: 3px;
+}
+.compact-roi .text-right {
+  display: block;
+  text-wrap: balance;
+}
+</style>

@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import { matchesMontageSource } from '../../../rendering/montageSource'
+import { isVolumeDataVersion } from '../../../rendering/presentedExportFrame'
+import { viewerDiagnostic } from '../../../services/viewerDiagnostic'
 import { formatWindowNumber } from '../../../utils/windowValue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from 'vue'
 import AppIcon from '../../AppIcon.vue'
 import type { CornerInfo, MontageTransformInfo, ViewerTabItem, WindowLevelInfo } from '../../../types/viewer'
 import { onApiBaseURLChange, resolveBackendAssetUrl } from '../../../services/apiBase'
-import { getWorkspaceId, WORKSPACE_HEADER } from '../../../services/workspaceIdentity'
+import { getWorkspaceId, workspaceHeaders } from '../../../services/workspaceIdentity'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import {
@@ -15,7 +18,7 @@ import {
   type ViewportCornerInfoItemKey
 } from '../../../composables/ui/viewportCornerInfo'
 import { normalizeMontageWindowInfo as normalizeWindowInfo } from '../../../composables/workspace/operations/montageDisplayState'
-import { normalizeCornerInfo } from '../../../composables/workspace/views/viewerWorkspaceTabs'
+import { createEmptyCornerInfo, normalizeCornerInfo } from '../../../composables/workspace/views/viewerWorkspaceTabs'
 import {
   PSEUDOCOLOR_PRESET_OPTIONS,
   normalizePseudocolorPresetKey
@@ -40,12 +43,13 @@ const props = withDefaults(defineProps<{
   activeTab: ViewerTabItem
   activeOperation: string
   starredSliceIndexes?: number[]
+  isCheckingStar?: (index: number) => boolean
 }>(), {
   starredSliceIndexes: () => []
 })
 
 const emit = defineEmits<{
-  openSlice: [payload: { seriesId: string; sliceIndex: number }]
+  openSlice: [payload: { seriesId: string; sliceIndex: number; dataVersion?: string }]
   stateChange: [payload: {
     tabKey: string
     columnCount?: number
@@ -55,7 +59,7 @@ const emit = defineEmits<{
     windowInfo?: WindowLevelInfo
     commonInfoExpanded?: boolean
   }]
-  toggleSliceStar: [payload: { sliceIndex: number }]
+  toggleSliceStar: [payload: { seriesId: string; sliceIndex: number; dataVersion?: string }]
   retryDisplayConfig: [tabKey: string]
   pointerDown: [event: PointerEvent, viewportKey: string]
   pointerMove: [event: PointerEvent]
@@ -63,7 +67,7 @@ const emit = defineEmits<{
   pointerCancel: [event: PointerEvent]
 }>()
 
-const { locale } = useUiLocale()
+const { locale, viewerCopy } = useUiLocale()
 const { montageColumnCount, viewportCornerInfoPreference } = useUiPreferences()
 const isZh = computed(() => locale.value === 'zh-CN')
 const scroller = ref<HTMLElement | null>(null)
@@ -75,6 +79,7 @@ const windowPreviewOrigin = ref<WindowLevelInfo | null>(null)
 const headerCornerInfo = ref<CornerInfo | null>(null)
 const commonInfoRegion = ref<HTMLElement | null>(null)
 const tileStates = ref<Record<number, MontageTileState>>({})
+const decoded = shallowReactive(new Map<number, { src: string; valid: boolean }>())
 const presentedTileStates = ref<Record<number, MontageTileState>>({})
 const presentedWindowInfo = ref<WindowLevelInfo | null>(localWindowInfo.value)
 const presentedPseudocolorPreset = ref(props.activeTab.pseudocolorPreset)
@@ -172,6 +177,12 @@ const tileLoader = createMontageTileLoader({
     montageImageUrlRegistry.revoke(imageSrc)
   },
   onStateChange(index, state) {
+    if (state?.httpStatus === 409) {
+      releasePresentedTiles()
+      headerCornerInfo.value = null
+      headerCornerInfoController?.abort()
+    }
+    if (!state?.imageSrc) decoded.delete(index)
     const nextStates = { ...tileStates.value }
     if (state) {
       nextStates[index] = state
@@ -195,7 +206,9 @@ const canLoadMontageTiles = computed(
 )
 const showCornerInfo = computed(() => props.activeTab.showCornerInfo !== false)
 const starredSliceIndexSet = computed(() => new Set(props.starredSliceIndexes))
-const displayCornerInfo = computed(() => mergeCornerInfo(props.activeTab.cornerInfo, headerCornerInfo.value))
+const displayCornerInfo = computed(() => props.activeTab.montageDataVersion !== undefined
+  ? headerCornerInfo.value ?? createEmptyCornerInfo()
+  : mergeCornerInfo(props.activeTab.cornerInfo, headerCornerInfo.value))
 const cornerInfoLineMap = computed(() => resolveViewportCornerInfoLineMap(displayCornerInfo.value))
 const activeWindowInfo = computed(() =>
   localWindowInfo.value ??
@@ -370,12 +383,11 @@ function buildTileRequest(index: number, renderIntent: 'preview' | 'final' = req
   }
   return {
     index,
+    dataVersion: props.activeTab.montageDataVersion,
     url: resolveBackendAssetUrl(`/api/v1/dicom/montage/tile?${params.toString()}`),
     displayRevision: props.activeTab.montageDisplayRevision ?? 0,
     renderIntent,
-    headers: {
-      [WORKSPACE_HEADER]: workspaceId
-    }
+    headers: workspaceHeaders(workspaceId)
   }
 }
 
@@ -408,17 +420,17 @@ async function loadHeaderCornerInfo(): Promise<void> {
   const controller = new AbortController()
   headerCornerInfoController = controller
   try {
+    const version = props.activeTab.montageDataVersion
     const response = await fetch(buildHeaderCornerInfoRequestUrl(), {
-      headers: {
-        [WORKSPACE_HEADER]: getWorkspaceId()
-      },
+      cache: 'no-store',
+      headers: workspaceHeaders(getWorkspaceId()),
       signal: controller.signal
     })
-    if (!response.ok || controller.signal.aborted) {
+    if (!response.ok || controller.signal.aborted || !matchesMontageSource(response, version, 0)) {
       return
     }
     const data = await response.json() as { cornerInfo?: unknown }
-    if (controller.signal.aborted) {
+    if (controller.signal.aborted || version !== props.activeTab.montageDataVersion) {
       return
     }
     const normalized = normalizeCornerInfo(data.cornerInfo)
@@ -431,7 +443,7 @@ async function loadHeaderCornerInfo(): Promise<void> {
     }
   } catch (error) {
     if (!(error instanceof DOMException && error.name === 'AbortError')) {
-      console.warn('Failed to load montage header corner information.', error)
+      console.warn(viewerDiagnostic('Failed to load montage header corner information.', error))
     }
   } finally {
     if (headerCornerInfoController === controller) {
@@ -509,6 +521,12 @@ function tileErrorText(state: MontageTileState | undefined): string {
   if (state.errorCode === 'backend-incompatible') {
     return isZh.value ? '平铺接口不可用，请重启配套后端' : 'Montage API unavailable; restart the paired backend'
   }
+  if (state.httpStatus === 409) {
+    return isZh.value ? '原片已变化，请刷新序列' : 'Source changed. Refresh the series'
+  }
+  if (state.errorCode === 'invalid-image') {
+    return isZh.value ? '图像无法解码' : 'Cannot decode image'
+  }
   if (state.httpStatus === 404) {
     return isZh.value ? '切片或序列不存在' : 'Slice or series was not found'
   }
@@ -527,11 +545,9 @@ function selectSlice(index: number): void {
 }
 
 function openSlice(index: number): void {
+  if (!canUseSlice(index)) return
   selectedSliceIndex.value = index
-  emit('openSlice', {
-    seriesId: props.activeTab.seriesId,
-    sliceIndex: index
-  })
+  emit('openSlice', sliceTarget(index))
 }
 
 function resolvePointerOperation(event: PointerEvent): 'window' | 'pan' | 'zoom' | null {
@@ -745,7 +761,35 @@ function commitVisibleTileBatchWhenReady(): void {
 }
 
 function getDisplayedTileState(index: number): MontageTileState | undefined {
-  return presentedTileStates.value[index] ?? tileStates.value[index]
+  const state = presentedTileStates.value[index] ?? tileStates.value[index]
+  const image = decoded.get(index)
+  if (image && !image.valid && image.src === state?.imageSrc) {
+    return { status: 'error', errorCode: 'invalid-image' }
+  }
+  return state
+}
+
+// A fetched blob may not be a usable picture. Only accept the image element
+// for this tile and this URL, never a delayed event from the previous source.
+function onTileDecoded(event: Event, index: number): void {
+  const image = event.currentTarget as HTMLImageElement
+  const src = image.getAttribute('src')
+  if (src && src === getDisplayedTileState(index)?.imageSrc && renderedIndexes.value.includes(index)) {
+    decoded.set(index, { src, valid: event.type === 'load' && image.naturalWidth > 0 })
+  }
+}
+
+function canUseSlice(index: number): boolean {
+  const current = tileStates.value[index]
+  const image = decoded.get(index)
+  return canLoadMontageTiles.value && isVolumeDataVersion(props.activeTab.montageDataVersion) &&
+    current?.status === 'ready' && current.renderIntent === 'final' && !current.isRefreshing &&
+    current.displayRevision === (props.activeTab.montageDisplayRevision ?? 0) &&
+    !!image?.valid && image.src === current.imageSrc && image.src === presentedTileStates.value[index]?.imageSrc
+}
+
+function sliceTarget(sliceIndex: number) {
+  return { sliceIndex, seriesId: props.activeTab.seriesId, dataVersion: props.activeTab.montageDataVersion }
 }
 
 function applyWindowDrag(
@@ -1111,11 +1155,17 @@ function handleTileKeydown(event: KeyboardEvent, index: number): void {
 }
 
 function toggleSliceStar(index: number): void {
-  emit('toggleSliceStar', { sliceIndex: index })
+  if (canUseSlice(index)) emit('toggleSliceStar', sliceTarget(index))
 }
 
 watch(
-  () => props.activeTab.key,
+  [
+    () => props.activeTab.key,
+    () => props.activeTab.seriesId,
+    () => props.activeTab.sourceRevision,
+    () => props.activeTab.montageDataVersion,
+    backendRevision
+  ],
   () => {
     if (displayRefreshTimer) {
       clearVisibleTileRefreshTimer()
@@ -1126,6 +1176,8 @@ watch(
     closeCommonInfoExpanded()
     windowPreviewOrigin.value = null
     lastPointerTileActivation = null
+    pointerSession = null
+    decoded.clear()
     tileLoader.clear()
     tileStates.value = {}
     releasePresentedTiles()
@@ -1145,7 +1197,12 @@ watch(
   }
 )
 
-watch(renderedIndexes, syncVisibleContent)
+watch(renderedIndexes, indexes => {
+  for (const index of decoded.keys()) {
+    if (!indexes.includes(index)) decoded.delete(index)
+  }
+  syncVisibleContent()
+})
 
 watch([tileStates, renderedIndexes], () => {
   commitVisibleTileBatchWhenReady()
@@ -1214,7 +1271,7 @@ watch(
 )
 
 watch(
-  () => [props.activeTab.seriesId, sliceCount.value, backendRevision.value],
+  sliceCount,
   () => {
     headerCornerInfo.value = null
     void loadHeaderCornerInfo()
@@ -1428,7 +1485,10 @@ onBeforeUnmount(() => {
           >
             <img
               v-if="getDisplayedTileState(index)?.status === 'ready' && getDisplayedTileState(index)?.imageSrc"
+              :key="getDisplayedTileState(index)?.imageSrc"
               :src="getDisplayedTileState(index)?.imageSrc"
+              @load="onTileDecoded($event, index)"
+              @error="onTileDecoded($event, index)"
               :alt="`${index + 1} / ${sliceCount}`"
               class="montage-view__image"
               :style="montageImageStyle"
@@ -1440,6 +1500,8 @@ onBeforeUnmount(() => {
                 type="button"
                 class="montage-view__retry"
                 @pointerdown.stop
+                @keydown.stop
+                @dblclick.stop
                 @click.stop="retryTile(index)"
               >
                 <AppIcon name="reset" :size="16" />
@@ -1453,14 +1515,22 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="montage-view__star"
+                :disabled="!canUseSlice(index)"
+                :title="!activeTab.montageDataVersion
+                  ? (isZh ? '请更新服务，核对原片后再标记' : 'Update the server to verify source images')
+                  : undefined"
+                @keydown.stop
+                @dblclick.stop
                 :class="{ 'montage-view__star--active': starredSliceIndexSet.has(index) }"
-                :aria-label="starredSliceIndexSet.has(index)
+                :aria-busy="isCheckingStar?.(index) || undefined"
+                :aria-label="isCheckingStar?.(index) ? viewerCopy.checkingKeySlice : starredSliceIndexSet.has(index)
                   ? (isZh ? '取消关键切片' : 'Remove key slice')
                   : (isZh ? '标记关键切片' : 'Mark key slice')"
                 @pointerdown.stop
                 @click.stop="toggleSliceStar(index)"
               >
-                <AppIcon :name="starredSliceIndexSet.has(index) ? 'star' : 'star-outline'" :size="14" />
+                <AppIcon v-if="isCheckingStar?.(index)" name="loading" :size="14" class="motion-safe:animate-spin" />
+                <AppIcon v-else :name="starredSliceIndexSet.has(index) ? 'star' : 'star-outline'" :size="14" />
               </button>
               <span class="montage-view__index">{{ index + 1 }} / {{ sliceCount }}</span>
             </div>
@@ -1826,6 +1896,16 @@ onBeforeUnmount(() => {
 
 .montage-view__star--active {
   color: #ffd166;
+}
+
+.montage-view__star:disabled {
+  color: var(--montage-overlay-muted);
+  cursor: default;
+  opacity: 0.35;
+}
+
+.montage-view__star:focus-visible {
+  opacity: 1;
 }
 
 @keyframes montage-pulse {

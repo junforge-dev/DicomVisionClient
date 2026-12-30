@@ -1,12 +1,56 @@
-# Client Slice Rendering: Implementation Status
+# Client slice rendering
 
-Status: v3.3.0 pre-release, not the completed seven-stage migration.
-The pre-release enables numeric rendering by default for the connected desktop and
-mobile Web viewports. Build with VITE_CLIENT_SLICE_RENDERING=0 to select the legacy
-renderer. It is not a production/clinical validation claim. Local measurement
-persistence, PNG/Secondary Capture snapshots, source-image SR/GSPS and
-patient-coordinate MPR SR are implemented. Annotation persistence/import, native
-iOS integration and broader QA remain incomplete; see release-notes/v3.3.0.md.
+## Desktop and Web in the 3.6.1 candidate
+
+Use the matching Server and Client. The mobile Web route is `/m`. See the
+[deployment guide](../deploy/README.md) and [upgrade notes](../release-notes/v3.6.1.md).
+
+| Reader action | Where the work happens |
+| --- | --- |
+| Open a supported CT or MR stack | The server decodes and calibrates the requested slice. The viewer displays the numeric plane and can reuse cached slices. |
+| Adjust a cached image | WebGL2 or Canvas displays the current samples with the requested window or palette. Display state can still synchronize with the server. |
+| Select a different MPR plane, PET unit or registration | The server prepares the requested geometry and values. Wait for the matching planes before measuring, segmenting or saving. |
+| Rotate a 3D volume | The server renders with VTK. Inspect the final image after the gesture ends. |
+
+A slab request is complete for a plane when its applied values and presented
+pixels agree. Acknowledgement of the operation alone does not unlock
+measurements or export. Waiting for a missing reference should not replace
+a visible plane mid-drag. To exercise both rendering paths, run
+`e2e/mpr-threshold-measurements.spec.ts` with client slices on and off.
+
+When a bookmark is added or reopened, the server checks the current registration.
+A frame still in transit cannot replace the last painted source. The browser keeps
+unversioned bookmarks but never applies their numbers to a reloaded series. For
+montage, the proxy must preserve the source version on the window response and
+both version and slice index on tiles and corner metadata. See the deployment
+guide for the header names and upgrade order.
+
+The default build uses `Hybrid-Plane` for supported numeric viewports.
+Set `VITE_CLIENT_SLICE_RENDERING=0` at build time for a remote-image deployment.
+This setting changes presentation. Configure access on the server and at the
+deployment boundary if a client must not receive source data or numeric pixels.
+Rebuilding the front end alone cannot enforce that restriction.
+
+On Web, the initial page loads the shared theme and the two app shell
+components. Dialog controls, including the PACS date picker, load when needed.
+Run `node scripts/check-web-mobile-entry.mjs` to check the production import
+graph. The first PACS open may have to fetch more code on a cold connection.
+The Electron build keeps its existing grouping.
+
+After reconnecting, the client compares workspace generations only for the
+same workspace on the same server. A changed generation invalidates the
+series list and old views. A missing single view does not invalidate other
+series. Older servers without these signals require a manual reload after
+a restart. Keep an independent copy of any unsaved work before upgrading.
+
+`Hybrid-Volume` and `Pure Client` have experimental providers and unit tests.
+Opening a study in the normal viewer does not activate these providers.
+The table describes the browser and Electron. Check the native iOS build separately.
+
+## Historical migration record
+
+The following notes document the original 3.3.0 prerelease and its test
+environment. Read their remaining work and baseline results in that context.
 
 ## Isolated Baseline
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useUiPreferences, type CrosshairViewportPreference } from '../../../composables/ui/useUiPreferences'
 import { getMprViewportCanvasCrosshairGeometry } from '../../../composables/workspace/views/mprFrameGeometry'
 import type {
@@ -170,8 +170,10 @@ function drawCrosshair(): void {
   }
 
   const dpr = window.devicePixelRatio || 1
-  canvas.width = Math.max(1, Math.round(props.stageWidth * dpr))
-  canvas.height = Math.max(1, Math.round(props.stageHeight * dpr))
+  const width = Math.max(1, Math.round(props.stageWidth * dpr))
+  const height = Math.max(1, Math.round(props.stageHeight * dpr))
+  if (canvas.width !== width) canvas.width = width
+  if (canvas.height !== height) canvas.height = height
   canvas.style.width = `${props.stageWidth}px`
   canvas.style.height = `${props.stageHeight}px`
 
@@ -244,11 +246,16 @@ function scheduleCrosshairDraw(): void {
   })
 }
 
+// Phase changes can mount the overlay inside a frame callback. Paint now
+// so the first target image never gets a blank canvas for one frame.
+onMounted(drawCrosshair)
+
 watch(
   () => [
     props.stageWidth,
     props.stageHeight,
     props.mprCrosshair,
+    props.mprFrame,
     props.mprPlane,
     props.isActive,
     props.viewportKey,
@@ -257,7 +264,7 @@ watch(
   () => {
     scheduleCrosshairDraw()
   },
-  { deep: true, immediate: true, flush: 'post' }
+  { deep: true, flush: 'post' }
 )
 
 onBeforeUnmount(() => {

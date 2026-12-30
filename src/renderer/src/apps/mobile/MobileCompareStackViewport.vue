@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES, type ViewOperationType } from '@shared/viewerConstants'
 import ViewerCanvasStage from '../../components/viewer/views/ViewerCanvasStage.vue'
+import { numericStackId } from '../../composables/workspace/slices/numericStackPlayback'
+import { usePaintedStack } from '../../composables/workspace/slices/usePaintedStack'
 import { useViewerWorkspacePointer } from '../../composables/measurements/useViewerWorkspacePointer'
 import type {
   AnnotationDraft,
@@ -28,9 +30,15 @@ import {
   createMobileViewportDragMoveQueue,
   getMobileGestureCenter,
   getMobileGestureDistance,
+  getMobilePinchCanvas,
+  mobilePinchDeltaY,
+  trackMobileContact,
+  type MobilePinchCanvas,
   type MobileTwoFingerGestureMode,
+  type MobileViewportDrag,
   type MobileViewportDragMove
 } from './mobileViewportGesture'
+import { provideDrawingHandoff } from '../../composables/workspace/slices/drawingHandoff'
 
 type PointerPoint = {
   viewportKey: CompareStackPaneKey
@@ -48,9 +56,10 @@ interface ComparePaneView {
 
 const props = withDefaults(defineProps<{
   activeCompareViewportKey: CompareStackPaneKey
+  paneTitles?: Record<CompareStackPaneKey, string>
   activeOperation: string
   activeTab: ViewerTabItem | null
-  annotationPointerCancel?: (event: PointerEvent) => boolean
+  annotationPointerCancel?: (event?: PointerEvent) => boolean
   annotationPointerDown?: (event: PointerEvent, viewportKey: string) => boolean
   annotationPointerLeave?: (viewportKey: string) => void
   annotationPointerMove?: (event: PointerEvent) => boolean
@@ -74,7 +83,7 @@ const emit = defineEmits<{
   updateAnnotationColor: [payload: { viewportKey: string; annotationId: string; color: string }]
   updateAnnotationSize: [payload: { viewportKey: string; annotationId: string; size: AnnotationSize }]
   updateAnnotationText: [payload: { viewportKey: string; annotationId: string; text: string }]
-  viewportDrag: [payload: { deltaX: number; deltaY: number; opType: ViewOperationType; phase: 'start' | 'move' | 'end'; viewportKey: string }]
+  viewportDrag: [payload: MobileViewportDrag]
   viewportWheel: [payload: { viewportKey: string; deltaY: number; exact?: boolean }]
   workspaceReady: [payload: WorkspaceReadyPayload]
 }>()
@@ -83,6 +92,7 @@ const activeTabRef = computed(() => props.activeTab)
 const activeOperationRef = computed(() => props.activeOperation)
 const viewportHostRef = ref<HTMLElement | null>(null)
 const activePointers = new Map<number, PointerPoint>()
+const handoffDrawing = provideDrawingHandoff()
 const workspacePointerIds = new Set<number>()
 const emptyCornerInfo: CornerInfo = createEmptyCornerInfo()
 const emptyOrientationInfo = createEmptyOrientationInfo()
@@ -94,6 +104,7 @@ let scrollAccumulator = 0
 let lastPinchDistance = 0
 let lastPinchCenter: PointerPoint | null = null
 let initialPinchDistance = 0
+let pinchCanvas: MobilePinchCanvas | null = null
 let initialPinchCenter: PointerPoint | null = null
 let pinchGestureMode: MobileTwoFingerGestureMode = 'pending'
 const pinchPointerMoveCounts = new Map<number, number>()
@@ -108,18 +119,20 @@ const dragMoveQueue = createMobileViewportDragMoveQueue<CompareStackPaneKey>((mo
     deltaY: move.deltaY,
     opType: move.opType,
     phase: 'move',
-    viewportKey: move.viewportKey
+    viewportKey: move.viewportKey,
+    ...(move.opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   })
 })
 
 const compareTab = computed(() => (props.activeTab?.viewType === 'CompareStack' ? props.activeTab : null))
+const { paintedLabel } = usePaintedStack()
 const panes = computed<ComparePaneView[]>(() =>
   COMPARE_STACK_PANE_KEYS.map((key, index) => ({
     badge: index === 0 ? 'A' : 'B',
     imageSrc: compareTab.value?.compareImages?.[key] ?? '',
     key,
-    sliceLabel: compareTab.value?.compareSliceLabels?.[key] ?? '',
-    title: compareTab.value?.compareSeriesTitles?.[key] || (index === 0 ? compareTab.value?.seriesTitle || 'Source' : 'Compare')
+    sliceLabel: paintedLabel(numericStackId(compareTab.value, key), compareTab.value?.compareSliceLabels?.[key] ?? ''),
+    title: props.paneTitles?.[key] || compareTab.value?.compareSeriesTitles?.[key] || (index === 0 ? compareTab.value?.seriesTitle || 'Source' : 'Compare')
   }))
 )
 const activeViewport = computed(() =>
@@ -127,7 +140,7 @@ const activeViewport = computed(() =>
 )
 
 function createMeasurementId(): string {
-  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
     : `mobile-measure-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 }
@@ -235,7 +248,8 @@ function emitViewportDragStart(opType: ViewOperationType, viewportKey: CompareSt
     deltaY: 0,
     opType,
     phase: 'start',
-    viewportKey
+    viewportKey,
+    ...(opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   })
 }
 
@@ -245,7 +259,8 @@ function emitViewportDragEnd(opType: ViewOperationType, viewportKey: CompareStac
     deltaY: isPinching ? totalPinchZoomDeltaY : totalDragDeltaY,
     opType,
     phase: 'end',
-    viewportKey
+    viewportKey,
+    ...(opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   })
 }
 
@@ -284,6 +299,10 @@ function endDrag(): void {
   if (activeDragOperation && activeDragViewportKey) {
     emitViewportDragEnd(activeDragOperation, activeDragViewportKey)
   }
+  clearDrag()
+}
+
+function clearDrag(): void {
   activeDragOperation = null
   activeDragViewportKey = null
   lastPrimaryPoint = null
@@ -293,14 +312,17 @@ function endDrag(): void {
 }
 
 function beginPinch(): void {
+  props.annotationPointerCancel?.()
   cleanupPointerInteractions()
   workspacePointerIds.clear()
+  handoffDrawing(activePointers)
   endDrag()
   isPinching = true
   lastPinchDistance = getPinchDistance()
   lastPinchCenter = getPinchCenter()
   initialPinchDistance = lastPinchDistance
   initialPinchCenter = lastPinchCenter
+  pinchCanvas = getMobilePinchCanvas(getViewportElement(activeViewport.value), initialPinchCenter)
   pinchGestureMode = 'pending'
   pinchPointerMoveCounts.clear()
   totalPinchZoomDeltaY = 0
@@ -314,14 +336,25 @@ function endPinch(): void {
   if (pinchGestureMode === 'zoom') {
     emitViewportDragEnd(VIEW_OPERATION_TYPES.zoom, activeViewport.value)
   }
+  clearPinch()
+}
+
+function clearPinch(): void {
   isPinching = false
   lastPinchDistance = 0
   lastPinchCenter = null
   initialPinchDistance = 0
   initialPinchCenter = null
+  pinchCanvas = null
   pinchGestureMode = 'pending'
   pinchPointerMoveCounts.clear()
   totalPinchZoomDeltaY = 0
+}
+
+function trackPendingTouch(event: PointerEvent, viewportKey: string): void {
+  if (viewportKey !== activeViewport.value) return
+  event.preventDefault()
+  trackMobileContact(activePointers, event, getPoint(event, activeViewport.value), beginPinch)
 }
 
 function handlePointerDown(event: PointerEvent, viewportKey: string): void {
@@ -329,22 +362,18 @@ function handlePointerDown(event: PointerEvent, viewportKey: string): void {
     return
   }
   event.preventDefault()
+  const point = getPoint(event, viewportKey)
+  if (trackMobileContact(activePointers, event, point, beginPinch)) return
+  emit('activeViewportChange', viewportKey)
   if (props.annotationPointerDown?.(event, viewportKey)) {
     return
   }
   if (event.currentTarget instanceof HTMLElement) {
     event.currentTarget.setPointerCapture?.(event.pointerId)
   }
-  emit('activeViewportChange', viewportKey)
   if (isMeasureOperation() && event.isPrimary && event.button === 0) {
     workspacePointerIds.add(event.pointerId)
     handleViewportPointerDown(event, viewportKey)
-    return
-  }
-  const point = getPoint(event, viewportKey)
-  activePointers.set(event.pointerId, point)
-  if (activePointers.size >= 2) {
-    beginPinch()
     return
   }
   beginDrag(resolveDragOperation(), point)
@@ -365,13 +394,6 @@ function handleScrollDrag(deltaY: number, viewportKey: CompareStackPaneKey): voi
 }
 
 function handlePointerMove(event: PointerEvent): void {
-  if (props.annotationPointerMove?.(event)) {
-    return
-  }
-  if (workspacePointerIds.has(event.pointerId)) {
-    handleViewportPointerMove(event)
-    return
-  }
   const previousPoint = activePointers.get(event.pointerId)
   if (!previousPoint) {
     return
@@ -379,6 +401,13 @@ function handlePointerMove(event: PointerEvent): void {
   event.preventDefault()
   const nextPoint = getPoint(event, previousPoint.viewportKey)
   activePointers.set(event.pointerId, nextPoint)
+  if (props.annotationPointerMove?.(event)) {
+    return
+  }
+  if (workspacePointerIds.has(event.pointerId)) {
+    handleViewportPointerMove(event)
+    return
+  }
 
   if (activePointers.size >= 2) {
     if (!isPinching) {
@@ -396,6 +425,7 @@ function handlePointerMove(event: PointerEvent): void {
       if (pinchPointerMoveCounts.size < 2 && pointerMoveCount < 2) {
         return
       }
+      pinchPointerMoveCounts.clear()
       pinchGestureMode = classifyMobileTwoFingerGesture({
         initialCenter: initialPinchCenter,
         initialDistance: initialPinchDistance,
@@ -407,7 +437,7 @@ function handlePointerMove(event: PointerEvent): void {
       }
     }
     if (pinchGestureMode === 'zoom') {
-      totalPinchZoomDeltaY = -(nextDistance - initialPinchDistance)
+      totalPinchZoomDeltaY = mobilePinchDeltaY(initialPinchDistance, nextDistance, pinchCanvas)
       emitViewportDragMove(0, totalPinchZoomDeltaY, VIEW_OPERATION_TYPES.zoom, activeViewport.value)
     } else if (pinchGestureMode === 'scroll' && lastPinchCenter) {
       handleScrollDrag(nextCenter.y - lastPinchCenter.y, activeViewport.value)
@@ -437,12 +467,15 @@ function handlePointerMove(event: PointerEvent): void {
 function handlePointerUp(event: PointerEvent): void {
   event.preventDefault()
   if (props.annotationPointerUp?.(event)) {
+    activePointers.delete(event.pointerId)
     return
   }
   if (workspacePointerIds.delete(event.pointerId)) {
+    activePointers.delete(event.pointerId)
     handleViewportPointerUp(event)
     return
   }
+  if (!activePointers.has(event.pointerId) && !workspacePointerIds.has(event.pointerId)) return
   activePointers.delete(event.pointerId)
   if (activePointers.size >= 2) {
     lastPinchDistance = getPinchDistance()
@@ -463,13 +496,15 @@ function handlePointerUp(event: PointerEvent): void {
 function handlePointerCancel(event: PointerEvent): void {
   event.preventDefault()
   if (props.annotationPointerCancel?.(event)) {
+    activePointers.delete(event.pointerId)
     return
   }
+  if (!activePointers.has(event.pointerId) && !workspacePointerIds.has(event.pointerId)) return
+  activePointers.delete(event.pointerId)
   if (workspacePointerIds.delete(event.pointerId)) {
     handleViewportPointerCancel(event)
     return
   }
-  activePointers.delete(event.pointerId)
   if (activePointers.size === 0) {
     endPinch()
     endDrag()
@@ -485,20 +520,29 @@ onMounted(() => {
   void nextTick(emitWorkspaceReady)
 })
 
-onBeforeUnmount(() => {
+function discardGestures(): void {
+  if (activePointers.size) props.annotationPointerCancel?.()
   activePointers.clear()
   workspacePointerIds.clear()
-  totalDragDeltaX = 0
-  totalDragDeltaY = 0
-  initialPinchDistance = 0
-  initialPinchCenter = null
-  pinchGestureMode = 'pending'
-  totalPinchZoomDeltaY = 0
   cancelPendingDragMoves()
-  endPinch()
-  endDrag()
+  clearPinch()
+  clearDrag()
   cleanupPointerInteractions()
-})
+}
+
+onBeforeUnmount(discardGestures)
+
+watch(
+  [
+    () => compareTab.value?.key,
+    () => compareTab.value?.seriesId,
+    () => compareTab.value?.viewId,
+    () => compareTab.value?.compareViewIds?.['compare-a'],
+    () => compareTab.value?.compareViewIds?.['compare-b']
+  ],
+  discardGestures,
+  { flush: 'sync' }
+)
 
 watch(
   () => [compareTab.value?.key, activeViewport.value] as const,
@@ -558,6 +602,7 @@ watch(
         @hover-viewport-change="emit('hoverViewportChange', $event)"
         @wheel-viewport="emit('viewportWheel', $event)"
         @pointer-down="handlePointerDown"
+        @pending-touch="trackPendingTouch"
         @pointer-move="handlePointerMove"
         @pointer-up="handlePointerUp"
         @pointer-cancel="handlePointerCancel"
@@ -641,6 +686,7 @@ watch(
 }
 
 .mobile-compare-viewport :deep(.mobile-compare-viewport__stage) {
+  container: compare-image / size;
   border: 0 !important;
   border-radius: 0 !important;
   background: #02050a !important;
@@ -655,6 +701,39 @@ watch(
 .mobile-compare-viewport :deep(.mobile-compare-viewport__image) {
   user-select: none;
   -webkit-user-drag: none;
+}
+
+/* Each compare pane can be much shorter than the phone screen. Reserve the
+   center of each edge for anatomical directions, including when rotated. */
+@container compare-image (max-height: 175px) or (max-width: 260px) {
+  .mobile-compare-viewport :deep(.viewer-corner-block) {
+    max-width: calc(50% - 12px);
+    padding: 3px 4px;
+    gap: 0;
+    font-size: clamp(10px, 8.5cqh, 11px);
+    line-height: 1.12;
+    letter-spacing: 0;
+  }
+
+  .mobile-compare-viewport :deep(.viewer-orientation-label) {
+    font-size: 14px;
+  }
+}
+
+@container compare-image (max-height: 112px) {
+  .mobile-compare-viewport :deep(.viewer-corner-block) {
+    font-size: 10px;
+    line-height: 1.05;
+    padding: 1px 21px;
+  }
+
+  .mobile-compare-viewport :deep(.viewer-orientation-label--left) {
+    left: 4px;
+  }
+
+  .mobile-compare-viewport :deep(.viewer-orientation-label--right) {
+    right: 4px;
+  }
 }
 
 @media (orientation: landscape) {

@@ -2,7 +2,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES, type ViewOperationType } from '@shared/viewerConstants'
 import AppIcon from '../../components/AppIcon.vue'
+import ViewportVoiOverlay from '../../components/viewer/overlays/ViewportVoiOverlay.vue'
 import ViewerCanvasStage from '../../components/viewer/views/ViewerCanvasStage.vue'
+import { resolveFourDSelection } from '../../composables/workspace/views/fourDPhaseState'
+import { mprSegmentationSource } from '../../composables/measurements/mprSegmentationThreshold'
+import { visibleMprDrawings } from '../../composables/workspace/overlays/drawingVisibility'
 import { useViewerWorkspacePointer } from '../../composables/measurements/useViewerWorkspacePointer'
 import type {
   AnnotationDraft,
@@ -28,9 +32,17 @@ import {
   createMobileViewportDragMoveQueue,
   getMobileGestureCenter,
   getMobileGestureDistance,
+  getMobilePinchCanvas,
+  mobilePinchDeltaY,
+  trackMobileContact,
+  type MobilePinchCanvas,
   type MobileTwoFingerGestureMode,
+  type MobileViewportDrag,
   type MobileViewportDragMove
 } from './mobileViewportGesture'
+import { usePaintedStack, useReportStackPaint } from '../../composables/workspace/slices/usePaintedStack'
+import { getSliceViewport } from '../../rendering/slice/runtime'
+import { provideDrawingHandoff } from '../../composables/workspace/slices/drawingHandoff'
 
 const MPR_VIEWPORTS: Array<{ key: MprViewportKey; label: string }> = [
   { key: 'mpr-ax', label: 'AX' },
@@ -66,7 +78,7 @@ const props = withDefaults(defineProps<{
   activeMprViewportKey: MprViewportKey
   activeOperation: string
   activeTab: ViewerTabItem | null
-  annotationPointerCancel?: (event: PointerEvent) => boolean
+  annotationPointerCancel?: (event?: PointerEvent) => boolean
   annotationPointerDown?: (event: PointerEvent, viewportKey: string) => boolean
   annotationPointerLeave?: (viewportKey: string) => void
   annotationPointerMove?: (event: PointerEvent) => boolean
@@ -93,6 +105,7 @@ const props = withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{
+  projectionFrame: [viewportKey: MprViewportKey, source?: string]
   activeViewportChange: [viewportKey: string]
   clearMtf: [payload?: { mtfId?: string | null }]
   copyAnnotation: [payload: { viewportKey: string; annotationId: string }]
@@ -110,7 +123,7 @@ const emit = defineEmits<{
   updateAnnotationColor: [payload: { viewportKey: string; annotationId: string; color: string }]
   updateAnnotationSize: [payload: { viewportKey: string; annotationId: string; size: AnnotationSize }]
   updateAnnotationText: [payload: { viewportKey: string; annotationId: string; text: string }]
-  viewportDrag: [payload: { deltaX: number; deltaY: number; opType: ViewOperationType; phase: 'start' | 'move' | 'end'; viewportKey: string }]
+  viewportDrag: [payload: MobileViewportDrag]
   viewportWheel: [payload: { viewportKey: string; deltaY: number; exact?: boolean }]
   workspaceReady: [payload: WorkspaceReadyPayload]
 }>()
@@ -120,6 +133,7 @@ const activeTabRef = computed(() => props.activeTab)
 const activeOperationRef = computed(() => props.activeOperation)
 const activeScrollPointer = ref<{ pointerId: number; viewportKey: MprViewportKey; y: number; accumulator: number } | null>(null)
 const activePointers = new Map<number, PointerPoint>()
+const handoffDrawing = provideDrawingHandoff()
 const workspacePointerIds = new Set<number>()
 const emptyCornerInfo: CornerInfo = {
   topLeft: [],
@@ -145,6 +159,7 @@ let totalPinchZoomDeltaY = 0
 let lastPinchDistance = 0
 let lastPinchCenter: PointerPoint | null = null
 let initialPinchDistance = 0
+let pinchCanvas: MobilePinchCanvas | null = null
 let initialPinchCenter: PointerPoint | null = null
 let pinchGestureMode: MobileTwoFingerGestureMode = 'pending'
 const pinchPointerMoveCounts = new Map<number, number>()
@@ -155,11 +170,14 @@ const dragMoveQueue = createMobileViewportDragMoveQueue<MprViewportKey>((move: M
     deltaY: move.deltaY,
     opType: move.opType,
     phase: 'move',
-    viewportKey: move.viewportKey
+    viewportKey: move.viewportKey,
+    ...(move.opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   })
 })
 
+const isPetSegmentation = computed(() => mprSegmentationSource(props.activeTab) === 'PT')
 const mprTab = computed(() => (props.activeTab?.viewType === 'MPR' || props.activeTab?.viewType === '4D' ? props.activeTab : null))
+const phaseSelection = computed(() => mprTab.value?.viewType === '4D' ? resolveFourDSelection(mprTab.value) : null)
 const activeViewport = computed(() =>
   MPR_VIEWPORTS.some((viewport) => viewport.key === props.activeMprViewportKey) ? props.activeMprViewportKey : 'mpr-ax'
 )
@@ -171,6 +189,7 @@ const referenceTogglePosition = ref<FloatingTogglePosition | null>(null)
 const referenceToggleDrag = ref<FloatingToggleDragState | null>(null)
 const suppressReferenceToggleClick = ref(false)
 let referenceToggleClickResetTimer: number | null = null
+let hostResizeObserver: ResizeObserver | undefined
 let workspaceReadyRaf: number | null = null
 let isComponentMounted = false
 
@@ -293,8 +312,13 @@ function handleReferenceToggleClick(event: MouseEvent): void {
   toggleReferenceThumbnails()
 }
 
+function getViewportMeasurements(viewportKey: string) {
+  const tab = mprTab.value
+  return visibleMprDrawings(tab, viewportKey, tab?.viewportMeasurements?.[viewportKey] ?? [])
+}
+
 function createMeasurementId(): string {
-  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
     : `mobile-measure-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 }
@@ -339,7 +363,7 @@ const {
   emitMtfSelect: (payload) => emit('selectMtf', payload),
   emitMprCrosshair: (payload) => emit('mprCrosshair', payload),
   emitViewportDrag: (payload) => emit('viewportDrag', payload),
-  getCommittedMeasurements: (viewportKey) => mprTab.value?.viewportMeasurements?.[viewportKey] ?? [],
+  getCommittedMeasurements: getViewportMeasurements,
   getMtfItems: (viewportKey) => props.getMtfItems?.(viewportKey) ?? []
 })
 
@@ -403,12 +427,22 @@ function getCornerInfo(viewportKey: MprViewportKey): CornerInfo {
   return mprTab.value?.viewportCornerInfos?.[viewportKey] ?? mprTab.value?.cornerInfo ?? emptyCornerInfo
 }
 
-function getSliceLabel(viewportKey: MprViewportKey): string {
-  return mprTab.value?.viewportSliceLabels?.[viewportKey] ?? ''
+// A decoded batch can be waiting for the next animation frame. Report each
+// canvas separately so both the main range and the thumbnails follow paint.
+const { paintedLabel } = usePaintedStack()
+const reportPaint = {
+  'mpr-ax': useReportStackPaint(), 'mpr-cor': useReportStackPaint(), 'mpr-sag': useReportStackPaint()
+}
+function presentPlane(key: MprViewportKey, source?: string): void {
+  const id = mprTab.value?.viewportViewIds?.[key]
+  const view = id && getSliceViewport(id)
+  if (view && view.source === source && source === getImage(key)) reportPaint[key](view.frame.header)
+  emit('projectionFrame', key, source)
 }
 
-function getReferenceSliceLabel(viewportKey: MprViewportKey): string {
-  return getSliceLabel(viewportKey).trim() || '--'
+function getReferenceSliceLabel(key: MprViewportKey): string {
+  const tab = mprTab.value
+  return paintedLabel(tab?.viewportViewIds?.[key], tab?.viewportSliceLabels?.[key] ?? '').trim() || '--'
 }
 
 function getDraftMeasurement(viewportKey: MprViewportKey): MeasurementDraft | null {
@@ -529,7 +563,8 @@ function emitViewportDragStart(opType: ViewOperationType, viewportKey: MprViewpo
     deltaY: 0,
     opType,
     phase: 'start',
-    viewportKey
+    viewportKey,
+    ...(opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   })
 }
 
@@ -539,7 +574,8 @@ function emitViewportDragEnd(opType: ViewOperationType, viewportKey: MprViewport
     deltaY: isPinching ? totalPinchZoomDeltaY : totalDragDeltaY,
     opType,
     phase: 'end',
-    viewportKey
+    viewportKey,
+    ...(opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   })
 }
 
@@ -569,6 +605,10 @@ function endMobileDrag(): void {
   if (activeDragOperation && activeDragViewportKey) {
     emitViewportDragEnd(activeDragOperation, activeDragViewportKey)
   }
+  clearDrag()
+}
+
+function clearDrag(): void {
   activeDragOperation = null
   activeDragViewportKey = null
   lastPrimaryPoint = null
@@ -577,15 +617,18 @@ function endMobileDrag(): void {
 }
 
 function beginPinch(): void {
+  props.annotationPointerCancel?.()
   activeScrollPointer.value = null
   cleanupPointerInteractions()
   workspacePointerIds.clear()
+  handoffDrawing(activePointers)
   endMobileDrag()
   isPinching = true
   lastPinchDistance = getPinchDistance()
   lastPinchCenter = getPinchCenter()
   initialPinchDistance = lastPinchDistance
   initialPinchCenter = lastPinchCenter
+  pinchCanvas = getMobilePinchCanvas(getViewportElement(activeViewport.value), initialPinchCenter)
   pinchGestureMode = 'pending'
   pinchPointerMoveCounts.clear()
   pinchScrollAccumulator = 0
@@ -600,15 +643,25 @@ function endPinch(): void {
   if (pinchGestureMode === 'zoom') {
     emitViewportDragEnd(VIEW_OPERATION_TYPES.zoom, activeViewport.value)
   }
+  clearPinch()
+}
+
+function clearPinch(): void {
   isPinching = false
   lastPinchDistance = 0
   lastPinchCenter = null
   initialPinchDistance = 0
   initialPinchCenter = null
+  pinchCanvas = null
   pinchGestureMode = 'pending'
   pinchPointerMoveCounts.clear()
   pinchScrollAccumulator = 0
   totalPinchZoomDeltaY = 0
+}
+
+function trackPendingTouch(event: PointerEvent, viewportKey: string): void {
+  if (!isMprViewportKey(viewportKey) || viewportKey !== activeViewport.value) return
+  trackMobileContact(activePointers, event, getPoint(event, viewportKey), beginPinch)
 }
 
 function handlePointerDown(event: PointerEvent, viewportKey: string): void {
@@ -616,19 +669,17 @@ function handlePointerDown(event: PointerEvent, viewportKey: string): void {
     return
   }
 
+  const point = getPoint(event, viewportKey)
+  if (trackMobileContact(activePointers, event, point, beginPinch)) return
   emitActiveViewportChange(viewportKey)
+  if (normalizeOperation(props.activeOperation) === 'probe') {
+    event.preventDefault()
+    if (event.currentTarget instanceof HTMLElement) event.currentTarget.setPointerCapture?.(event.pointerId)
+    return
+  }
   if (props.annotationPointerDown?.(event, viewportKey)) {
     return
   }
-  const point = getPoint(event, viewportKey)
-  activePointers.set(event.pointerId, point)
-
-  if (activePointers.size >= 2) {
-    event.preventDefault()
-    beginPinch()
-    return
-  }
-
   if (isScrollOperation() && event.isPrimary && event.button === 0) {
     event.preventDefault()
     activeScrollPointer.value = {
@@ -658,15 +709,16 @@ function handlePointerDown(event: PointerEvent, viewportKey: string): void {
 }
 
 function handlePointerMove(event: PointerEvent): void {
-  if (props.annotationPointerMove?.(event)) {
-    return
-  }
   const trackedPoint = activePointers.get(event.pointerId)
   if (trackedPoint) {
     activePointers.set(event.pointerId, getPoint(event, trackedPoint.viewportKey))
   }
+  if (props.annotationPointerMove?.(event)) {
+    return
+  }
 
   if (activePointers.size >= 2) {
+    if (!activePointers.has(event.pointerId)) return
     event.preventDefault()
     if (!isPinching) {
       beginPinch()
@@ -683,6 +735,7 @@ function handlePointerMove(event: PointerEvent): void {
       if (pinchPointerMoveCounts.size < 2 && pointerMoveCount < 2) {
         return
       }
+      pinchPointerMoveCounts.clear()
       pinchGestureMode = classifyMobileTwoFingerGesture({
         initialCenter: initialPinchCenter,
         initialDistance: initialPinchDistance,
@@ -694,7 +747,7 @@ function handlePointerMove(event: PointerEvent): void {
       }
     }
     if (pinchGestureMode === 'zoom') {
-      totalPinchZoomDeltaY = -(nextDistance - initialPinchDistance)
+      totalPinchZoomDeltaY = mobilePinchDeltaY(initialPinchDistance, nextDistance, pinchCanvas)
       emitViewportDragMove(0, totalPinchZoomDeltaY, VIEW_OPERATION_TYPES.zoom, activeViewport.value)
     } else if (pinchGestureMode === 'scroll' && lastPinchCenter) {
       const deltaY = nextCenter.y - lastPinchCenter.y
@@ -755,8 +808,10 @@ function handlePointerMove(event: PointerEvent): void {
 
 function handlePointerUp(event: PointerEvent): void {
   if (props.annotationPointerUp?.(event)) {
+    activePointers.delete(event.pointerId)
     return
   }
+  if (!activePointers.has(event.pointerId) && !workspacePointerIds.has(event.pointerId)) return
   activePointers.delete(event.pointerId)
   if (activeScrollPointer.value?.pointerId === event.pointerId) {
     activeScrollPointer.value = null
@@ -783,8 +838,10 @@ function handlePointerUp(event: PointerEvent): void {
 
 function handlePointerCancel(event: PointerEvent): void {
   if (props.annotationPointerCancel?.(event)) {
+    activePointers.delete(event.pointerId)
     return
   }
+  if (!activePointers.has(event.pointerId) && !workspacePointerIds.has(event.pointerId)) return
   activePointers.delete(event.pointerId)
   if (activeScrollPointer.value?.pointerId === event.pointerId) {
     activeScrollPointer.value = null
@@ -813,13 +870,35 @@ function handlePointerLeave(viewportKey: string): void {
 
 onMounted(() => {
   isComponentMounted = true
+  if (typeof ResizeObserver !== 'undefined' && viewportHostRef.value) {
+    hostResizeObserver = new ResizeObserver(() => {
+      const position = referenceTogglePosition.value
+      if (!position) return
+      const next = clampReferenceTogglePosition(position.left, position.top)
+      if (position.left !== next.left || position.top !== next.top) {
+        referenceTogglePosition.value = next
+      }
+    })
+    hostResizeObserver.observe(viewportHostRef.value)
+  }
   scheduleWorkspaceReadyAfterLayout()
 })
 
-onBeforeUnmount(() => {
-  isComponentMounted = false
+function discardGestures(): void {
+  if (activePointers.size) props.annotationPointerCancel?.()
+  activePointers.clear()
+  workspacePointerIds.clear()
   activeScrollPointer.value = null
   referenceToggleDrag.value = null
+  cancelPendingDragMoves()
+  clearPinch()
+  clearDrag()
+  cleanupPointerInteractions()
+}
+
+onBeforeUnmount(() => {
+  hostResizeObserver?.disconnect()
+  isComponentMounted = false
   if (referenceToggleClickResetTimer !== null) {
     window.clearTimeout(referenceToggleClickResetTimer)
   }
@@ -827,20 +906,22 @@ onBeforeUnmount(() => {
     window.cancelAnimationFrame(workspaceReadyRaf)
     workspaceReadyRaf = null
   }
-  activePointers.clear()
-  workspacePointerIds.clear()
-  totalDragDeltaX = 0
-  totalDragDeltaY = 0
-  initialPinchDistance = 0
-  initialPinchCenter = null
-  pinchGestureMode = 'pending'
-  pinchScrollAccumulator = 0
-  totalPinchZoomDeltaY = 0
-  cancelPendingDragMoves()
-  endPinch()
-  endMobileDrag()
-  cleanupPointerInteractions()
+  discardGestures()
 })
+
+watch(
+  [
+    () => mprTab.value?.key,
+    () => mprTab.value?.seriesId,
+    () => mprTab.value?.viewId,
+    () => mprTab.value?.fourDPhaseIndex,
+    () => mprTab.value?.viewportViewIds?.['mpr-ax'],
+    () => mprTab.value?.viewportViewIds?.['mpr-cor'],
+    () => mprTab.value?.viewportViewIds?.['mpr-sag']
+  ],
+  discardGestures,
+  { flush: 'sync' }
+)
 
 watch(
   () => [mprTab.value?.key, props.activeMprViewportKey] as const,
@@ -874,6 +955,7 @@ watch(
     class="mobile-mpr-viewport"
     :class="{ 'mobile-mpr-viewport--references-collapsed': !referenceThumbnailsVisible }"
     data-testid="mobile-mpr-viewport"
+    :inert="phaseSelection?.locked"
   >
     <div
       v-for="viewport in MPR_VIEWPORTS"
@@ -890,6 +972,7 @@ watch(
       :data-viewport-role="getViewportRole(viewport.key)"
     >
       <ViewerCanvasStage
+        :voi-overlay="ViewportVoiOverlay"
         :viewport-key="viewport.key"
         viewport-class="mobile-mpr-viewport__stage"
         image-class="mobile-mpr-viewport__image"
@@ -897,9 +980,11 @@ watch(
         compact-loading
         :render-surface-active="true"
         :image-src="getImage(viewport.key)"
-        :export-view-id="isReferenceViewport(viewport.key) ? null : mprTab?.viewportViewIds?.[viewport.key]"
-        :organ-view-id="isReferenceViewport(viewport.key) || mprTab?.fourDIsPlaying ? null : mprTab?.viewportViewIds?.[viewport.key]"
-        :organ-series-id="mprTab?.viewType === '4D' ? mprTab.fourDPhaseItems?.[mprTab.fourDPhaseIndex ?? 0]?.seriesId : mprTab?.seriesId"
+        :mpr-projection="isReferenceViewport(viewport.key) ? null : mprTab?.viewportProjections?.[viewport.key]"
+        @frame-presented="presentPlane(viewport.key, $event.mprSource)"
+        :export-view-id="phaseSelection?.locked || isReferenceViewport(viewport.key) ? null : mprTab?.viewportViewIds?.[viewport.key]"
+        :organ-view-id="phaseSelection?.locked || isReferenceViewport(viewport.key) || mprTab?.fourDIsPlaying ? null : mprTab?.viewportViewIds?.[viewport.key]"
+        :organ-series-id="phaseSelection?.seriesId ?? mprTab?.seriesId"
         :organ-mask-base="isReferenceViewport(viewport.key) ? null : mprTab?.viewportMaskBases?.[viewport.key]"
         :is-loading="Boolean(mprTab?.viewportViewIds?.[viewport.key]) && (isViewportLoading(viewport.key) || isViewLoading)"
         :loading-label="`Loading ${viewport.label}...`"
@@ -911,7 +996,7 @@ watch(
         :draft-annotation="getDraftAnnotation(viewport.key)"
         :draft-measurement-mode="getDraftMeasurementMode(viewport.key)"
         :draft-measurement="getDraftMeasurement(viewport.key)"
-        :measurements="mprTab?.viewportMeasurements?.[viewport.key] ?? []"
+        :measurements="getViewportMeasurements(viewport.key)"
         :mtf-draft-mode="getMtfDraftMode(viewport.key)"
         :mtf-draft="getMtfDraft(viewport.key)"
         :mtf-items="getMtfItems(viewport.key)"
@@ -923,6 +1008,9 @@ watch(
         :mpr-segmentation-default-threshold-color="mprSegmentationDefaultThresholdColor"
         :mpr-segmentation-default-voi-color="mprSegmentationDefaultVoiColor"
         :mpr-segmentation-config="mprSegmentationConfig"
+        :mpr-segmentation-pet="isPetSegmentation"
+        :pet-corner-info="isPetSegmentation"
+        :pseudocolor-value-decimal-places="isPetSegmentation ? 2 : null"
         :mpr-segmentation-overlay="mprTab?.viewportSegmentationOverlays?.[viewport.key] ?? null"
         :voi-editable="!isReferenceViewport(viewport.key)"
         :scale-bar="getViewportScaleBar(viewport.key)"
@@ -948,6 +1036,7 @@ watch(
         @select-mtf="emit('selectMtf', $event)"
         @wheel-viewport="emit('viewportWheel', $event)"
         @pointer-down="handlePointerDown"
+        @pending-touch="trackPendingTouch"
         @pointer-move="handlePointerMove"
         @pointer-up="handlePointerUp"
         @pointer-cancel="handlePointerCancel"
@@ -1008,9 +1097,12 @@ watch(
   background: #02050a;
   touch-action: none;
   --mobile-mpr-reference-width: min(34vw, 154px);
-  --mobile-mpr-reference-height: min(22dvh, 132px);
   --mobile-mpr-reference-gap: 8px;
   --mobile-mpr-reference-offset: 10px;
+  /* Both reference panes and their toggle must fit the reader after the toolbars take space. */
+  --mobile-mpr-toggle-size: 36px;
+  --mobile-mpr-height-limit: max(0px, calc((100% - 2 * var(--mobile-mpr-reference-offset) - 2 * var(--mobile-mpr-reference-gap) - var(--mobile-mpr-toggle-size)) / 2));
+  --mobile-mpr-reference-height: min(22dvh, 132px, var(--mobile-mpr-height-limit));
 }
 
 .mobile-mpr-viewport__pane {
@@ -1033,7 +1125,12 @@ watch(
   visibility: visible;
 }
 
+.mobile-mpr-viewport:not(.mobile-mpr-viewport--references-collapsed) .mobile-mpr-viewport__pane--primary {
+  right: calc(var(--mobile-mpr-reference-width) + 2 * var(--mobile-mpr-reference-offset));
+}
+
 .mobile-mpr-viewport__pane--reference {
+  box-sizing: border-box;
   right: var(--mobile-mpr-reference-offset);
   z-index: 3;
   width: var(--mobile-mpr-reference-width);
@@ -1067,13 +1164,13 @@ watch(
 
 .mobile-mpr-viewport__reference-toggle {
   position: absolute;
-  top: calc(var(--mobile-mpr-reference-offset) + var(--mobile-mpr-reference-height) + var(--mobile-mpr-reference-gap) + var(--mobile-mpr-reference-height) + 8px);
+  top: calc(var(--mobile-mpr-reference-offset) + 2 * (var(--mobile-mpr-reference-height) + var(--mobile-mpr-reference-gap)));
   right: var(--mobile-mpr-reference-offset);
   bottom: auto;
   z-index: 9;
   display: inline-flex;
-  width: 36px;
-  height: 36px;
+  width: var(--mobile-mpr-toggle-size);
+  height: var(--mobile-mpr-toggle-size);
   align-items: center;
   justify-content: center;
   border: 1px solid color-mix(in srgb, var(--theme-border-strong) 70%, transparent);
@@ -1093,6 +1190,7 @@ watch(
 }
 
 .mobile-mpr-viewport__reference-toggle--collapsed {
+  top: 25%;
   border-color: color-mix(in srgb, var(--theme-accent) 76%, transparent);
   background:
     radial-gradient(circle at 28% 22%, rgba(255, 255, 255, 0.18), transparent 34%),
@@ -1180,11 +1278,61 @@ watch(
   white-space: nowrap;
 }
 
+.mobile-mpr-viewport__pane--reference :deep(.viewer-orientation-label) {
+  font-size: 11px;
+}
+
+.mobile-mpr-viewport__pane--reference :deep(.viewer-orientation-label--top) {
+  top: 3px;
+}
+
+.mobile-mpr-viewport__pane--reference :deep(.viewer-orientation-label--bottom) {
+  bottom: 3px;
+}
+
+.mobile-mpr-viewport__reference-label {
+  text-align: right;
+}
+
+@media (orientation: portrait) {
+  .mobile-mpr-viewport {
+    --mobile-mpr-reference-offset: 6px;
+    --mobile-mpr-reference-gap: 6px;
+    --mobile-mpr-reference-width: calc((100% - 4 * var(--mobile-mpr-reference-gap) - var(--mobile-mpr-toggle-size)) / 2);
+    --mobile-mpr-reference-height: min(22%, 32vw, 180px);
+  }
+
+  .mobile-mpr-viewport:not(.mobile-mpr-viewport--references-collapsed) .mobile-mpr-viewport__pane--primary {
+    right: 0;
+    bottom: calc(var(--mobile-mpr-reference-height) + 2 * var(--mobile-mpr-reference-gap));
+  }
+
+  .mobile-mpr-viewport__pane--reference {
+    top: auto;
+    bottom: var(--mobile-mpr-reference-offset);
+    right: auto;
+  }
+
+  .mobile-mpr-viewport__pane--reference-0 {
+    left: var(--mobile-mpr-reference-gap);
+  }
+
+  .mobile-mpr-viewport__pane--reference-1 {
+    left: calc(2 * var(--mobile-mpr-reference-gap) + var(--mobile-mpr-reference-width));
+  }
+
+  .mobile-mpr-viewport__reference-toggle:not(.mobile-mpr-viewport__reference-toggle--collapsed) {
+    top: auto;
+    bottom: calc(var(--mobile-mpr-reference-offset) + (var(--mobile-mpr-reference-height) - var(--mobile-mpr-toggle-size)) / 2);
+  }
+}
+
 @media (orientation: landscape) and (max-height: 520px) {
   .mobile-mpr-viewport {
     --mobile-mpr-reference-width: min(20vw, 132px);
-    --mobile-mpr-reference-height: min(38dvh, 112px);
+    --mobile-mpr-reference-height: min(38dvh, 112px, var(--mobile-mpr-height-limit));
     --mobile-mpr-reference-offset: 8px;
+    --mobile-mpr-reference-gap: 5px;
   }
 }
 </style>

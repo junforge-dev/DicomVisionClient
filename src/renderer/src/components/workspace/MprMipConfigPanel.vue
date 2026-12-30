@@ -3,7 +3,8 @@ defineOptions({
   inheritAttrs: false
 })
 
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { MPR_SLAB_READING } from '../../composables/workspace/views/mprSlabReading'
 import AppIcon from '../AppIcon.vue'
 import DockInfoPopover from './shell/DockInfoPopover.vue'
 import { createDefaultMprMipConfig, normalizeMprMipConfig, type MprMipAlgorithm, type MprMipConfig, type MprViewportKey } from '../../types/viewer'
@@ -25,6 +26,21 @@ const isZh = computed(() => locale.value === 'zh-CN')
 const draftConfig = ref<MprMipConfig | null>(null)
 const settlingConfig = ref<MprMipConfig | null>(null)
 const activeDraftViewport = ref<MprViewportKey | null>(null)
+const readings = inject(MPR_SLAB_READING, null)
+watch(draftConfig, (config, _previous, cleanup) => {
+  const key = activeDraftViewport.value
+  const release = config && key && readings?.draft(key, config)
+  if (release) cleanup(release)
+}, { flush: 'sync' })
+const rangeGeneration = ref(0)
+const cancelledRanges = new WeakSet<HTMLInputElement>()
+let rangeDrag: {
+  pointerId: number
+  key: MprViewportKey
+  input: HTMLInputElement
+  initial: MprMipConfig
+  hasPreview: boolean
+} | null = null
 let pendingMoveConfig: MprMipConfig | null = null
 let pendingMoveTimer: ReturnType<typeof window.setTimeout> | null = null
 const MIP_THICKNESS_MOVE_DEBOUNCE_MS = 50
@@ -117,6 +133,7 @@ function queueMoveConfig(config: MprMipConfig): void {
     }
     const nextConfig = pendingMoveConfig
     pendingMoveConfig = null
+    if (rangeDrag) rangeDrag.hasPreview = true
     emit('configChange', nextConfig, 'move')
   }, MIP_THICKNESS_MOVE_DEBOUNCE_MS)
 }
@@ -130,6 +147,7 @@ function emitConfigPatch(patch: Partial<MprMipConfig>, actionType: 'move' | 'end
     draftConfig.value = nextConfig
     settlingConfig.value = null
   } else {
+    releaseRange()
     cancelPendingMoveConfig()
     draftConfig.value = null
     settlingConfig.value = null
@@ -182,6 +200,7 @@ function updateViewportThicknessInput(viewportKey: MprViewportKey, value: string
 }
 
 function beginViewportThicknessDrag(viewportKey: MprViewportKey): void {
+  if (rangeDrag) cancelRange()
   cancelPendingMoveConfig()
   activeDraftViewport.value = viewportKey
   draftConfig.value = cloneConfig(displayedConfig.value)
@@ -189,8 +208,80 @@ function beginViewportThicknessDrag(viewportKey: MprViewportKey): void {
 }
 
 function endViewportThicknessDrag(viewportKey: MprViewportKey, value: string | number): void {
+  // A native change may follow pointerup or precede blur. Only one end owns
+  // the exact endpoint. Preserve the existing preview cadence.
+  if (activeDraftViewport.value !== viewportKey) return
+  releaseRange()
   flushPendingMoveConfig()
   updateViewportThickness(viewportKey, Number(value), 'end')
+}
+
+function startRange(viewportKey: MprViewportKey, event: PointerEvent): void {
+  const input = event.currentTarget as HTMLInputElement
+  if (cancelledRanges.has(input) || rangeDrag || event.button > 0) {
+    event.preventDefault()
+    return
+  }
+  beginViewportThicknessDrag(viewportKey)
+  rangeDrag = {
+    pointerId: event.pointerId, key: viewportKey, input,
+    initial: cloneConfig(displayedConfig.value), hasPreview: false
+  }
+  window.addEventListener('pointerup', finishRange, true)
+  window.addEventListener('pointercancel', cancelRange, true)
+  window.addEventListener('blur', cancelRange)
+  document.addEventListener('visibilitychange', checkVisibility)
+}
+
+function handleRangeValue(viewportKey: MprViewportKey, event: Event): void {
+  const input = event.currentTarget as HTMLInputElement
+  if (cancelledRanges.has(input) || (rangeDrag && rangeDrag.input !== input)) return
+  if (event.type === 'change') endViewportThicknessDrag(viewportKey, input.value)
+  else updateViewportThickness(viewportKey, Number(input.value), 'move')
+}
+
+function releaseRange(): void {
+  if (!rangeDrag) return
+  rangeDrag = null
+  window.removeEventListener('pointerup', finishRange, true)
+  window.removeEventListener('pointercancel', cancelRange, true)
+  window.removeEventListener('blur', cancelRange)
+  document.removeEventListener('visibilitychange', checkVisibility)
+}
+
+function finishRange(event: PointerEvent): void {
+  const drag = rangeDrag
+  if (!drag || drag.pointerId !== event.pointerId) return
+  if (!drag.hasPreview && !pendingMoveConfig) {
+    releaseRange()
+    restoreRangeTarget(drag.initial)
+    return
+  }
+  endViewportThicknessDrag(drag.key, drag.input.value)
+}
+
+function checkVisibility(): void {
+  if (document.hidden) cancelRange()
+}
+
+function restoreRangeTarget(initial: MprMipConfig, awaitingRestore = false): void {
+  activeDraftViewport.value = null
+  draftConfig.value = null
+  settlingConfig.value = awaitingRestore || !hasSameViewportThicknesses(initial, normalizedConfig.value)
+    ? initial : null
+}
+
+function cancelRange(event?: Event): void {
+  const drag = rangeDrag
+  if (!drag || (event && 'pointerId' in event && drag.pointerId !== event.pointerId)) return
+  releaseRange()
+  cancelPendingMoveConfig()
+  cancelledRanges.add(drag.input)
+  restoreRangeTarget(drag.initial, drag.hasPreview)
+  // Drop a delayed native change after focus loss. A preview already sent
+  // to the service must also be replaced by a formal image at the start value.
+  rangeGeneration.value++
+  if (drag.hasPreview) emit('configChange', drag.initial, 'end')
 }
 
 function resetViewportThicknesses(): void {
@@ -208,6 +299,7 @@ function resetViewportThicknesses(): void {
 }
 
 onBeforeUnmount(() => {
+  releaseRange()
   cancelPendingMoveConfig()
 })
 </script>
@@ -323,15 +415,16 @@ onBeforeUnmount(() => {
           <span class="w-4 text-center text-[9px] font-semibold text-[var(--theme-text-muted)]">{{ MIP_THICKNESS_MIN_MM }}</span>
           <input
             class="min-w-0 flex-1 accent-[var(--theme-accent)]"
+            :key="rangeGeneration"
             type="range"
             :min="MIP_THICKNESS_MIN_MM"
             :max="MIP_THICKNESS_MAX_MM"
             step="1"
             :disabled="!displayedConfig.enabled"
             :value="displayedConfig.viewports[viewport.key].thickness"
-            @pointerdown="beginViewportThicknessDrag(viewport.key)"
-            @input="updateViewportThickness(viewport.key, Number(($event.target as HTMLInputElement).value), 'move')"
-            @change="endViewportThicknessDrag(viewport.key, ($event.target as HTMLInputElement).value)"
+            @pointerdown="startRange(viewport.key, $event)"
+            @input="handleRangeValue(viewport.key, $event)"
+            @change="handleRangeValue(viewport.key, $event)"
           />
           <span class="w-5 text-center text-[9px] font-semibold text-[var(--theme-text-muted)]">{{ MIP_THICKNESS_MAX_MM }}</span>
           <label class="flex w-[72px] items-center justify-end gap-1 text-[10px] font-semibold uppercase text-[var(--theme-text-secondary)]">
@@ -377,15 +470,16 @@ onBeforeUnmount(() => {
 
           <input
             class="w-full accent-[var(--theme-accent)]"
+            :key="rangeGeneration"
             type="range"
             :min="MIP_THICKNESS_MIN_MM"
             :max="MIP_THICKNESS_MAX_MM"
             step="1"
             :disabled="!displayedConfig.enabled"
             :value="displayedConfig.viewports[viewport.key].thickness"
-            @pointerdown="beginViewportThicknessDrag(viewport.key)"
-            @input="updateViewportThickness(viewport.key, Number(($event.target as HTMLInputElement).value), 'move')"
-            @change="endViewportThicknessDrag(viewport.key, ($event.target as HTMLInputElement).value)"
+            @pointerdown="startRange(viewport.key, $event)"
+            @input="handleRangeValue(viewport.key, $event)"
+            @change="handleRangeValue(viewport.key, $event)"
           />
           <div class="mt-1 flex items-center justify-between text-[9px] font-semibold text-[var(--theme-text-muted)]">
             <span>{{ MIP_THICKNESS_MIN_MM }}mm</span>

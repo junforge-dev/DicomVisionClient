@@ -35,6 +35,31 @@ vi.mock('../../composables/ui/useUiLocale', async () => {
 })
 
 describe('ViewUnavailableDialog', () => {
+  it('explains a conflicting phase without reflecting any server identifiers', async () => {
+    const wrapper = mount(ViewUnavailableDialog, {
+      props: {
+        notice: { viewType: '4D', blockedCode: 'phase-source-conflict', detail: 'issued /private/123' },
+        web: true
+      },
+      global: { stubs: { AppIcon: { template: '<span />' } } }
+    })
+    expect(wrapper.text()).toContain('4D 时相来源冲突')
+    expect(wrapper.text()).toContain('同一影像标识')
+    expect(wrapper.text()).toContain('新标签页')
+    expect(wrapper.html()).not.toContain('private')
+    expect(wrapper.get('a').attributes()).toMatchObject({
+      href: location.origin + location.pathname, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer'
+    })
+    await wrapper.setProps({ web: false })
+    expect(wrapper.text()).toContain('核对来源')
+    expect(wrapper.text()).not.toContain('新标签页')
+    expect(wrapper.find('a').exists()).toBe(false)
+    await wrapper.setProps({ web: true, notice: { viewType: '4D', blockedCode: 'not-four-d-series' } })
+    expect(wrapper.find('a').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('同一影像标识')
+    wrapper.unmount()
+  })
+
   it('shows a localized geometry reason and backend technical detail', () => {
     const wrapper = mount(ViewUnavailableDialog, {
       props: {
@@ -77,6 +102,7 @@ describe('ViewUnavailableDialog', () => {
   it.each([
     ['phase-geometry-mismatch', '时相之间的空间几何不匹配'],
     ['non-hu-ct', '可在 2D 视图中查看源数值'],
+    ['missing-sop-instance-uid', '缺少有效的 SOPInstanceUID'],
     ['missing-image-size', '缺少有效的行列尺寸'],
     ['mixed-image-size', '切片行列尺寸不一致'],
     ['mixed-frame-of-reference', '参考坐标系不一致'],

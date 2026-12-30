@@ -9,6 +9,19 @@ export function mtfEdgeMatrix([a,b,c,d,e,f]: Affine2, columns: number, rows: num
     (e-(a+c)/2)/width, (f-(b+d)/2)/height]
 }
 
+// Old remote matrices use normalized pixel indices, with zero at the first
+// sample center on both sides. MTF ROIs use the outside pixel edges.
+// Use the decoded bitmap size here, never the CSS size or the current DPR.
+export function bitmapMtfPlane(plane: MtfPlane, width: number, height: number): MtfPlane {
+  if (plane.pixelOrigin === 'edge') return plane
+  const [a, b, c, d, e, f] = plane.matrix
+  return { ...plane, pixelOrigin: 'edge', matrix: [
+    a, b, c, d,
+    e + .5 * (1 / width - a / plane.width - c / plane.height),
+    f + .5 * (1 / height - b / plane.width - d / plane.height)
+  ] }
+}
+
 export function matchesMtfPlane(item: {sourceSopInstanceUid?: string; sliceIndex?: number | null}, plane?: MtfPlane | null) {
   return item.sourceSopInstanceUid ? item.sourceSopInstanceUid === plane?.sopInstanceUid && item.sliceIndex === plane.sliceIndex : !plane
 }

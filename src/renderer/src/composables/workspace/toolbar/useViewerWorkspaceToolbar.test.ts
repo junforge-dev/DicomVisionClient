@@ -1,6 +1,11 @@
 import { mount } from '@vue/test-utils'
 import { computed, defineComponent, h, nextTick, ref } from 'vue'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { api } from '../../../services/api'
+import { viewerRuntime } from '../../../platform/runtime'
+import { useViewerWorkspace } from '../core/useViewerWorkspace'
+import { createRenderedImageUrlRegistry } from '../views/renderedImageUrlRegistry'
+import { acceptSlice, applyLocalSliceOperation, clearSliceViewports, getSliceViewport, prepareSliceOperation } from '../../../rendering/slice/runtime'
 import { useUiPreferences } from '../../ui/useUiPreferences'
 import type { ViewerTabItem } from '../../../types/viewer'
 import { createVolumeOrientationQuaternion } from '../volume/volumeOrientation'
@@ -11,6 +16,8 @@ function create3dTab(overrides: Partial<ViewerTabItem> = {}): ViewerTabItem {
     key: 'series-1::3d',
     seriesId: 'series-1',
     seriesTitle: 'Series 1',
+    seriesModality: 'CT',
+    volumeRenderOptions: { supportsRemoveBed: true, removeBed: false, clip: null },
     title: 'Series 1 / 3D',
     viewType: '3D',
     viewId: 'view-3d',
@@ -53,7 +60,10 @@ function create3dTab(overrides: Partial<ViewerTabItem> = {}): ViewerTabItem {
   } as ViewerTabItem
 }
 
-function mountToolbarHarness(initialTab: ViewerTabItem = create3dTab()) {
+function mountToolbarHarness(
+  initialTab: ViewerTabItem = create3dTab(),
+  frame?: (id: string, viewport: string) => import('../volume/useVolumePresentation').VolumePresentation | null
+) {
   const activeOperation = ref('stack:window')
   const activeTab = ref<ViewerTabItem | null>(initialTab)
   const activeViewportKey = ref('volume')
@@ -73,6 +83,9 @@ function mountToolbarHarness(initialTab: ViewerTabItem = create3dTab()) {
     defineComponent({
       setup() {
         toolbar = useViewerWorkspaceToolbar({
+          displayedVolumeQuaternion: Object.assign((id: string, viewport: string) =>
+            id === initialTab.viewId && viewport === 'volume'
+              ? initialTab.orientation.volumeQuaternion ?? null : null, { frame }),
           activeOperation: computed(() => activeOperation.value),
           activeTab: computed(() => activeTab.value),
           activeViewportKey,
@@ -110,6 +123,99 @@ function mountToolbarHarness(initialTab: ViewerTabItem = create3dTab()) {
     wrapper
   }
 }
+
+describe('DICOM tag source selection', () => {
+  const tagToolFor = ({ toolbar }: ReturnType<typeof mountToolbarHarness>) =>
+    toolbar.activeTools.value.find(tool => tool.key === 'tag')!
+
+  it('waits for three matching 4D planes and rechecks the source even for an old button', () => {
+    const first = { 'mpr-ax': 'a', 'mpr-cor': 'c', 'mpr-sag': 's' }
+    const second = { 'mpr-ax': 'a2', 'mpr-cor': 'c2', 'mpr-sag': 's2' }
+    const h = mountToolbarHarness(create3dTab({
+      viewType: '4D', fourDPhaseIndex: 0, fourDPhaseCount: 2,
+      fourDPhaseItems: [
+        { phaseIndex: 0, label: '0%', seriesId: 'series-1', imageSrc: 'first' },
+        { phaseIndex: 1, label: '50%', seriesId: 'series-2', imageSrc: 'second' }
+      ],
+      fourDPhaseViewIds: { 0: first, 1: second }, viewportViewIds: first,
+      fourDPhaseCache: { 0: { status: 'ready' }, 1: { status: 'loading' } }
+    }))
+    h.activeViewportKey.value = 'mpr-ax'
+    const tab = h.activeTab.value!
+    const oldTag = tagToolFor(h)
+    h.toolbar.applyTool(oldTag)
+    expect(h.emitOpenSeriesView).toHaveBeenCalledWith('series-1', 'Tag')
+    h.emitOpenSeriesView.mockClear()
+    tab.fourDPhaseIndex = 1
+    expect(tagToolFor(h)).toMatchObject({ disabled: true })
+    h.toolbar.applyTool(oldTag)
+    tab.fourDPhaseCache = { 1: { status: 'ready' } }
+    tab.viewportViewIds = { ...first, 'mpr-cor': 'c2' }
+    h.toolbar.applyTool(oldTag)
+    expect(h.emitOpenSeriesView).not.toHaveBeenCalled()
+    tab.viewportViewIds = second
+    h.toolbar.applyTool(tagToolFor(h))
+    expect(h.emitOpenSeriesView).toHaveBeenCalledWith('series-2', 'Tag')
+    tab.fourDIsPlaying = true
+    h.toolbar.applyTool(oldTag)
+    expect(h.emitOpenSeriesView).toHaveBeenCalledTimes(1)
+    h.wrapper.unmount()
+  })
+
+  it('uses the selected comparison source without falling back when the second pane is missing', () => {
+    const h = mountToolbarHarness(create3dTab({
+      viewType: 'CompareStack', compareViewIds: { 'compare-a': 'va', 'compare-b': 'vb' },
+      compareSeriesIds: { 'compare-a': 'series-1', 'compare-b': 'series-2' }
+    }))
+    h.activeViewportKey.value = 'compare-b'
+    h.toolbar.applyTool(tagToolFor(h))
+    expect(h.emitOpenSeriesView).toHaveBeenLastCalledWith('series-2', 'Tag')
+    h.activeTab.value!.compareViewIds!['compare-b'] = ''
+    h.toolbar.applyTool(tagToolFor(h))
+    expect(h.emitOpenSeriesView).toHaveBeenCalledTimes(1)
+    h.activeViewportKey.value = 'compare-a'
+    h.toolbar.applyTool(tagToolFor(h))
+    expect(h.emitOpenSeriesView).toHaveBeenLastCalledWith('series-1', 'Tag')
+    h.wrapper.unmount()
+  })
+
+  it('does not substitute a different layout slot when the active one becomes empty', () => {
+    const h = mountToolbarHarness(create3dTab({
+      viewType: 'Layout',
+      layoutSlots: [
+        { id: 'a', row: 0, column: 0, rowSpan: 1, columnSpan: 1, viewId: 'va', seriesId: 'series-1', viewType: 'Stack', imageSrc: '', sliceLabel: '' },
+        { id: 'b', row: 0, column: 1, rowSpan: 1, columnSpan: 1, viewId: 'vb', seriesId: 'series-2', viewType: 'Stack', imageSrc: '', sliceLabel: '' }
+      ]
+    }))
+    h.activeViewportKey.value = 'b'
+    const button = tagToolFor(h)
+    h.toolbar.applyTool(button)
+    expect(h.emitOpenSeriesView).toHaveBeenCalledWith('series-2', 'Tag')
+    h.activeTab.value!.layoutSlots![1].viewId = ''
+    expect(tagToolFor(h)).toMatchObject({ disabled: true })
+    h.toolbar.applyTool(button)
+    expect(h.emitOpenSeriesView).toHaveBeenCalledTimes(1)
+    h.wrapper.unmount()
+  })
+
+  it('uses CT for the anatomical reference and PET for both metabolic views', () => {
+    const h = mountToolbarHarness(create3dTab({
+      viewType: 'PETCTFusion',
+      fusionSeriesIds: { ctSeriesId: 'ct', petSeriesId: 'pt' },
+      fusionViewIds: {
+        'fusion-pet-ax': 'p', 'fusion-pet-cor-mip': 'm', 'fusion-overlay-ax': 'o', 'fusion-ct-ax': 'c'
+      }
+    }))
+    for (const [key, source] of [
+      ['fusion-pet-ax', 'pt'], ['fusion-pet-cor-mip', 'pt'], ['fusion-overlay-ax', 'ct'], ['fusion-ct-ax', 'ct']
+    ]) {
+      h.activeViewportKey.value = key
+      h.toolbar.applyTool(tagToolFor(h))
+      expect(h.emitOpenSeriesView).toHaveBeenLastCalledWith(source, 'Tag')
+    }
+    h.wrapper.unmount()
+  })
+})
 
 describe('useViewerWorkspaceToolbar surface mode', () => {
   it('opens or focuses montage from 2D at the current slice and limits montage tools', async () => {
@@ -237,6 +343,58 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     vi.useRealTimers()
   })
 
+  it.each(['fusion-pet-ax', 'fusion-ct-ax', 'fusion-overlay-ax'])(
+    'uses the full CT grid to reach either endpoint from %s even with another scroll outstanding',
+    async pane => {
+      const harness = mountToolbarHarness({
+        ...create3dTab(),
+        key: 'fusion:ct:pet',
+        viewType: 'PETCTFusion',
+        fusionViewIds: { 'fusion-ct-ax': 'ct', 'fusion-pet-ax': 'pt', 'fusion-overlay-ax': 'overlay' },
+        fusionSliceLabels: { 'fusion-ct-ax': '9 / 16', 'fusion-pet-ax': '5 / 8', 'fusion-overlay-ax': '9 / 16' }
+      })
+      try {
+        harness.activeViewportKey.value = pane
+        await nextTick()
+        const page = harness.toolbar.activeTools.value.find(tool => tool.key === 'page')!
+        // Hold all replies, so both commands see the original labels.
+        harness.toolbar.selectToolOption(page, 'page:last')
+        harness.toolbar.selectToolOption(page, 'page:first')
+        const steps = harness.emitViewportWheel.mock.calls.map(([request]) => request)
+        expect(steps).toHaveLength(2)
+        let ct = 9
+        const locations = steps.map(({ viewportKey, deltaY, exact }) => {
+          expect(viewportKey).toBe(pane)
+          expect(exact).toBe(true)
+          ct = Math.max(1, Math.min(16, ct + deltaY))
+          return ct
+        })
+        expect(locations).toEqual([16, 1])
+        harness.toolbar.selectToolOption(page, 'page:next10')
+        expect(harness.emitViewportWheel).toHaveBeenLastCalledWith({ viewportKey: pane, deltaY: 10, exact: true })
+      } finally {
+        harness.wrapper.unmount()
+      }
+    }
+  )
+
+  it('does not infer the CT scroll extent from a PET label alone', async () => {
+    const harness = mountToolbarHarness({
+      ...create3dTab(), key: 'fusion:ct:pet', viewType: 'PETCTFusion',
+      fusionViewIds: { 'fusion-ct-ax': 'ct', 'fusion-pet-ax': 'pt' },
+      sliceLabel: '3 / 9', fusionSliceLabels: { 'fusion-pet-ax': '5 / 8' }
+    })
+    try {
+      harness.activeViewportKey.value = 'fusion-pet-ax'
+      await nextTick()
+      const page = harness.toolbar.activeTools.value.find(tool => tool.key === 'page')!
+      harness.toolbar.selectToolOption(page, 'page:last')
+      expect(harness.emitViewportWheel).not.toHaveBeenCalled()
+    } finally {
+      harness.wrapper.unmount()
+    }
+  })
+
   it('resets pseudocolor to the default selected in settings', async () => {
     vi.useFakeTimers()
     const preferences = useUiPreferences()
@@ -282,6 +440,11 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
   })
 
   it('offers MPR SR only on an eligible target plane, never MPR GSPS', async () => {
+    let id = 0
+    const urls = createRenderedImageUrlRegistry({ createObjectUrl: () => 'blob:ready' + ++id, revokeObjectUrl: vi.fn() })
+    const image = (viewId: string) => urls.create(new Uint8Array([1]), 'image/png', {
+      viewId, frameId: 'presented', dataVersion: 'study', supportsSourceGeometryExport: true
+    })
     const harness = mountToolbarHarness({
       ...create3dTab(),
       render3dMode: 'volume'
@@ -292,6 +455,9 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
       harness.toolbar.activeTools.value.find((tool) => tool.key === 'export')?.options?.map((option) => option.value) ?? []
 
     expect(getExportValues()).toEqual(['png', 'preview:png', 'dicom'])
+    const snapshot = harness.toolbar.activeTools.value.find(tool => tool.key === 'export')?.options?.find(option => option.value === 'dicom')
+    expect(snapshot?.label).toMatch(/DICOM SC/)
+    expect(snapshot?.description).toMatch(/患者信息|patient/i)
 
     harness.activeTab.value = {
       ...create3dTab(),
@@ -303,6 +469,8 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     const csv = import.meta.env.VITE_CLIENT_SLICE_RENDERING === '1' ? ['measurement-csv'] : []
     expect(getExportValues()).toEqual(['png', 'preview:png', 'dicom', ...csv])
 
+    harness.activeTab.value.viewportViewIds = { 'mpr-cor': 'cor', 'mpr-ax': 'ax' }
+    harness.activeTab.value.viewportImages = { 'mpr-cor': image('cor'), 'mpr-ax': image('ax') }
     harness.activeTab.value.viewportMeasurements = {
       'mpr-cor': [{measurementId:'r',toolType:'freeform',points:[],outlinePoints:[{x:.2,y:.3},{x:.6,y:.5},{x:.3,y:.7}],labelLines:[]}],
       'mpr-ax': [{measurementId:'l',toolType:'line',points:[],labelLines:[]}]
@@ -311,19 +479,30 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     expect(getExportValues()).toEqual(['png', 'preview:png', 'dicom', 'dicom-sr', ...csv])
     harness.activeViewportKey.value = 'mpr-ax'
     expect(getExportValues()).not.toContain('dicom-sr')
-    harness.activeTab.value.viewportImages = {'mpr-ax':'slice:ax'}
+    const view = acceptSlice({
+      protocol: 'slice-v1', viewId: 'ax', requestId: '', generation: 0, frameId: 'f1', dataVersion: 'v', byteOrder: 'little',
+      geometry: { width: 1, height: 1, spacing: [1, 1], frameOfReferenceUid: '1.2', pixelToPatient: null, patientToPixel: null },
+      layers: [{ key: 'image', dtype: 'float32', channels: 1, byteOffset: 0, byteLength: 4, unit: 'HU', monochrome1: false }],
+      metadata: { viewType: 'AX', supportsSourceGeometryExport: true }
+    }, new Float32Array(1).buffer)!
+    harness.activeTab.value.viewportImages = {'mpr-ax':view.source}
     expect(getExportValues()).toContain('dicom-sr')
 
     harness.activeTab.value = {
       ...create3dTab(),
       key: 'series-1::stack',
       title: 'Series 1 / Stack',
-      viewType: 'Stack'
+      viewType: 'Stack',
+      imageSrc: image('view-3d')
     }
     await nextTick()
     expect(getExportValues()).toEqual(['png', 'preview:png', 'dicom', 'dicom-sr', ...csv, 'dicom-gsps'])
+    harness.activeTab.value.imageSrc = 'blob:unchecked'
+    expect(getExportValues()).toEqual(['png', 'preview:png', 'dicom', ...csv])
 
     harness.wrapper.unmount()
+    urls.revokeAll()
+    clearSliceViewports()
   })
 
   it('shows surface controls while hiding volume/window-only tools', async () => {
@@ -419,11 +598,24 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.wrapper.unmount()
   })
 
+  it.each(['CBCT', 'CT', 'NM', undefined])('keeps clipping but omits unconfirmed table filtering on %s', async seriesModality => {
+    const harness = mountToolbarHarness(create3dTab({
+      seriesModality, volumeRenderOptions: { removeBed: false, supportsRemoveBed: seriesModality === 'CT' ? undefined : false }
+    }))
+    await nextTick()
+    const keys = harness.toolbar.activeTools.value.map(tool => tool.key)
+    expect(keys).toContain('volumeClip')
+    expect(keys).toContain('surfaceParams')
+    expect(keys).not.toContain('volumeRemoveBed')
+    harness.wrapper.unmount()
+  })
+
   it('updates the remove-bed tool icon and label from server metadata', async () => {
     const harness = mountToolbarHarness({
       ...create3dTab(),
       render3dMode: 'volume',
       volumeRenderOptions: {
+        supportsRemoveBed: true,
         removeBed: false,
         clip: null
       }
@@ -442,6 +634,7 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.activeTab.value = {
       ...harness.activeTab.value!,
       volumeRenderOptions: {
+        supportsRemoveBed: true,
         removeBed: true,
         clip: null
       }
@@ -449,12 +642,19 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     await nextTick()
 
     expect(getRemoveBedTool().icon).toBe('bed-hidden')
-    expect(getRemoveBedTool().label).toBe('已去床板')
+    expect(getRemoveBedTool().label).toBe('去床已开')
     expect(getRemoveBedTool().title).toBe('恢复床板显示')
     expect(getRemoveBedTool().pressed).toBeUndefined()
     expect(getRemoveBedTool().stateControl).toBe(true)
     expect(getRemoveBedTool().stateActive).toBe(true)
 
+    harness.wrapper.unmount()
+  })
+
+  it.each(['CBCT', 'NM', undefined])('omits table filtering if a %s view reports contradictory support', async seriesModality => {
+    const harness = mountToolbarHarness(create3dTab({ seriesModality }))
+    await nextTick()
+    expect(harness.toolbar.activeTools.value.some(tool => tool.key === 'volumeRemoveBed')).toBe(false)
     harness.wrapper.unmount()
   })
 
@@ -499,6 +699,8 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
           sourceViewType: '3D',
           viewportKey: 'volume',
           viewId: 'layout-volume-view',
+          seriesModality: 'CT',
+          volumeRenderOptions: { supportsRemoveBed: true, removeBed: false, clip: null },
           imageSrc: 'blob:layout-volume'
         }
       ]
@@ -936,6 +1138,91 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.wrapper.unmount()
   })
 
+  it.each(['CT', 'PT'])('marks only the painted %s mode during a slow decode or failed switch', async (seriesModality) => {
+    const tab = create3dTab({ seriesModality, render3dMode: 'volume' })
+    const pet = seriesModality === 'PT'
+    const applied = ref(false)
+    const harness = mountToolbarHarness(tab, (viewId, viewportKey) => ({
+      viewId, viewportKey, orientation: tab.orientation,
+      render3dMode: !pet && applied.value ? 'surface' : 'volume',
+      blendMode: pet && applied.value ? 'mip' : 'composite'
+    }))
+    const mode = harness.toolbar.activeTools.value.find(tool => tool.key === 'render3dMode')!
+    const desired = pet ? 'volumeBlendMode:mip' : 'render3dMode:surface'
+    try {
+      expect(mode.options?.map(item => item.value)).toContain(desired)
+      harness.toolbar.selectToolOption(mode, desired)
+      await nextTick()
+      expect(harness.toolbar.stackToolSelections.value.render3dMode).toBe('render3dMode:volume')
+      applied.value = true
+      await nextTick()
+      expect(harness.toolbar.stackToolSelections.value.render3dMode).toBe(desired)
+      harness.toolbar.applyTool(mode)
+      expect(harness.emitTriggerViewAction).toHaveBeenLastCalledWith({
+        action: pet ? 'volumeBlendMode' : 'render3dMode', value: desired
+      })
+    } finally { harness.wrapper.unmount() }
+  })
+
+  it('follows each painted slot when changing between CT and PET in one layout', async () => {
+    const tab = create3dTab({ viewType: 'Layout', viewId: '', seriesModality: 'MR',
+      layoutSlots: ['CT', 'PT'].map((seriesModality, column) => ({
+        id: 'slot-' + column, viewId: seriesModality, seriesModality, viewType: '3D',
+        column, row: 0, rowSpan: 1, columnSpan: 1
+      })) })
+    const harness = mountToolbarHarness(tab, (viewId, viewportKey) => {
+      if (!tab.layoutSlots?.some(slot => slot.id === viewportKey && slot.viewId === viewId)) return null
+      return { viewId, viewportKey, orientation: tab.orientation, blendMode: viewId === 'PT' ? 'mip' : 'composite',
+        render3dMode: viewId === 'CT' ? 'surface' : 'volume' }
+    })
+    try {
+      for (const index of [0, 1, 0]) {
+        harness.activeViewportKey.value = 'slot-' + index
+        await nextTick()
+        const modes = harness.toolbar.activeTools.value.find(item => item.key === 'render3dMode')!
+        const option = index === 0 ? 'render3dMode:surface' : 'volumeBlendMode:mip'
+        expect(modes.options?.map(item => item.value)).toContain(option)
+        expect(harness.toolbar.stackToolSelections.value.render3dMode).toBe(option)
+        expect(harness.toolbar.activeTools.value.some(tool => tool.key === 'surfaceParams')).toBe(index === 0)
+      }
+    } finally { harness.wrapper.unmount() }
+  })
+
+  it.each(['MR', 'MRI', 'CT', 'surface'])('only checks a new %s preset after it has reached the selected pane', async modality => {
+    const surface = modality === 'surface'
+    const mr = modality.startsWith('MR')
+    const tab = create3dTab({
+      seriesModality: surface ? 'CT' : modality,
+      volumePreset: undefined,
+      render3dMode: surface ? 'surface' : 'volume'
+    })
+    const chosen = ref(surface ? 'bone' : mr ? 'mrDefault' : 'bones')
+    const next = surface ? 'highDensity' : mr ? 'mrMip' : 'lung'
+    const harness = mountToolbarHarness(tab, (viewId, viewportKey) => ({
+      viewId, viewportKey, orientation: tab.orientation,
+      render3dMode: tab.render3dMode,
+      volumePreset: surface ? null : chosen.value, surfacePreset: surface ? chosen.value : null,
+      blendMode: next === chosen.value && mr ? 'mip' : 'composite'
+    }))
+    try {
+      const key = surface ? 'surfacePreset' : 'volumePreset'
+      const preset = harness.toolbar.activeTools.value.find(tool => tool.key === key)!
+      if (mr) {
+        expect(preset.options?.every(item => item.value.startsWith('volumePreset:mr'))).toBe(true)
+        expect(harness.toolbar.activeTools.value.some(item => item.key === 'render3dMode')).toBe(false)
+        expect(harness.toolbar.activeVolumeRenderConfig.value?.preset).not.toBe('aaa')
+      }
+      const old = key + ':' + chosen.value
+      expect(harness.toolbar.stackToolSelections.value[key]).toBe(old)
+      harness.toolbar.selectToolOption(preset, key + ':' + next)
+      await nextTick()
+      expect(harness.toolbar.stackToolSelections.value[key]).toBe(old)
+      chosen.value = next
+      await nextTick()
+      expect(harness.toolbar.stackToolSelections.value[key]).toBe(key + ':' + next)
+    } finally { harness.wrapper.unmount() }
+  })
+
   it('changes the 3D render mode without replacing the active interaction tool', async () => {
     const harness = mountToolbarHarness(create3dTab({ render3dMode: 'volume' }))
     await nextTick()
@@ -1022,14 +1309,15 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.wrapper.unmount()
   })
 
-  it('shows A as the default 3D orientation when no quaternion has arrived yet', async () => {
+  it('keeps all presets available without assigning a direction to an unconfirmed image', async () => {
     const harness = mountToolbarHarness(create3dTab({ render3dMode: 'volume' }))
     await nextTick()
 
     const orientationTool = harness.toolbar.activeTools.value.find((tool) => tool.key === 'volumeOrientation')!
-    expect(orientationTool.label).toBe('朝向 · A')
-    expect(orientationTool.icon).toBe('orientation-face-A')
-    expect(orientationTool.options?.find((option) => option.value === 'volumeOrientation:A')?.checked).toBe(true)
+    expect(orientationTool.label).toBe('朝向')
+    expect(orientationTool.icon).toBe('orientation-face-oblique')
+    expect(orientationTool.options?.some(option => option.value === 'volumeOrientation:A')).toBe(true)
+    expect(orientationTool.options?.some(option => option.checked)).toBe(false)
     harness.wrapper.unmount()
   })
 
@@ -1099,6 +1387,41 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.wrapper.unmount()
   })
 
+  it('offers structured formats only for the selected export target, even while the overlay stays active', async () => {
+    const ct = acceptSlice({
+      protocol: 'slice-v1', viewId: 'ct-view', requestId: '', generation: 0, frameId: 'ct-1', dataVersion: 'v', byteOrder: 'little',
+      geometry: { width: 1, height: 1, spacing: [1, 1], frameOfReferenceUid: '1.2', pixelToPatient: null, patientToPixel: null },
+      layers: [{ key: 'ct', dtype: 'float32', channels: 1, byteOffset: 0, byteLength: 4, unit: 'HU', monochrome1: false }],
+      metadata: { viewType: 'FusionCTAxial', supportsSourceGeometryExport: true }
+    }, new Float32Array(1).buffer)!
+    const harness = mountToolbarHarness({
+      ...create3dTab(), key: 'fusion:ct:pet', viewType: 'PETCTFusion',
+      fusionViewIds: {
+        'fusion-ct-ax':'ct-view', 'fusion-pet-ax':'pet-view', 'fusion-overlay-ax':'overlay-view', 'fusion-pet-cor-mip':'mip-view'
+      },
+      fusionImages: {'fusion-ct-ax':ct.source}
+    })
+    try {
+      harness.activeViewportKey.value = 'fusion-overlay-ax'
+      await nextTick()
+      const tool = () => harness.toolbar.activeTools.value.find(item => item.key === 'export')!
+      const formats = () => tool().options!.map(item => item.value)
+      expect(formats()).not.toContain('dicom-sr')
+      harness.toolbar.selectToolOption(tool(), 'exportTarget:fusion-ct-ax')
+      expect(formats()).toContain('dicom-sr')
+      expect(formats()).not.toContain('dicom-gsps')
+      harness.toolbar.selectToolOption(tool(), 'dicom-sr')
+      expect(harness.exportCurrentView).toHaveBeenLastCalledWith('dicom-sr','fusion-ct-ax')
+      harness.toolbar.selectToolOption(tool(), 'exportTarget:fusion-overlay-ax')
+      expect(formats()).not.toContain('dicom-sr')
+      harness.toolbar.selectToolOption(tool(), 'dicom-sr')
+      expect(harness.exportCurrentView).toHaveBeenCalledTimes(1)
+    } finally {
+      harness.wrapper.unmount()
+      clearSliceViewports()
+    }
+  })
+
   it('routes PET/CT fusion tools and windowing by the active pane', async () => {
     const harness = mountToolbarHarness({
       ...create3dTab(),
@@ -1157,9 +1480,7 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
       'png',
       'preview:png',
       'dicom',
-      'dicom-sr',
-      ...(import.meta.env.VITE_CLIENT_SLICE_RENDERING === '1' ? ['measurement-csv'] : []),
-      'dicom-gsps'
+      ...(import.meta.env.VITE_CLIENT_SLICE_RENDERING === '1' ? ['measurement-csv'] : [])
     ])
     expect(exportTool.options?.find((option) => option.value === 'exportTarget:fusion-overlay-ax')?.checked).toBe(true)
     harness.toolbar.applyTool(exportTool)
@@ -1347,7 +1668,7 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
 
   it('uses PET intensity, LUT, and quantification for PET MPR without CT window presets', async () => {
     const harness = mountToolbarHarness({
-      ...create3dTab(),
+      ...create3dTab({ seriesModality: 'PT' }),
       key: 'pet::MPR',
       seriesId: 'pet',
       title: 'PET · MPR',
@@ -1447,6 +1768,13 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
         pseudocolorPreset: 'pet'
       }
     } as ViewerTabItem, 'mpr-ax')).toBe('four-d-pet-unsupported')
+  })
+
+  it.each(['CBCT', 'OT', 'MR', 'NM', undefined])('hides CT and PET threshold tools for %s MPR', async seriesModality => {
+    const harness = mountToolbarHarness(create3dTab({ viewType: 'MPR', seriesModality }))
+    await nextTick()
+    expect(harness.toolbar.activeTools.value.map(tool => tool.key)).not.toContain('segmentation')
+    harness.wrapper.unmount()
   })
 
   it('shows segmentation only for regular MPR views', async () => {
@@ -1731,6 +2059,23 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.wrapper.unmount()
   })
 
+  it.each([
+    ['3D', 0.65, 2.35],
+    ['Montage', 0.25, 10]
+  ] as const)('offers only zoom values accepted by %s', async (viewType, min, max) => {
+    const harness = mountToolbarHarness({ ...create3dTab(), viewType })
+    try {
+      await nextTick()
+      const control = harness.toolbar.activeTools.value.find((tool) => tool.key === 'zoom')?.rangeControl
+      expect(control).toMatchObject({ kind: 'zoom', min, max, value: 1, resetValue: 1 })
+      const ticks = control!.ticks.map((tick) => tick.value)
+      expect(ticks).toEqual(expect.arrayContaining([min, 1, max]))
+      expect(ticks.every((z) => z >= min && z <= max)).toBe(true)
+    } finally {
+      harness.wrapper.unmount()
+    }
+  })
+
   it('maps right-dock zoom range actions to absolute zoom transforms', async () => {
     const harness = mountToolbarHarness({
       ...create3dTab(),
@@ -1750,6 +2095,20 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
       resetValue: 1
     })
     expect(zoomTool.rangeControl?.ticks.map((tick) => tick.value)).toEqual([0.1, 1, 2, 5, 10, 20, 40, 64])
+
+    const original = harness.activeTab.value!.transformState
+    harness.activeTab.value = {
+      ...harness.activeTab.value!,
+      transformState: { rotationDegrees: 0, horFlip: false, verFlip: false, zoom: 8.125, fitZoom: 4.0625 }
+    }
+    await nextTick()
+    const relative = harness.toolbar.activeTools.value.find((tool) => tool.key === 'zoom')!.rangeControl!
+    expect(relative.value).toBe(2)
+    expect(relative.min).toBeCloseTo(.01 / 4.0625, 9)
+    expect(relative.max).toBeCloseTo(64 / 4.0625, 9)
+    expect(relative.ticks.map(tick => tick.value)).toContain(1)
+    expect(relative.ticks.every(tick => tick.value >= relative.min && tick.value <= relative.max)).toBe(true)
+    harness.activeTab.value = { ...harness.activeTab.value!, transformState: original }
 
     harness.activeTab.value = {
       ...harness.activeTab.value!,
@@ -1781,6 +2140,35 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     harness.wrapper.unmount()
   })
 
+  it('never reads or targets the neighbouring image when an explicitly selected layout slot is empty', async () => {
+    const h = mountToolbarHarness(create3dTab({
+      viewType: 'Layout',
+      layoutSlots: [
+        { id: 'a', row: 0, column: 0, rowSpan: 1, columnSpan: 1, viewId: 'va', seriesId: 'series-1', viewType: 'Stack',
+          imageSrc: '', sliceLabel: '', initialWindowInfo: { ww: 350, wl: 30 }, currentWindowInfo: { ww: 300, wl: 25 } },
+        { id: 'b', row: 0, column: 1, rowSpan: 1, columnSpan: 1, viewId: 'vb', seriesId: 'series-2', viewType: 'Stack',
+          imageSrc: '', sliceLabel: '', initialWindowInfo: { ww: 120, wl: 60 }, currentWindowInfo: { ww: 90, wl: 50 } }
+      ]
+    }))
+    h.activeViewportKey.value = 'b'
+    await nextTick()
+    const tool = h.toolbar.activeTools.value.find(tool => tool.key === 'window')!
+    expect(h.toolbar.stackToolSelections.value.window).toBe('90|50')
+    h.activeTab.value!.layoutSlots![1].viewId = ''
+    await nextTick()
+    expect(h.toolbar.stackToolSelections.value.window).toBe('')
+    h.toolbar.selectToolOption(tool, 'window:reset')
+    h.toolbar.selectToolOption(tool, '1500|-600')
+    expect(h.emitTriggerViewAction).not.toHaveBeenCalled()
+    expect(h.toolbar.stackToolSelections.value.window).toBe('')
+    h.activeViewportKey.value = 'a'
+    await nextTick()
+    expect(h.toolbar.stackToolSelections.value.window).toBe('300|25')
+    h.toolbar.selectToolOption(tool, 'window:reset')
+    expect(h.emitTriggerViewAction).toHaveBeenCalledExactlyOnceWith({ action: 'windowPreset', value: '350|30' })
+    h.wrapper.unmount()
+  })
+
   it('resets window to the last explicitly applied window value for the active target', async () => {
     const harness = mountToolbarHarness({
       ...create3dTab(),
@@ -1799,6 +2187,24 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
 
     expect(harness.emitTriggerViewAction).toHaveBeenCalledWith({ action: 'windowPreset', value: '1500|-600' })
     expect(harness.toolbar.stackToolSelections.value.window).toBe('1500|-600')
+    harness.wrapper.unmount()
+  })
+
+  it('does not reset to a preset from an earlier window domain even when returning to the original unit', async () => {
+    const harness = mountToolbarHarness(create3dTab({
+      viewType: 'Stack', initialWindowInfo: { ww: 256, wl: 128 }
+    }))
+    await nextTick()
+    const tool = harness.toolbar.activeTools.value.find(item => item.key === 'window')!
+    harness.toolbar.selectToolOption(tool, '1500|-600')
+    for (const [ww, wl] of [[700, 1152], [256, 128]]) {
+      harness.activeTab.value = { ...harness.activeTab.value!, initialWindowInfo: { ww, wl } }
+      await nextTick()
+      harness.toolbar.selectToolOption(tool, 'window:reset')
+      expect(harness.emitTriggerViewAction).toHaveBeenLastCalledWith({
+        action: 'windowPreset', value: [ww, wl].join('|'), restoreSourceWindow: true
+      })
+    }
     harness.wrapper.unmount()
   })
 
@@ -2150,5 +2556,284 @@ describe('useViewerWorkspaceToolbar surface mode', () => {
     expect(harness.emitTriggerViewAction).toHaveBeenCalledWith({ action: 'clearAnnotations' })
     expect(harness.activeOperation.value).toBe('stack:window')
     harness.wrapper.unmount()
+  })
+})
+
+describe('numeric slice navigation on a slow connection', () => {
+  const id = 'slow-stack'
+  function show(viewType: 'Stack' | 'PET', index: number, generation: number, viewId = id) {
+    return acceptSlice({
+      protocol: 'slice-v1', viewId, requestId: '', generation: 0, frameId: 'f' + index,
+      dataVersion: 'data', byteOrder: 'little',
+      geometry: { width: 1, height: 1, spacing: [1, 1], frameOfReferenceUid: null, pixelToPatient: null, patientToPixel: null },
+      layers: [{ key: 'image', dtype: 'float32', channels: 1, byteOffset: 0, byteLength: 4,
+        unit: viewType === 'PET' ? 'source' : 'HU', monochrome1: false }],
+      metadata: { viewType, seriesId: 'series-1', numericNavigationGeneration: generation,
+        slice_info: { current: index, total: 9 } }
+    }, new Float32Array([index]).buffer)
+  }
+
+  function start(viewType: 'Stack' | 'PET' = 'Stack') {
+    vi.useFakeTimers()
+    show(viewType, 7, 0)
+    const harness = mountToolbarHarness(create3dTab({ viewType, viewId: id, sliceLabel: '8 / 9', imageSrc: 'slice:slow-stack:f7' }))
+    harness.emitViewportWheel.mockImplementation(({ deltaY }) =>
+      applyLocalSliceOperation({ viewId: id, opType: 'scroll', delta: deltaY }))
+    harness.toolbar.applyTool(harness.toolbar.activeTools.value.find(tool => tool.key === 'play')!)
+    return harness
+  }
+
+  function multiPane(viewType: 'CompareStack' | 'Layout', sync = false) {
+    vi.useFakeTimers()
+    const post = vi.spyOn(api, 'post').mockImplementation(() => new Promise(() => {}))
+    const first = show('Stack', 1, 0, 'other')!
+    const active = show('PET', 3, 0)!
+    const tab = create3dTab({
+      viewType, viewId: '', sliceLabel: '',
+      ...(viewType === 'Layout' ? {
+        layoutSyncScroll: sync,
+        layoutSlots: [
+          { id: 'left', row: 0, column: 0, rowSpan: 1, columnSpan: 1, viewId: 'other', viewType: 'Stack', imageSrc: first.source, sliceLabel: '2 / 9' },
+          { id: 'right', row: 0, column: 1, rowSpan: 1, columnSpan: 1, viewId: id, viewType: 'PET', imageSrc: active.source, sliceLabel: '4 / 9' }
+        ]
+      } : {
+        compareSyncScroll: sync,
+        compareViewIds: { 'compare-a': 'other', 'compare-b': id },
+        compareImages: { 'compare-a': first.source, 'compare-b': active.source },
+        compareSliceLabels: { 'compare-a': '2 / 9', 'compare-b': '4 / 9' }
+      })
+    })
+    const harness = mountToolbarHarness(tab)
+    harness.activeViewportKey.value = viewType === 'Layout' ? 'right' : 'compare-b'
+    harness.emitViewportWheel.mockImplementation(({ deltaY }) => {
+      applyLocalSliceOperation({ viewId: id, opType: 'scroll', delta: deltaY })
+      if (sync && deltaY) applyLocalSliceOperation({ viewId: 'other', opType: 'scroll', delta: deltaY })
+    })
+    return { ...harness, post }
+  }
+
+  // Exercise the actual toolbar -> workspace -> linked queue routing. Substituting
+  // a second applyLocalSliceOperation here would hide peer-only retry bugs.
+  function linkedWorkspace(type: 'Layout' | 'CompareStack') {
+    const harness = multiPane(type, true)
+    vi.spyOn(viewerRuntime, 'getBackendStatus').mockResolvedValue({
+      ready: false, starting: false, error: null, origin: 'http://127.0.0.1:18081'
+    })
+    const root = mount(defineComponent({
+      setup() {
+        const workspace = useViewerWorkspace()
+        const tab = harness.activeTab.value!
+        workspace.viewerTabs.value = [tab]
+        workspace.activeTabKey.value = tab.key
+        harness.emitViewportWheel.mockImplementation(workspace.handleViewportWheel)
+        return () => h('div')
+      }
+    }))
+    return {
+      ...harness,
+      last: () => harness.toolbar.selectToolOption(harness.toolbar.activeTools.value.find(t => t.key === 'page')!, 'page:last'),
+      positions: () => ['other', id].map(viewId => getSliceViewport(viewId)?.requestedIndex),
+      dispose() { harness.wrapper.unmount(); root.unmount() }
+    }
+  }
+
+  it.each(['Layout', 'CompareStack'] as const)('routes a linked %s jump during a slow wheel step', type => {
+    const panel = linkedWorkspace(type)
+    try {
+      panel.emitViewportWheel({ viewportKey: panel.activeViewportKey.value, deltaY: -1, exact: true })
+      expect(panel.positions()).toEqual([0, 2])
+      panel.last()
+      expect(panel.positions()).toEqual([6, 8])
+    } finally { panel.dispose() }
+  })
+
+  it('retries just the failed side of a linked Compare jump to the last slice', async () => {
+    const panel = linkedWorkspace('CompareStack')
+    try {
+      panel.post.mockImplementationOnce(() => new Promise(() => {})).mockRejectedValueOnce(new Error('peer offline'))
+      panel.last()
+      show('PET', 8, 1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(panel.positions()).toEqual([1, 8])
+      panel.last()
+      expect(panel.post.mock.calls.map(([, body]) => body)).toEqual([
+        expect.objectContaining({ viewId: id, sliceIndex: 8 }),
+        expect.objectContaining({ viewId: 'other', sliceIndex: 6 }),
+        expect.objectContaining({ viewId: 'other', sliceIndex: 6 })
+      ])
+      expect(panel.positions()).toEqual([6, 8])
+    } finally { panel.dispose() }
+  })
+
+  it('holds linked playback after the fast side commits, then cancels only the pending side', async () => {
+    const panel = linkedWorkspace('Layout')
+    try {
+      panel.toolbar.applyTool(panel.toolbar.activeTools.value.find(t => t.key === 'play')!)
+      await vi.advanceTimersByTimeAsync(220)
+      expect(panel.positions()).toEqual([2, 4])
+      show('PET', 4, 1)
+      await vi.advanceTimersByTimeAsync(640)
+      expect(panel.positions()).toEqual([2, 4])
+      panel.toolbar.pausePlayback()
+      expect(panel.positions()).toEqual([1, 4])
+      expect(panel.post.mock.calls[1][2]?.signal?.aborted).toBe(true)
+    } finally { panel.dispose() }
+  })
+
+  it.each([
+    ['Layout', 'page:first', 2, 0],
+    ['Layout', 'page:last', -2, 8],
+    ['CompareStack', 'page:first', 2, 0],
+    ['CompareStack', 'page:last', -2, 8]
+  ] as const)('uses the active %s target for %s while a wheel step is pending', (type, option, wheel, index) => {
+    const h = multiPane(type)
+    try {
+      applyLocalSliceOperation({ viewId: id, opType: 'scroll', delta: wheel })
+      h.toolbar.selectToolOption(h.toolbar.activeTools.value.find(tool => tool.key === 'page')!, option)
+      expect(getSliceViewport(id)?.requestedIndex).toBe(index)
+      expect(getSliceViewport('other')?.requestedIndex).toBe(1)
+      if (type === 'CompareStack') expect(h.emitViewportWheel).toHaveBeenLastCalledWith(
+        expect.objectContaining({ viewportKey: 'compare-b', compareSlice: index + 1 }))
+    } finally { h.wrapper.unmount() }
+  })
+
+  it('allows retrying a linked Compare jump after only the other pane failed', () => {
+    const h = multiPane('CompareStack', true)
+    try {
+      applyLocalSliceOperation({ viewId: id, opType: 'scroll', delta: -3 })
+      show('PET', 0, 1)
+      h.toolbar.selectToolOption(h.toolbar.activeTools.value.find(tool => tool.key === 'page')!, 'page:first')
+      expect(h.emitViewportWheel).toHaveBeenLastCalledWith({ viewportKey: 'compare-b', deltaY: 0, exact: true, compareSlice: 1 })
+    } finally { h.wrapper.unmount() }
+  })
+
+  it('waits for and pauses numeric playback on the selected layout slot', async () => {
+    const h = multiPane('Layout')
+    try {
+      h.toolbar.applyTool(h.toolbar.activeTools.value.find(tool => tool.key === 'play')!)
+      await vi.advanceTimersByTimeAsync(850)
+      expect(getSliceViewport(id)?.requestedIndex).toBe(4)
+      expect(getSliceViewport('other')?.requestedIndex).toBe(1)
+      h.toolbar.pausePlayback()
+      expect(h.post.mock.calls[0][2]?.signal?.aborted).toBe(true)
+      expect(getSliceViewport(id)?.requestedIndex).toBe(3)
+    } finally { h.wrapper.unmount() }
+  })
+
+  it('keeps linked playback at the slowest slot and releases the outstanding step on pause', async () => {
+    const h = multiPane('Layout', true)
+    try {
+      h.toolbar.applyTool(h.toolbar.activeTools.value.find(tool => tool.key === 'play')!)
+      await vi.advanceTimersByTimeAsync(220)
+      show('PET', 4, 1)
+      await vi.advanceTimersByTimeAsync(630)
+      expect(getSliceViewport(id)?.requestedIndex).toBe(4)
+      expect(getSliceViewport('other')?.requestedIndex).toBe(2)
+      h.toolbar.pausePlayback()
+      expect(getSliceViewport('other')?.requestedIndex).toBe(1)
+      expect(h.post.mock.calls[1][2]?.signal?.aborted).toBe(true)
+    } finally { h.wrapper.unmount() }
+  })
+
+  it('stops linked playback without cancelling a manual move on a peer', async () => {
+    const h = multiPane('Layout', true)
+    try {
+      h.toolbar.applyTool(h.toolbar.activeTools.value.find(tool => tool.key === 'play')!)
+      await vi.advanceTimersByTimeAsync(240)
+      applyLocalSliceOperation({ viewId: 'other', opType: 'scroll', delta: 3 })
+      await vi.advanceTimersByTimeAsync(660)
+      expect(h.toolbar.isPlaying.value).toBe(false)
+      expect(getSliceViewport(id)?.requestedIndex).toBe(3)
+      expect(getSliceViewport('other')?.requestedIndex).toBe(5)
+    } finally { h.wrapper.unmount() }
+    expect(h.post.mock.calls.at(-1)?.[2]?.signal?.aborted).toBe(false)
+  })
+
+  it('does not start a numeric playback step on a newly selected slot', async () => {
+    const h = multiPane('Layout')
+    try {
+      h.toolbar.applyTool(h.toolbar.activeTools.value.find(tool => tool.key === 'play')!)
+      h.activeViewportKey.value = 'left'
+      await vi.advanceTimersByTimeAsync(240)
+      expect(h.emitViewportWheel).not.toHaveBeenCalled()
+      expect(h.toolbar.isPlaying.value).toBe(false)
+    } finally { h.wrapper.unmount() }
+  })
+
+  afterEach(() => {
+    clearSliceViewports()
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it.each(['Stack', 'PET'] as const)('waits for each %s frame and wraps only after reaching the end', async type => {
+    const post = vi.spyOn(api, 'post').mockImplementation(() => new Promise(() => {}))
+    const harness = start(type)
+    try {
+      await vi.advanceTimersByTimeAsync(650)
+      expect(harness.emitViewportWheel).toHaveBeenCalledOnce()
+      expect(post).toHaveBeenCalledOnce()
+      show(type, 8, 1)
+      harness.activeTab.value = { ...harness.activeTab.value!, sliceLabel: '9 / 9', imageSrc: 'slice:slow-stack:f8' }
+      await vi.advanceTimersByTimeAsync(200)
+      expect(harness.emitViewportWheel).toHaveBeenLastCalledWith({ viewportKey: 'single', deltaY: -8, exact: true })
+      expect(getSliceViewport(id)?.requestedIndex).toBe(0)
+      harness.toolbar.pausePlayback()
+      expect(post.mock.calls[1][2]?.signal?.aborted).toBe(true)
+      expect(show(type, 0, 2)).toBeNull() // late frame after pause
+      expect(getSliceViewport(id)?.requestedIndex).toBe(8)
+      expect(prepareSliceOperation({ viewId: id, opType: 'annotation' })?.numericSliceContext?.sliceIndex).toBe(8)
+      await vi.advanceTimersByTimeAsync(800)
+      expect(post).toHaveBeenCalledTimes(2)
+      harness.toolbar.pausePlayback()
+      await vi.advanceTimersByTimeAsync(220)
+      expect(post).toHaveBeenCalledTimes(3)
+    } finally { harness.wrapper.unmount() }
+    expect(post.mock.calls[2][2]?.signal?.aborted).toBe(true)
+    expect(show(type, 0, 3)).toBeNull() // late frame after unmount
+    expect(getSliceViewport(id)?.frame.header.frameId).toBe('f8')
+  })
+
+  it.each([
+    ['page:first', 1, -8, 0],
+    ['page:last', -1, 2, 8],
+    ['page:previous10', 1, -10, 0],
+    ['page:next10', -1, 10, 8]
+  ] as const)('resolves %s while a wheel request is pending', (option, wheel, deltaY, index) => {
+    vi.spyOn(api, 'post').mockImplementation(() => new Promise(() => {}))
+    const harness = start()
+    try {
+      harness.toolbar.endPlayback()
+      applyLocalSliceOperation({ viewId: id, opType: 'scroll', delta: wheel })
+      const page = harness.toolbar.activeTools.value.find(tool => tool.key === 'page')!
+      harness.toolbar.selectToolOption(page, option)
+      expect(harness.emitViewportWheel).toHaveBeenLastCalledWith({ viewportKey: 'single', deltaY, exact: true })
+      expect(getSliceViewport(id)?.requestedIndex).toBe(index)
+    } finally { harness.wrapper.unmount() }
+  })
+
+  it('stops instead of repeatedly retrying a failed automatic step', async () => {
+    const post = vi.spyOn(api, 'post').mockRejectedValue(new Error('offline'))
+    const harness = start()
+    try {
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(post).toHaveBeenCalledOnce()
+      expect(harness.toolbar.isPlaying.value).toBe(false)
+      expect(getSliceViewport(id)?.requestedIndex).toBe(7)
+    } finally { harness.wrapper.unmount() }
+  })
+
+  it('yields to a manual jump without aborting it on a later tick or unmount', async () => {
+    const post = vi.spyOn(api, 'post').mockImplementation(() => new Promise(() => {}))
+    const harness = start()
+    try {
+      await vi.advanceTimersByTimeAsync(260)
+      applyLocalSliceOperation({ viewId: id, opType: 'scroll', delta: -3 })
+      await vi.advanceTimersByTimeAsync(650)
+      expect(harness.toolbar.isPlaying.value).toBe(false)
+      expect(getSliceViewport(id)?.requestedIndex).toBe(5)
+      expect(post).toHaveBeenCalledTimes(2)
+    } finally { harness.wrapper.unmount() }
+    expect(post.mock.calls[1][2]?.signal?.aborted).toBe(false)
   })
 })

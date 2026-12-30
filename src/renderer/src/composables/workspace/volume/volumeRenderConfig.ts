@@ -601,7 +601,8 @@ export function normalizeVolumeRenderConfig(
   const record = value as Record<string, unknown>
   const preset = normalizeVolumePresetKey(typeof record.preset === 'string' ? record.preset : fallback.preset)
   const presetFallback = createDefaultVolumeRenderConfig(preset)
-  const blendMode = record.blendMode === 'mip' ? 'mip' : presetFallback.blendMode
+  const blendMode = record.blendMode === 'mip' || record.blendMode === 'composite'
+    ? record.blendMode : presetFallback.blendMode
   const incomingLayers = Array.isArray(record.layers) ? record.layers : []
   const lightingRecord =
     record.lighting && typeof record.lighting === 'object' ? (record.lighting as Record<string, unknown>) : null

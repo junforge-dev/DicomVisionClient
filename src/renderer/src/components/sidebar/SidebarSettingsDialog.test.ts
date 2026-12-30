@@ -356,3 +356,63 @@ describe('SidebarSettingsDialog measurement and annotation settings', () => {
     } finally { wrapper.unmount() }
   })
 })
+
+it('saves positive fractional window widths and signed levels but leaves invalid drafts out of settings', async () => {
+  const prefs = useUiPreferences()
+  prefs.setLocale('en-US')
+  const wrapper = mount(SidebarSettingsDialog, {
+    props: { isOpen: true, initialSection: 'windowPresets' }, global: { stubs: { Teleport: true } }
+  })
+  const original = prefs.customWindowPresets.value.slice()
+  try {
+    await nextTick()
+    const fields = () => wrapper.findAll<HTMLInputElement>('input[type="number"]')
+    const add = () => wrapper.findAll<HTMLButtonElement>('button').find(button => button.text() === 'Add Template')!
+    for (const [width, level] of [['0', '1'], ['-10', '2'], ['', '2'], ['1', '']]) {
+      await fields()[0].setValue(width)
+      await fields()[1].setValue(level)
+      expect(add().element.disabled).toBe(true)
+      await add().trigger('click')
+      expect(prefs.customWindowPresets.value).toEqual(original)
+    }
+    await fields()[0].setValue('0.125')
+    await fields()[1].setValue('-2.5')
+    expect(fields().every(input => input.element.checkValidity())).toBe(true)
+    expect(add().element.disabled).toBe(false)
+    await add().trigger('click')
+    expect(prefs.customWindowPresets.value.at(-1)).toMatchObject({ ww: 0.125, wl: -2.5 })
+  } finally {
+    wrapper.unmount()
+    for (const item of prefs.customWindowPresets.value) {
+      if (!original.some(previous => previous.id === item.id)) prefs.removeCustomWindowPreset(item.id)
+    }
+  }
+})
+
+it.each(['windowPresets', 'hangingProtocol'] as const)('confirms before resetting %s and preserves the other section', async section => {
+  const prefs = useUiPreferences()
+  prefs.setLocale('en-US')
+  const preset = prefs.addCustomWindowPreset({ zhName: '自定义', enName: 'Custom', ww: 200, wl: 10 })
+  prefs.setHangingProtocolRules([{ id: 'test', name: 'Example', modality: 'CT', enabled: true, seriesDescriptionKeyword: '', rows: 1, columns: 2 }])
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  const wrapper = mount(SidebarSettingsDialog, {
+    props: { isOpen: true, initialSection: section }, global: { stubs: { Teleport: true } }
+  })
+  try {
+    const reset = wrapper.get('.settings-section-header button')
+    await reset.trigger('click')
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(section === 'windowPresets' ? 'window preset' : 'hanging protocol'))
+    expect(prefs.selectedWindowPresetId.value).toBe(preset)
+    expect(prefs.customWindowPresets.value).toHaveLength(1)
+    expect(prefs.hangingProtocolRules.value).toHaveLength(1)
+    confirm.mockReturnValue(true)
+    await reset.trigger('click')
+    expect(prefs.customWindowPresets.value).toHaveLength(section === 'windowPresets' ? 0 : 1)
+    expect(prefs.hangingProtocolRules.value).toHaveLength(section === 'hangingProtocol' ? 0 : 1)
+  } finally {
+    wrapper.unmount()
+    confirm.mockRestore()
+    prefs.removeCustomWindowPresets([preset])
+    prefs.setHangingProtocolRules([])
+  }
+})

@@ -2,14 +2,49 @@
 import { computed, onBeforeUnmount, shallowRef, watch, type CSSProperties } from 'vue'
 import { moveStackMeasurementLabel } from '../../../rendering/slice/runtime'
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
+import type { OverlayImageFrame, OverlayRectBounds } from './overlayGeometry'
+import { roiLabelPosition } from './roiLabelPosition'
 
 const props = defineProps<{
   viewId?: string
   measurementId: string | null
   token?: string
   placement: CSSProperties | null
-  frame: { left: number; top: number; width: number; height: number }
+  frame: OverlayImageFrame
+  labelGuides?: readonly OverlayRectBounds[]
+  automaticRoi?: OverlayRectBounds | null
+  viewportSize?: { width: number; height: number }
 }>()
+
+// Follow actual text, font and column changes without measuring on pointer moves.
+const card = shallowRef<HTMLElement>()
+const size = shallowRef<{ width: number; height: number }>()
+// Watch the node's identity only. A new projection must not reset its known size.
+watch(() => props.automaticRoi ? card.value : undefined, (node, _, onCleanup) => {
+  size.value = undefined
+  if (!node || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(([entry]) => {
+    const box = entry.borderBoxSize?.[0]
+    const width = box?.inlineSize ?? node.offsetWidth
+    const height = box?.blockSize ?? node.offsetHeight
+    if (width && height) size.value = { width, height }
+  })
+  observer.observe(node, { box: 'border-box' })
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
+const automaticPlacement = computed(() => {
+  if (!props.automaticRoi || !size.value) return
+  // A remote bitmap can be letterboxed until its resized frame arrives. Use
+  // the surrounding space too. Draggable labels stay in their anchor frame.
+  const viewport = props.viewportSize
+  const area = !movable.value && viewport?.width && viewport.height
+    ? { left: 0, top: 0, width: viewport.width, height: viewport.height }
+    : props.frame
+  const point = roiLabelPosition(area, props.automaticRoi, size.value, props.labelGuides)
+  return { left: point.x + 'px', top: point.y + 'px', translate: 'none' }
+})
+
 const movable = computed(() => Boolean(props.viewId && props.measurementId && props.token && props.placement))
 const preferences = useUiPreferences()
 const linked = computed(() => preferences.linkMeasurementLabelToShape?.value === true)
@@ -99,10 +134,11 @@ function cancel(e: PointerEvent) {
 
 <template>
   <div
+    ref="card"
     :data-measurement-label="movable ? measurementId : undefined"
     :data-label-frame-token="movable ? token : undefined"
     :class="movable ? 'pointer-events-auto touch-none select-none cursor-grab active:cursor-grabbing' : 'pointer-events-none'"
-    :style="[placement, preview]"
+    :style="[placement, automaticPlacement, preview]"
     @pointerdown="down" @pointermove="update" @pointerup="finish"
     @pointercancel="cancel" @lostpointercapture="cancel" @click.stop @dblclick.stop
   ><slot /></div>

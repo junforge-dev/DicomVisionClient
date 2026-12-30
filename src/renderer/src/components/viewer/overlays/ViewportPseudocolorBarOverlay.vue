@@ -2,11 +2,14 @@
 import { computed } from 'vue'
 import { getVerticalPseudocolorGradient } from '../../../constants/pseudocolor'
 import type { WindowLevelInfo } from '../../../types/viewer'
+import { formatWindowBounds } from '../../../utils/windowValue'
 
 const props = withDefaults(
   defineProps<{
     stageHeight: number
     stageWidth: number
+    scalePosition?: { top: number; left: number } | null
+    leftOrientation?: string | null
     pseudocolorPreset?: string | null
     windowInfo?: WindowLevelInfo | null
     lightSurface?: boolean
@@ -58,10 +61,21 @@ const metrics = computed(() => {
   const topSafeInset = Math.round(clamp(roundedStageHeight * 0.3, 78, 250))
   const bottomSafeInset = Math.round(clamp(roundedStageHeight * 0.22, 70, 190))
   const availableHeight = Math.max(72, roundedStageHeight - topSafeInset - bottomSafeInset)
-  const barHeight = Math.round(clamp(availableHeight * 0.9, 72, 360))
-  const top = Math.round(topSafeInset + Math.max(0, (availableHeight - barHeight) / 2))
-  const left = Math.round(clamp(roundedStageWidth * 0.035, 14, 28))
+  const normalHeight = Math.round(clamp(availableHeight * 0.9, 72, 360))
+  const normalTop = Math.round(topSafeInset + Math.max(0, (availableHeight - normalHeight) / 2))
+  // Keep the calibrated ruler fixed. Reserve the same label space while
+  // dragging a window, even when the sign or number of digits changes.
+  const ruler = props.scalePosition
+  const bottom = ruler && ruler.left < 120
+    ? Math.min(normalTop + normalHeight, ruler.top - 11)
+    : normalTop + normalHeight
+  const top = Math.min(normalTop, Math.max(68, bottom - 56))
+  const barHeight = bottom - top
+  if (barHeight < 28) return null
   const barWidth = roundedStageWidth < 420 ? 6 : 8
+  // The left direction marker starts at 14px. Keep both widths outside
+  // its text, with a gap even on a 320px phone.
+  const left = 12 - barWidth
   const labelOffset = barWidth + 6
   const labelColor = props.lightSurface ? '#132033' : '#f8fafc'
   const textShadow = props.lightSurface
@@ -72,25 +86,33 @@ const metrics = computed(() => {
   const hasWindowInfo = typeof ww === 'number' && Number.isFinite(ww) && ww > 0 && typeof wl === 'number' && Number.isFinite(wl)
   const topValue = hasWindowInfo ? wl + ww / 2 : null
   const bottomValue = hasWindowInfo ? wl - ww / 2 : null
+  const [bottomLabel, topLabel] = bottomValue == null || topValue == null
+    ? ['', '']
+    : formatWindowBounds(bottomValue, topValue, (value) => formatWindowValue(value, props.valueDecimalPlaces))
   const labelStyle = {
     left: `${labelOffset}px`,
     color: labelColor,
     textShadow
   }
 
+  // Direction labels are centred on the left edge. In a short pane the
+  // endpoint can land on the very same row as the patient direction.
+  const direction = props.leftOrientation
+  const shift = direction && Math.abs(bottom - roundedStageHeight / 2) < 20
+    ? 18 * direction.length : 0
   return {
     barStyle: {
       width: `${barWidth}px`,
       height: `${barHeight}px`,
       '--viewport-pseudocolor-gradient': getVerticalPseudocolorGradient(props.pseudocolorPreset)
     },
-    bottomLabel: bottomValue == null ? '' : formatWindowValue(bottomValue, props.valueDecimalPlaces),
-    bottomLabelStyle: labelStyle,
+    bottomLabel,
+    bottomLabelStyle: shift ? { ...labelStyle, left: `${labelOffset + shift}px` } : labelStyle,
     containerStyle: {
       left: `${left}px`,
       top: `${top}px`
     },
-    topLabel: topValue == null ? '' : formatWindowValue(topValue, props.valueDecimalPlaces),
+    topLabel,
     topLabelStyle: labelStyle
   }
 })

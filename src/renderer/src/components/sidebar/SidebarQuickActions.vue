@@ -4,6 +4,7 @@ import { VBtn, VCard, VMenu } from 'vuetify/components'
 import type { FolderSeriesItem, ViewType } from '../../types/viewer'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
 import {
+  getFourDSourceConflictMessage,
   isPetSeries,
   isPrimaryTwoDimensionalViewSupported,
   isSeriesViewSupported,
@@ -123,9 +124,10 @@ const quickViewActions = computed<QuickViewAction[]>(() => [
   },
   {
     label: '4D',
-    title: isPetSeries(props.selectedSeries)
-      ? (isZh.value ? 'PET 动态分析暂未支持' : 'Dynamic PET analysis is not supported yet')
-      : '4D',
+    title: getFourDSourceConflictMessage(props.selectedSeries, isZh.value, props.viewerPlatform === 'web') ??
+      (isPetSeries(props.selectedSeries)
+        ? (isZh.value ? 'PET 动态分析暂未支持' : 'Dynamic PET analysis is not supported yet')
+        : '4D'),
     viewType: '4D',
     disabled: !props.hasSelectedSeries
   },

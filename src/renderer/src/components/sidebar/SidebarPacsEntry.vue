@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { VBtn, VCard } from 'vuetify/components'
 import AppIcon from '../AppIcon.vue'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
+import { pacsProfileEndpoint } from '../../composables/pacs/pacsProfileUtils'
 import type { PacsPreference } from '../../composables/ui/useUiPreferences'
 
 const props = defineProps<{
@@ -31,7 +32,7 @@ const activeProfile = computed(() => (
       </span>
       <div class="min-w-0 flex-1">
         <div class="text-sm font-semibold text-[var(--theme-text-primary)]">{{ isZh ? 'PACS 浏览器' : 'PACS Browser' }}</div>
-        <div class="mt-0.5 truncate text-xs text-[var(--theme-text-secondary)]" :title="activeProfile ? `${activeProfile.name} · ${activeProfile.baseUrl}` : ''">
+        <div class="mt-0.5 truncate text-xs text-[var(--theme-text-secondary)]" :title="activeProfile ? `${activeProfile.name} · ${pacsProfileEndpoint(activeProfile)}` : ''">
           {{ activeProfile ? activeProfile.name : (isZh ? '未启用配置' : 'No active profile') }}
         </div>
       </div>

@@ -166,6 +166,131 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+const dataVersion = 'volume::' + 'a'.repeat(64)
+const alternateVersion = 'volume::' + 'b'.repeat(64)
+
+function useReceipts(fault?: 'version' | 'ordinal' | 'missing' | 'corner') {
+  const respond = fetchMock.getMockImplementation() as (url: string) => Promise<Response>
+  fetchMock.mockImplementation(async (url: string) => {
+    let response = await respond(url)
+    const index = new URL(url).searchParams.get('sliceIndex')!
+    const corner = url.includes('/corner-info?')
+    if (corner) {
+      const body = await response.json()
+      body.cornerInfo.tags.patientName = ['SYNTHETIC HEADER']
+      response = Response.json(body)
+    }
+    const rejected = !corner && index === '2'
+    if (rejected && fault === 'missing') return response
+    response.headers.set('X-DicomVision-Data-Version',
+      ((fault === 'version' && rejected) || (fault === 'corner' && corner)) ? alternateVersion : dataVersion)
+    response.headers.set('X-DicomVision-Slice-Index', fault === 'ordinal' && rejected ? '1' : index)
+    return response
+  })
+}
+
+async function loadImage(tile: Element) {
+  await vi.waitFor(() => expect(tile.querySelector('img')).not.toBeNull())
+  const image = tile.querySelector('img')!
+  Object.defineProperty(image, 'naturalWidth', { value: 256 })
+  image.dispatchEvent(new Event('load'))
+  await vi.waitFor(() => expect(tile.querySelector('button.montage-view__star:enabled')).not.toBeNull())
+}
+
+describe('montage source', () => {
+  it('clears the old pixels when a toolbar change reveals a replacement source', async () => {
+    useReceipts()
+    const props = { montageDataVersion: dataVersion }
+    const wrapper = mountMontage('stack:window', props)
+    try {
+      const tile = wrapper.get('[data-slice-index="2"]')
+      await loadImage(tile.element)
+      useReceipts('version')
+      await wrapper.setProps({ activeTab: createTab({ ...props, montageDisplayRevision: 2 }) })
+      await vi.waitFor(() => expect(tile.find('.montage-view__error').exists()).toBe(true))
+      expect(wrapper.findAll('img')).toHaveLength(0)
+      await tile.trigger('dblclick')
+      expect(wrapper.emitted('openSlice')).toBeUndefined()
+    } finally { wrapper.unmount() }
+  })
+
+  it('drops a bound header and loaded image even when only dataVersion changes', async () => {
+    useReceipts()
+    const wrapper = mountMontage('stack:window', { montageDataVersion: dataVersion })
+    try {
+      const tile = wrapper.get('[data-slice-index="2"]')
+      await loadImage(tile.element)
+      const image = tile.get('img')
+      await wrapper.setProps({ activeTab: createTab({ montageDataVersion: alternateVersion }) })
+      await image.trigger('load')
+      await vi.waitFor(() => expect(tile.find('.montage-view__error').exists()).toBe(true))
+      expect(wrapper.findAll('img')).toHaveLength(0)
+      expect(wrapper.text()).not.toContain('SYNTHETIC HEADER')
+      expect(wrapper.text()).not.toContain('TEST PATIENT')
+      expect(tile.get('button.montage-view__star').attributes('disabled')).toBeDefined()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['version', 'ordinal', 'missing'] as const)('rejects a %s mismatch before committing a visible batch', async fault => {
+    useReceipts(fault)
+    const wrapper = mountMontage('stack:window', { montageDataVersion: dataVersion })
+    try {
+      const tile = wrapper.get('[data-slice-index="2"]')
+      await vi.waitFor(() => expect(getTileRequests().length).toBeGreaterThan(2))
+      await vi.waitFor(() => expect(tile.find('.montage-view__error').exists()).toBe(true))
+      expect(wrapper.findAll('img')).toHaveLength(0)
+      expect(tile.get('button.montage-view__star').attributes('disabled')).toBeDefined()
+      await tile.trigger('keydown', { key: 'Enter' })
+      expect(wrapper.emitted('openSlice')).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([true, false])('shows only the matching corner source (current=%s)', async current => {
+    useReceipts(current ? undefined : 'corner')
+    const wrapper = mountMontage('stack:window', { montageDataVersion: dataVersion })
+    try {
+      await vi.waitFor(() => expect(getCornerInfoRequests()).toHaveLength(1))
+      await vi.waitFor(() => expect(wrapper.findAll('img').length).toBeGreaterThan(0))
+      expect(wrapper.text().includes('SYNTHETIC HEADER')).toBe(current)
+    } finally { wrapper.unmount() }
+  })
+
+  it('requires a matching loaded image before marking or opening a slice', async () => {
+    useReceipts()
+    const wrapper = mountMontage('stack:window', { montageDataVersion: dataVersion })
+    try {
+      const tile = wrapper.get('[data-slice-index="2"]')
+      const button = () => tile.get('button.montage-view__star')
+      expect(button().attributes('disabled')).toBeDefined()
+      await vi.waitFor(() => expect(tile.find('img').exists()).toBe(true))
+      expect(button().attributes('disabled')).toBeDefined()
+      await tile.trigger('dblclick')
+      expect(wrapper.emitted('openSlice')).toBeUndefined()
+      await loadImage(tile.element)
+      await button().trigger('click')
+      expect(wrapper.emitted('toggleSliceStar')).toEqual([[{ sliceIndex: 2, seriesId: 'series-1', dataVersion }]])
+      await tile.trigger('keydown', { key: 'Enter' })
+      expect(wrapper.emitted('openSlice')).toEqual([[{ sliceIndex: 2, seriesId: 'series-1', dataVersion }]])
+      await tile.get('img').trigger('error')
+      expect(button().attributes('disabled')).toBeDefined()
+      await tile.trigger('keydown', { key: 'Enter' })
+      expect(wrapper.emitted('openSlice')).toHaveLength(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it('leaves old unversioned tiles readable without offering to bind a mark', async () => {
+    const wrapper = mountMontage()
+    try {
+      const tile = wrapper.get('[data-slice-index="0"]')
+      await vi.waitFor(() => expect(tile.find('img').exists()).toBe(true))
+      await tile.get('img').trigger('load')
+      expect(tile.get('button.montage-view__star').attributes('disabled')).toBeDefined()
+    } finally { wrapper.unmount() }
+  })
+})
+
 describe('MontageView', () => {
   it('loads only the initial visible rows and includes the shared display state', async () => {
     const wrapper = mountMontage()
@@ -310,21 +435,23 @@ describe('MontageView', () => {
   })
 
   it('switches columns, selects slices, and opens the exact slice', async () => {
-    const wrapper = mountMontage()
+    useReceipts()
+    const wrapper = mountMontage('stack:window', { montageDataVersion: dataVersion })
     const columnButton = wrapper.findAll('.montage-view__column-button').find((button) => button.text() === '6')
     const tile = wrapper.find('[data-slice-index="3"]')
 
     await columnButton?.trigger('click')
     expect(wrapper.find('.montage-view__grid').attributes('style')).toContain('repeat(6')
 
+    await loadImage(tile.element)
     await tile.trigger('click')
     expect(tile.classes()).toContain('montage-view__tile--selected')
 
     await tile.trigger('dblclick')
-    expect(wrapper.emitted('openSlice')?.at(-1)).toEqual([{ seriesId: 'series-1', sliceIndex: 3 }])
+    expect(wrapper.emitted('openSlice')?.at(-1)).toEqual([{ seriesId: 'series-1', sliceIndex: 3, dataVersion }])
 
     await tile.trigger('keydown', { key: 'Enter' })
-    expect(wrapper.emitted('openSlice')?.at(-1)).toEqual([{ seriesId: 'series-1', sliceIndex: 3 }])
+    expect(wrapper.emitted('openSlice')?.at(-1)).toEqual([{ seriesId: 'series-1', sliceIndex: 3, dataVersion }])
   })
 
   it('retries one failed tile without affecting other tiles', async () => {
@@ -813,7 +940,8 @@ describe('MontageView', () => {
   })
 
   it('captures montage pointer interactions on press while still permitting slice double-click', async () => {
-    const wrapper = mountMontage('stack:zoom')
+    useReceipts()
+    const wrapper = mountMontage('stack:zoom', { montageDataVersion: dataVersion })
     const scroller = wrapper.find('.montage-view__scroller').element as HTMLElement
     const setPointerCapture = vi.fn()
     Object.assign(scroller, {
@@ -822,6 +950,7 @@ describe('MontageView', () => {
       releasePointerCapture: vi.fn()
     })
     const tile = wrapper.find('[data-slice-index="4"]')
+    await loadImage(tile.element)
 
     dispatchPointer(tile.element, 'pointerdown', {
       isPrimary: true,
@@ -842,12 +971,14 @@ describe('MontageView', () => {
     await tile.trigger('dblclick')
     expect(wrapper.emitted('openSlice')?.at(-1)).toEqual([{
       seriesId: 'series-1',
-      sliceIndex: 4
+      sliceIndex: 4,
+      dataVersion
     }])
   })
 
   it('persists column and selection state, supports keyboard navigation, and toggles key slices', async () => {
-    const wrapper = mountMontage()
+    useReceipts()
+    const wrapper = mountMontage('stack:window', { montageDataVersion: dataVersion })
     const sixColumns = wrapper.findAll('.montage-view__column-button').find((button) => button.text() === '6')
 
     await sixColumns?.trigger('click')
@@ -862,8 +993,9 @@ describe('MontageView', () => {
       selectedSliceIndex: 1
     }])
 
+    await loadImage(wrapper.get('[data-slice-index="2"]').element)
     await wrapper.find('[data-slice-index="2"] .montage-view__star').trigger('click')
-    expect(wrapper.emitted('toggleSliceStar')?.at(-1)).toEqual([{ sliceIndex: 2 }])
+    expect(wrapper.emitted('toggleSliceStar')?.at(-1)).toEqual([{ sliceIndex: 2, seriesId: 'series-1', dataVersion }])
 
     await wrapper.setProps({ starredSliceIndexes: [2] })
     expect(wrapper.find('[data-slice-index="2"] .montage-view__star').classes()).toContain('montage-view__star--active')

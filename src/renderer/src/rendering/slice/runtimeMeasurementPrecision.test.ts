@@ -3,6 +3,7 @@ import { useUiPreferences } from '../../composables/ui/useUiPreferences'
 import { api } from '../../services/api'
 import { measurementCsv } from './measurementCsv'
 import { measurementSeriesKey } from './measurementStorage'
+import * as sampling from './measurementMetrics'
 import { measureNumericSlice, type NumericMeasurementInput, type NumericMeasurementMetrics } from './measurementMetrics'
 import { numericExportMeasurements, onLocalMeasurementDraft, offLocalMeasurementDraft } from './measurements'
 import { acceptSlice, applyLocalSliceOperation, clearSliceViewports, clearStackWorkspaceMeasurementDraft,
@@ -24,13 +25,20 @@ function draw(actionType:'end'|'move',tool:'rect'|'line'='rect') {
 }
 function workers() {
   const jobs:{id:number;input:NumericMeasurementInput}[]=[]
+  const terminate = vi.fn()
   let finish!:(msg:{data:{id:number;metrics:NumericMeasurementMetrics}})=>void
+  let fail!: (event: Event) => void
   vi.stubGlobal('Worker',class{
     set onmessage(cb:typeof finish){finish=cb}
+    set onerror(cb: typeof fail) { fail = cb }
     postMessage(job:typeof jobs[number]){jobs.push(job)}
-    terminate(){}
+    terminate = terminate
   })
-  return {jobs,complete(i:number){finish({data:{id:jobs[i].id,metrics:measureNumericSlice(jobs[i].input)}})}}
+  return {
+    jobs, terminate,
+    complete(i: number, source = i) { finish({ data: { id: jobs[i].id, metrics: measureNumericSlice(jobs[source].input) } }) },
+    fail() { fail(new Event('error')) }
+  }
 }
 afterEach(()=>{clearSliceViewports();vi.restoreAllMocks();vi.unstubAllGlobals();pref.value='auto';localStorage.clear()})
 
@@ -226,4 +234,217 @@ it('keeps a 0.004 SUVbw ROI in the quantitative CSV at every display precision',
   }
   pref.value='auto'
   expect(labels()).toEqual(autoLabels)
+})
+
+it('publishes a stalled ROI only after the PNG snapshot, ignoring late callbacks',async()=>{
+  const old=workers(),view=open()
+  draw('end')
+  const labels=()=>slicePresentation(view).measurements![0].labelLines
+  expect(labels()).toEqual([])
+  const [expected]=numericExportMeasurements(view)
+  await Promise.resolve()
+  expect(labels()).toEqual([])
+  const before=numericExportMeasurements(view,{settlePendingRois:true})
+  expect(before).toEqual([expected])
+  expect(labels()).toEqual([])
+  await Promise.resolve()
+  expect(labels()).toEqual(expected.labelLines)
+  expect(old.terminate).toHaveBeenCalledOnce()
+  // A replacement worker can immediately process new measurements.
+  const fresh=workers()
+  draw('end')
+  old.complete(0)
+  old.fail()
+  expect(labels()).toEqual([])
+  fresh.complete(0)
+  expect(labels()).toEqual(expected.labelLines)
+})
+
+it('settles only the exported plane when another ROI on the same series is still pending',async()=>{
+  const {terminate,complete}=workers()
+  const first=open()
+  draw('end')
+  const peer=open('peer',1,17)
+  const labels=(view:typeof first)=>slicePresentation(view).measurements![0].labelLines
+  expect(labels(peer)).toEqual([])
+  numericExportMeasurements(peer,{settlePendingRois:true})
+  await Promise.resolve()
+  expect(labels(peer)).toContain('Mean 17 HU')
+  expect(labels(first)).toEqual([])
+  expect(terminate).not.toHaveBeenCalled()
+  complete(1,0)
+  expect(labels(peer)).toContain('Mean 17 HU')
+  complete(0)
+  expect(labels(first)).toContain('Mean 2.13 HU')
+})
+
+it.each(['replaced','reopened','deleted','worker first'])('drops a queued PNG recovery after %s',async reason=>{
+  const old=workers()
+  let view=open()
+  draw('end')
+  const notify=vi.fn()
+  onLocalMeasurementDraft(notify)
+  try {
+    const labels=()=>slicePresentation(view).measurements?.[0]?.labelLines
+    numericExportMeasurements(view,{settlePendingRois:true})
+    if(reason==='replaced') draw('end')
+    if(reason==='reopened') {
+      releaseSliceViewport('v')
+      workers()
+      view=open('v',0,54)
+    }
+    if(reason==='deleted') applyLocalSliceOperation({viewId:'v',opType:'measurement',actionType:'delete',measurementId:'m'})
+    if(reason==='worker first') old.complete(0)
+    const before=labels()
+    notify.mockClear()
+    await Promise.resolve()
+    expect(labels()).toEqual(before)
+    expect(notify).not.toHaveBeenCalled()
+    if(reason==='worker first') expect(old.terminate).not.toHaveBeenCalled()
+    else expect(labels() ?? []).toEqual([])
+  } finally { offLocalMeasurementDraft(notify) }
+})
+
+it('retires a closed view’s stalled worker and rejects stale callbacks after the same id reopens', () => {
+  const old = workers()
+  open()
+  draw('end')
+  releaseSliceViewport('v')
+  expect(old.terminate).toHaveBeenCalledOnce()
+  const current = workers()
+  const next = open('v', 1, 17)
+  const labels = () => slicePresentation(next).measurements![0].labelLines
+  expect(labels()).toEqual([])
+  expect(current.jobs).toHaveLength(1)
+  old.complete(0)
+  old.fail()
+  expect(labels()).toEqual([])
+  current.complete(0)
+  expect(labels()).toContain('Mean 17 HU')
+})
+
+it('discards an unshared pending plane without interrupting another view or poisoning a cached revisit', () => {
+  const { jobs, terminate, complete, fail } = workers()
+  const first = open()
+  draw('end')
+  const peer = open('peer', 1, 17)
+  expect(slicePresentation(peer).measurements![0].labelLines).toEqual([])
+  releaseSliceViewport('v')
+  expect(terminate).not.toHaveBeenCalled()
+  complete(0)
+  complete(1)
+  expect(slicePresentation(peer).measurements![0].labelLines).toContain('Mean 17 HU')
+  applyLocalSliceOperation({viewId:'peer',opType:'scroll',delta:-1})
+  const revisited = getSliceViewport('peer')!
+  expect(revisited.frame.layers).toBe(first.frame.layers)
+  expect(slicePresentation(revisited).measurements![0].labelLines).toEqual([])
+  expect(jobs).toHaveLength(3)
+  fail()
+  expect(slicePresentation(revisited).measurements![0].labelLines).toContain('Mean 2.13 HU')
+})
+
+it('recomputes only the current geometry on fallback after successive edits', () => {
+  const { jobs, terminate, fail } = workers()
+  const view = open()
+  draw('move')
+  draw('move')
+  draw('end')
+  draw('move')
+  draw('end')
+  expect(terminate).not.toHaveBeenCalled()
+  const calculate = vi.spyOn(sampling, 'measureNumericSlice')
+  fail()
+  expect(calculate).toHaveBeenCalledTimes(1)
+  expect(calculate.mock.calls[0][0]).toBe(jobs.at(-1)!.input)
+  expect(slicePresentation(view).measurements![0].labelLines).toContain('Mean 2.13 HU')
+})
+
+it.each(['cancel', 'reset', 'delete'] as const)('releases a sole pending measurement on %s', action => {
+  const { terminate, complete } = workers()
+  const view = open()
+  draw(action === 'cancel' ? 'move' : 'end')
+  if (action === 'cancel') clearStackWorkspaceMeasurementDraft('v')
+  if (action === 'reset') applyLocalSliceOperation({viewId:'v', opType:'reset', subOpType:'measurements'})
+  if (action === 'delete') applyLocalSliceOperation({viewId:'v', opType:'measurement', actionType:'delete', measurementId:'m'})
+  expect(terminate).toHaveBeenCalledOnce()
+  complete(0)
+  expect(slicePresentation(view).measurements).toEqual([])
+})
+
+it('consumes each sample once when a worker replies before failing with another plane queued', () => {
+  const { jobs, complete, fail } = workers()
+  const first = open('v', 0, 11)
+  draw('end')
+  const second = open('peer', 1, 22)
+  const labels = (view: typeof first) => slicePresentation(view).measurements![0].labelLines
+  expect(labels(second)).toEqual([])
+  expect(jobs).toHaveLength(2)
+  complete(0)
+  expect(labels(first)).toContain('Mean 11 HU')
+  complete(0, 1) // duplicate reply for the completed job
+  fail()
+  complete(1, 0) // late reply after the second job finished locally
+  expect(labels(first)).toContain('Mean 11 HU')
+  expect(labels(second)).toContain('Mean 22 HU')
+  expect(jobs).toHaveLength(2)
+})
+
+it.each(['error', 'messageerror'] as const)('recovers in-flight ROI samples locally after a worker %s without reviving drafts or old planes', failure => {
+  const sent: { id: number; input: NumericMeasurementInput }[] = []
+  const terminate = vi.fn()
+  class FailedWorker {
+    onerror?: (event: Event) => void
+    onmessageerror?: (event: Event) => void
+    onmessage?: (event: { data: { id: number; metrics: NumericMeasurementMetrics } }) => void
+    postMessage(job: typeof sent[number]) { sent.push(job) }
+    terminate = terminate
+  }
+  const worker = new FailedWorker()
+  vi.stubGlobal('Worker', class { constructor() { return worker } })
+  const draft = vi.fn()
+  onLocalMeasurementDraft(draft)
+  try {
+    const first = open()
+    draw('end')
+    expect(slicePresentation(first).measurements![0].labelLines).toEqual([])
+    const second = open('v', 1, 8)
+    expect(slicePresentation(second).measurements![0].labelLines).toEqual([])
+    draw('move')
+    clearStackWorkspaceMeasurementDraft('v')
+    expect(sent).toHaveLength(3)
+    const notices: string[][] = []
+    const stop = subscribeSlices(view => notices.push(slicePresentation(view).measurements![0].labelLines))
+    try {
+      worker[`on${failure}`]?.(new Event(failure))
+      expect(slicePresentation(second).measurements![0].labelLines).toContain('Mean 8 HU')
+      expect(notices.flat()).not.toContain('Mean 2.13 HU')
+      expect(terminate).toHaveBeenCalledOnce()
+      worker.onmessage?.({ data: { id: sent[1].id, metrics: measureNumericSlice(sent[0].input) } })
+      expect(slicePresentation(second).measurements![0].labelLines).toContain('Mean 8 HU')
+      expect(draft).not.toHaveBeenCalled()
+      const third = open('v', 2, 13)
+      expect(slicePresentation(third).measurements![0].labelLines).toContain('Mean 13 HU')
+      expect(sent).toHaveLength(3)
+    } finally { stop() }
+  } finally { offLocalMeasurementDraft(draft) }
+})
+
+it.each(['constructor', 'post'])('falls back after a synchronous worker %s failure and retries after workspace reset', failure => {
+  vi.stubGlobal('Worker', class {
+    constructor() {
+      if (failure === 'constructor') throw new Error('Worker unavailable')
+    }
+    postMessage() { throw new Error('Cannot send to worker') }
+    terminate() {}
+  })
+  const view = open()
+  draw('end')
+  expect(slicePresentation(view).measurements![0].labelLines).toContain('Mean 2.13 HU')
+  clearSliceViewports()
+  const {jobs, complete} = workers()
+  const next = open('v', 1, 4)
+  expect(slicePresentation(next).measurements![0].labelLines).toEqual([])
+  expect(jobs).toHaveLength(1)
+  complete(0)
+  expect(slicePresentation(next).measurements![0].labelLines).toContain('Mean 4 HU')
 })

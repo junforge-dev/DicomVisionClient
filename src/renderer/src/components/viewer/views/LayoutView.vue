@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import ViewerCanvasStage from './ViewerCanvasStage.vue'
 import { SERIES_DRAG_PAYLOAD_TYPE, SERIES_DRAG_TYPE, type SeriesDragPayload } from '../../../constants/dragDrop'
 import type { DicomDropInput } from '../../../platform/runtime'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
+import { createEmptyOrientationInfo } from '../../../composables/workspace/views/viewerWorkspaceTabs'
+import { numericLayoutStackId } from '../../../composables/workspace/slices/numericStackPlayback'
+import { usePaintedStack } from '../../../composables/workspace/slices/usePaintedStack'
+import { getSliceViewport, subscribeStackNavigation } from '../../../rendering/slice/runtime'
 import type {
   AnnotationDraft,
   AnnotationOverlay,
@@ -53,6 +57,7 @@ const emit = defineEmits<{
 interface SliceInfo {
   current: number
   total: number
+  numericId?: string
 }
 
 const EMPTY_CORNER_INFO: CornerInfo = {
@@ -97,9 +102,14 @@ const isVolumeClipActive = computed(() => {
 const showSliceSlider = computed(() => props.activeTab.showSliceSlider !== false)
 const layoutIdentity = computed(() => `${props.activeTab.key}:${rows.value}:${columns.value}`)
 
+const { paintedLabel } = usePaintedStack()
+function slotLabel(slot: ViewerLayoutSlot): string {
+  return paintedLabel(numericLayoutStackId(slot), slot.sliceLabel ?? '')
+}
+
 const sliceInfos = computed<Record<string, SliceInfo>>(() =>
   slots.value.reduce<Record<string, SliceInfo>>((result, slot) => {
-    result[slot.id] = parseSliceInfo(slot.sliceLabel ?? '')
+    result[slot.id] = { ...parseSliceInfo(slotLabel(slot)), numericId: numericLayoutStackId(slot) }
     return result
   }, {})
 )
@@ -165,18 +175,48 @@ function clampSliceValue(value: number, total: number): number {
   return Math.min(Math.max(value, 1), total)
 }
 
+function requestedLayer(info: SliceInfo): number | undefined {
+  const index = info.numericId ? getSliceViewport(info.numericId)?.requestedIndex : undefined
+  return index == null ? undefined : index + 1
+}
+
+function displayedLayer(slotId: string): number {
+  const info = sliceInfos.value[slotId]
+  return !info.numericId && activeSliderIds.value[slotId] ? sliderValues.value[slotId] ?? info.current : info.current
+}
+
+function sliderValueText(slotId: string): string | undefined {
+  const target = sliderValues.value[slotId]
+  const shown = displayedLayer(slotId)
+  return target == null || shown === target ? undefined : viewerCopy.value.loadingSlice(target, sliceInfos.value[slotId].total, shown)
+}
+
+// Another slot can move this thumb. A cancelled or failed transfer can also
+// return it to the displayed layer without publishing another image.
+onScopeDispose(subscribeStackNavigation(id => {
+  for (const slot of slots.value) {
+    const info = sliceInfos.value[slot.id]
+    if (slot.viewId === id) sliderValues.value[slot.id] = requestedLayer(info) ?? info.current
+  }
+}))
+
 function syncInactiveSliderValues(values = sliceInfos.value): void {
   const nextValues = { ...sliderValues.value }
   slots.value.forEach((slot) => {
     const sliceInfo = values[slot.id] ?? { current: 1, total: 1 }
     if (!activeSliderIds.value[slot.id]) {
-      nextValues[slot.id] = clampSliceValue(sliceInfo.current, sliceInfo.total)
+      nextValues[slot.id] = clampSliceValue(requestedLayer(sliceInfo) ?? sliceInfo.current, sliceInfo.total)
     }
   })
   sliderValues.value = nextValues
 }
 
-watch(sliceInfos, (values) => syncInactiveSliderValues(values), { immediate: true })
+watch(sliceInfos, (values, previous) => {
+  for (const id of Object.keys(activeSliderIds.value)) {
+    if (previous?.[id]?.numericId !== values[id]?.numericId) delete activeSliderIds.value[id]
+  }
+  syncInactiveSliderValues(values)
+}, { immediate: true })
 
 watch(
   () => props.activeTab.key,
@@ -197,7 +237,7 @@ function endSliceSliderDrag(slotId: string): void {
   const sliceInfo = sliceInfos.value[slotId] ?? { current: 1, total: 1 }
   sliderValues.value = {
     ...sliderValues.value,
-    [slotId]: clampSliceValue(sliderValues.value[slotId] ?? sliceInfo.current, sliceInfo.total)
+    [slotId]: clampSliceValue(requestedLayer(sliceInfo) ?? sliderValues.value[slotId] ?? sliceInfo.current, sliceInfo.total)
   }
   activeSliderIds.value = {
     ...activeSliderIds.value,
@@ -218,7 +258,7 @@ function handleSliceSliderInput(event: Event, slot: ViewerLayoutSlot): void {
   }
   const sliceInfo = sliceInfos.value[slot.id] ?? { current: 1, total: 1 }
   const nextValue = clampSliceValue(rawValue, sliceInfo.total)
-  const previousValue = sliderValues.value[slot.id] ?? sliceInfo.current
+  const previousValue = requestedLayer(sliceInfo) ?? sliderValues.value[slot.id] ?? sliceInfo.current
   sliderValues.value = {
     ...sliderValues.value,
     [slot.id]: nextValue
@@ -422,7 +462,11 @@ watch(
             :placeholder="getLayoutPlaceholder()"
             :corner-info="getVolumeCornerInfo(slot)"
             :pet-corner-info="Boolean(slot.petInfo)"
-            :orientation="slot.orientation ?? activeTab.orientation"
+            :orientation="slot.orientation ?? createEmptyOrientationInfo()"
+            :volume-preset="slot.volumeRenderConfig?.preset ?? null"
+            :surface-preset="slot.surfaceRenderConfig?.preset ?? null"
+            :volume-blend-mode="slot.volumeRenderConfig?.blendMode ?? null"
+            :render3d-mode="slot.render3dMode ?? null"
             :scale-bar="null"
             :show-corner-info="activeTab.showCornerInfo !== false"
             :show-scale-bar="false"
@@ -495,9 +539,10 @@ watch(
               :class="isSingleStackLayout ? 'layout-view__slider--single stack-slice-panel' : ''"
             >
               <span class="layout-view__slice-label grid min-h-8 w-full place-items-center break-all text-center text-[9px] font-semibold uppercase leading-[1.12] tracking-[0.16em] text-[var(--theme-text-muted)]">{{ viewerCopy.slice }}</span>
-              <span class="mt-1 text-[10px] font-semibold text-[var(--theme-text-secondary)]">{{ sliderValues[slot.id] ?? 1 }}</span>
+              <span class="mt-1 text-[10px] font-semibold text-[var(--theme-text-secondary)]">{{ displayedLayer(slot.id) }}</span>
               <div class="my-2 flex min-h-0 flex-1 items-center">
                 <input
+                  :key="slot.viewId ?? slot.id"
                   class="layout-view__slice-slider h-full w-3 cursor-pointer"
                   type="range"
                   min="1"
@@ -505,6 +550,7 @@ watch(
                   :value="sliderValues[slot.id] ?? 1"
                   orient="vertical"
                   :aria-label="getLayoutSliceAriaLabel()"
+                  :aria-valuetext="sliderValueText(slot.id)"
                   @pointerdown="beginSliceSliderDrag(slot.id)"
                   @pointerup="endSliceSliderDrag(slot.id)"
                   @pointercancel="endSliceSliderDrag(slot.id)"

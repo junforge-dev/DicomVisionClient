@@ -96,7 +96,7 @@ export function legacyMaskMatrix(m: number[][], frame: OverlayImageFrame): Affin
   if (!frame.naturalWidth || !frame.naturalHeight || !m?.[1]) return null
   const sx = frame.width / frame.naturalWidth, sy = frame.height / frame.naturalHeight
   const result: Affine2 = [m[0][0] * sx, m[1][0] * sy, m[0][1] * sx, m[1][1] * sy, frame.left + m[0][2] * sx, frame.top + m[1][2] * sy]
-  // Legacy imageToCanvasMatrix addresses outer pixel edges (PIL convention).
+  // normalizeMprPlaneInfo converted both grids to outer edges. Mask texels are indexed by center.
   return result.every(Number.isFinite) ? [result[0], result[1], result[2], result[3], result[4] + (result[0] + result[2]) / 2, result[5] + (result[1] + result[3]) / 2] : null
 }
 

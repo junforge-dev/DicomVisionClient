@@ -117,6 +117,24 @@ async function waitForPointerClickSuppressionReset(): Promise<void> {
 }
 
 describe('MobilePetCtFusionViewport', () => {
+  it.each(['slice:sampled-ct-plane', 'blob:nearest-pet'])(
+    'shows the same approximate PET reference on the thumbnail without changing the navigation grid for %s',
+    source => {
+      const tab = createFusionTab()
+      tab.fusionImages!['fusion-pet-ax'] = source
+      tab.fusionSliceLabels!['fusion-pet-ax'] = source.startsWith('slice:') ? '9 / 16' : '5 / 8'
+      const corner = tab.fusionCornerInfos!['fusion-pet-ax']!
+      corner.tags = { imageIndex: ['Im: PET ~5/8'] }
+      const wrapper = mount(MobilePetCtFusionViewport, {
+        props: { activeOperation: 'stack:pan', activeTab: tab, activeViewportKey: 'fusion-overlay-ax', isViewLoading: false }
+      })
+      const thumb = wrapper.get('[data-testid="mobile-petct-fusion-reference-switch"][data-viewport-key="fusion-pet-ax"]')
+      expect(thumb.get('.mobile-petct-fusion-viewport__reference-slice').text()).toBe('~5/8')
+      expect(tab.fusionSliceLabels!['fusion-pet-ax']).toBe(source.startsWith('slice:') ? '9 / 16' : '5 / 8')
+      wrapper.unmount()
+    }
+  )
+
   it('uses the active pane as the primary image and switches from thumbnails', async () => {
     const wrapper = mount(MobilePetCtFusionViewport, {
       props: {
@@ -176,7 +194,7 @@ describe('MobilePetCtFusionViewport', () => {
       }
     })
 
-    expect(wrapper.get('[data-testid="mobile-petct-fusion-primary"] .viewer-stage-stub').attributes('data-loading-label')).toBe('正在加载 Fusion Axial...')
+    expect(wrapper.get('[data-testid="mobile-petct-fusion-primary"] .viewer-stage-stub').attributes('data-loading-label')).toBe('正在加载 融合轴位...')
     for (const stage of wrapper.findAll('[data-testid="mobile-petct-fusion-reference"] .viewer-stage-stub')) {
       expect(stage.attributes('data-loading-label')).toBe('加载中...')
     }
@@ -197,7 +215,7 @@ describe('MobilePetCtFusionViewport', () => {
       .find((pane) => pane.attributes('data-fusion-pane-key') === 'fusion-pet-cor-mip')
 
     expect(mipReference?.get('.mobile-petct-fusion-viewport__reference-slice').text()).toBe('1 / 1')
-    expect(mipReference?.get('.mobile-petct-fusion-viewport__reference-title').text()).toBe('PET Coronal MIP')
+    expect(mipReference?.get('.mobile-petct-fusion-viewport__reference-title').text()).toBe('PET 冠状 MIP')
     expect(mipReference?.get('.mobile-petct-fusion-viewport__reference-title').classes()).toContain('mobile-petct-fusion-viewport__reference-title--compact')
   })
 
@@ -254,6 +272,124 @@ describe('MobilePetCtFusionViewport', () => {
     expect(toggle.attributes('style') ?? '').not.toContain('left:')
   })
 
+  it('never sends a patient vector from the rotation dead zone', async () => {
+    const wrapper = mount(MobilePetCtFusionViewport, {
+      props: { activeOperation: 'stack:pan', activeTab: { ...createFusionTab(), fusionManualRegistration: true },
+        activeViewportKey: 'fusion-overlay-ax', registrationMode: 'rotate', isViewLoading: false }
+    })
+    const stage = wrapper.get('[data-testid="mobile-petct-fusion-primary"] .viewer-stage-stub').element
+    stubElementRect(stage.querySelector('.viewer-image')!, { width: 320, height: 400 })
+    const send = (name: string, clientX: number, clientY: number) =>
+      dispatchPointerEvent(stage, name, { clientX, clientY, isPrimary: true, pointerId: 5 })
+    await send('pointerdown', 240, 200)
+    await send('pointermove', 160, 280)
+    await send('pointermove', 155, 200)
+    await send('pointerup', 155, 200)
+    const ops = wrapper.emitted('fusionRegistrationDrag')?.map(([event]) => event)
+    expect(ops).toHaveLength(3)
+    expect(ops?.[2]).toMatchObject({ phase: 'end', currentX: 160, currentY: 280, rotationDeltaDegrees: 90 })
+    await send('pointerdown', 159, 200)
+    await send('pointermove', 161, 200)
+    await send('pointerup', 161, 200)
+    expect(wrapper.emitted('fusionRegistrationDrag')).toHaveLength(3)
+    await send('pointerdown', 160, 200)
+    await send('pointermove', 240, 200)
+    await send('pointermove', 160, 195)
+    await send('pointermove', 160, 120)
+    await send('pointermove', 170, 200)
+    await send('pointercancel', 0, 0)
+    await send('pointerup', 240, 180)
+    const resumed = wrapper.emitted('fusionRegistrationDrag')?.slice(3).map(([event]) => event)
+    expect(resumed).toMatchObject([
+      { phase: 'start', anchorX: 240, anchorY: 200, currentX: 240, currentY: 200 },
+      { phase: 'move', currentX: 160, currentY: 120, rotationDeltaDegrees: -90 },
+      { phase: 'end', interrupted: true, currentX: 160, currentY: 120, rotationDeltaDegrees: -90 }
+    ])
+    await send('pointerdown', 142, 200)
+    await send('pointerup', 142, 200)
+    expect(wrapper.emitted('fusionRegistrationDrag')).toHaveLength(8)
+    wrapper.unmount()
+  })
+
+  it.each(['rotate', 'translate'] as const)('ends an interrupted %s at the last valid sample', async (registrationMode) => {
+    const wrapper = mount(MobilePetCtFusionViewport, {
+      props: { activeOperation: 'stack:pan', activeTab: { ...createFusionTab(), fusionManualRegistration: true },
+        activeViewportKey: 'fusion-overlay-ax', registrationMode, isViewLoading: false }
+    })
+    const stage = wrapper.get('[data-testid="mobile-petct-fusion-primary"] .viewer-stage-stub').element
+    stubElementRect(stage.querySelector('.viewer-image')!, { width: 320, height: 400 })
+    const send = (name: string, clientX: number, clientY: number) =>
+      dispatchPointerEvent(stage, name, { clientX, clientY, isPrimary: true, pointerId: 5 })
+    await send('pointerdown', 240, 200)
+    await send('pointermove', 160, 280)
+    await send('pointercancel', 0, 0)
+    await send('pointerup', 220, 340)
+    const ops = wrapper.emitted('fusionRegistrationDrag')?.map(([event]) => event)
+    expect(ops).toHaveLength(3)
+    for (const [idx, phase] of ['move', 'end'].entries()) {
+      expect(ops?.[idx + 1]).toMatchObject({ phase, currentX: 160, currentY: 280,
+        deltaX: -80, deltaY: 80, rotationDeltaDegrees: registrationMode === 'rotate' ? 90 : 0 })
+    }
+    wrapper.unmount()
+  })
+
+  it.each(['cancel', 'off and on', 'translation to rotation', 'tab', 'view', 'pane'])(
+    'does not resume an interrupted registration after a %s transition',
+    async (transition) => {
+      const activeTab = { ...createFusionTab(), fusionManualRegistration: true }
+      const wrapper = mount(MobilePetCtFusionViewport, {
+        props: {
+          activeOperation: 'stack:pan',
+          activeTab,
+          activeViewportKey: 'fusion-overlay-ax',
+          registrationMode: 'translate',
+          isViewLoading: false
+        }
+      })
+      const stage = () => wrapper.get('[data-testid="mobile-petct-fusion-primary"] .viewer-stage-stub').element
+      const setRect = () => stubElementRect(stage().querySelector('.viewer-image')!, { width: 320, height: 400 })
+      const send = (event: string, x: number) =>
+        dispatchPointerEvent(stage(), event, { clientX: x, clientY: 48, isPrimary: true, pointerId: 16 })
+      const phases = () => wrapper.emitted<{ phase: string }[]>('fusionRegistrationDrag')?.map(([op]) => op.phase)
+      setRect()
+      await send('pointerdown', 32)
+      expect(phases()).toEqual(['start'])
+      if (transition === 'cancel') {
+        await send('pointercancel', 48)
+      } else if (transition === 'off and on') {
+        await wrapper.setProps({ activeTab: { ...activeTab, fusionManualRegistration: false }, registrationMode: 'none' })
+        await wrapper.setProps({ activeTab, registrationMode: 'translate' })
+      } else if (transition === 'translation to rotation') {
+        await wrapper.setProps({ registrationMode: 'rotate' })
+      } else if (transition === 'pane') {
+        await wrapper.setProps({ activeViewportKey: 'fusion-pet-ax' })
+        await wrapper.setProps({ activeViewportKey: 'fusion-overlay-ax' })
+      } else if (transition === 'tab') {
+        await wrapper.setProps({ activeTab: { ...activeTab, key: 'other-fusion' } })
+      } else {
+        await wrapper.setProps({ activeTab: {
+          ...activeTab, fusionViewIds: { ...activeTab.fusionViewIds!, 'fusion-overlay-ax': 'other-view' }
+        } })
+      }
+      setRect()
+      await send('pointermove', 80)
+      await send('pointerup', 96)
+      const interrupted = transition === 'cancel' || transition === 'translation to rotation'
+      const prior = interrupted ? ['start', 'end'] : ['start']
+      expect(phases()).toEqual(prior)
+      if (interrupted) {
+        expect(wrapper.emitted('fusionRegistrationDrag')?.[1]?.[0]).toMatchObject({
+          interrupted: true, subOpType: 'translate', deltaX: 0, deltaY: 0, currentX: 32, currentY: 48
+        })
+      }
+      await send('pointerdown', 100)
+      await send('pointermove', 120)
+      await send('pointerup', 150)
+      expect(phases()).toEqual([...prior, 'start', 'move', 'end'])
+      wrapper.unmount()
+    }
+  )
+
   it('gives annotation pointer handlers priority over fusion drag', async () => {
     const annotationPointerDown = vi.fn(() => true)
     const wrapper = mount(MobilePetCtFusionViewport, {
@@ -304,6 +440,69 @@ describe('MobilePetCtFusionViewport', () => {
       viewportKey: 'fusion-overlay-ax',
       toolType: 'line'
     })
+  })
+
+  it.each(['measure:line', 'stack:annotate:arrow'])('hands %s to a two-finger zoom without committing a drawing', async activeOperation => {
+    let annotating = false
+    const cancel = vi.fn(() => {
+      const down = annotating
+      annotating = false
+      return down
+    })
+    const commit = vi.fn()
+    const wrapper = mount(MobilePetCtFusionViewport, {
+      props: {
+        activeOperation,
+        activeTab: createFusionTab(),
+        activeViewportKey: 'fusion-overlay-ax',
+        isViewLoading: false,
+        annotationPointerDown: event => {
+          if (event.isPrimary && activeOperation === 'stack:annotate:arrow') annotating = true
+          return event.isPrimary && annotating
+        },
+        annotationPointerMove: event => event.isPrimary && annotating,
+        annotationPointerUp: event => {
+          if (event.isPrimary && annotating) commit()
+          return event.isPrimary && annotating
+        },
+        annotationPointerCancel: cancel
+      }
+    })
+    try {
+      const stage = wrapper.get('[data-testid="mobile-petct-fusion-primary"] .viewer-stage-stub')
+      const box = { left: 0, top: 0, width: 200, height: 160 }
+      stubElementRect(stage.element, box)
+      stubElementRect(stage.get('img').element, box)
+      Object.assign(stage.element, {
+        hasPointerCapture: () => true,
+        releasePointerCapture: vi.fn(),
+        setPointerCapture: vi.fn()
+      })
+      const send = (type: string, id: number, x: number) => dispatchPointerEvent(stage.element, type, {
+        pointerId: id, isPrimary: id === 7, clientX: x, clientY: 68
+      })
+      await send('pointerdown', 7, 30)
+      await send('pointermove', 7, 75)
+      await send('pointerdown', 8, 125)
+      await send('pointermove', 7, 40)
+      await send('pointermove', 8, 160)
+      await send('pointerup', 8, 160)
+      await send('pointerup', 7, 40)
+      expect(commit).not.toHaveBeenCalled()
+      expect(wrapper.emitted('measurementCreate')).toBeUndefined()
+      expect(wrapper.emitted('fusionRegistrationDrag')).toBeUndefined()
+      expect(wrapper.emitted('viewportDrag')).toContainEqual([
+        expect.objectContaining({ opType: VIEW_OPERATION_TYPES.zoom, phase: 'end' })
+      ])
+      // Lifted contacts must not swallow the next deliberate single-finger draw.
+      await send('pointerdown', 7, 30)
+      await send('pointermove', 7, 145)
+      await send('pointerup', 7, 145)
+      if (activeOperation === 'measure:line') expect(wrapper.emitted('measurementCreate')).toHaveLength(1)
+      else expect(commit).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('uses a two-finger PET/CT distance change for zoom without panning', async () => {

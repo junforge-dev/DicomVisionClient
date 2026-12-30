@@ -1,4 +1,5 @@
 import type { FolderSeriesItem } from '../../types/viewer'
+import { hasUsablePatientId, patientGroupKey, validStudyUid } from '../../utils/patientIdentity'
 
 type SeriesGroupLocale = 'zh-CN' | 'en-US' | string
 
@@ -66,30 +67,9 @@ function formatDicomDate(value: string | null | undefined): string {
   return match ? `${match[1]}-${match[2]}-${match[3]}` : text
 }
 
-function getPatientKey(series: GroupableSeriesItem): string {
-  const patientId = cleanText(series.patientId)
-  if (patientId) return `patient:${patientId}`
-
-  const patientName = formatPatientName(series.patientName)
-  if (patientName) return `patient-name:${patientName}`
-
-  return 'patient:unknown'
-}
-
 function getPatientTitle(series: GroupableSeriesItem, locale: SeriesGroupLocale): string {
-  return formatPatientName(series.patientName) || cleanText(series.patientId) || unknownPatientLabel(locale)
-}
-
-function getStudyKey(series: GroupableSeriesItem): string {
-  const studyDate = cleanText(series.studyDate)
-  const studyDescription = cleanText(series.studyDescription)
-  const accessionNumber = cleanText(series.accessionNumber)
-  if (studyDate || studyDescription || accessionNumber) {
-    return `study-meta:${studyDate}:${accessionNumber}:${studyDescription}`
-  }
-
-  const studyInstanceUid = cleanText(series.studyInstanceUid)
-  return studyInstanceUid ? `study:${studyInstanceUid}` : 'study:unknown'
+  return formatPatientName(series.patientName) ||
+    (hasUsablePatientId(series.patientId) ? cleanText(series.patientId) : unknownPatientLabel(locale))
 }
 
 function getStudyTitle(series: GroupableSeriesItem, locale: SeriesGroupLocale): string {
@@ -128,7 +108,7 @@ export function buildSeriesTreeGroups(seriesList: FolderSeriesItem[], locale: Se
 
   seriesList.forEach((series, index) => {
     const groupableSeries = series as GroupableSeriesItem
-    const patientKey = getPatientKey(groupableSeries)
+    const patientKey = patientGroupKey(series)
     let patientGroup = patientGroups.get(patientKey)
 
     if (!patientGroup) {
@@ -144,7 +124,7 @@ export function buildSeriesTreeGroups(seriesList: FolderSeriesItem[], locale: Se
       studyGroupsByPatient.set(patientKey, new Map())
     }
 
-    const studyKey = getStudyKey(groupableSeries)
+    const studyKey = validStudyUid(series) ?? series.seriesId
     const patientStudyGroups = studyGroupsByPatient.get(patientKey)!
     let studyGroup = patientStudyGroups.get(studyKey)
 

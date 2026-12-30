@@ -381,6 +381,7 @@ export function createThresholdRegionFromImageRect(
     label: string
     thresholdHu: number
     thresholdValue?: number
+    upperThreshold?: number
     thresholdMode?: MprThresholdRegion['thresholdMode']
     thresholdPercentMax?: number
     thresholdPercentile?: number
@@ -393,6 +394,7 @@ export function createThresholdRegionFromImageRect(
     enabled: true,
     label: options.label,
     thresholdHu: options.thresholdHu,
+    ...(options.upperThreshold !== undefined && { upperThreshold: options.upperThreshold }),
     thresholdMode: options.thresholdMode ?? 'hu',
     thresholdPercentile: options.thresholdPercentile ?? 80,
     color: options.color,

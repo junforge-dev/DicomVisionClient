@@ -2,6 +2,17 @@ import { describe, expect, it } from 'vitest'
 import { createKeyedLatestRequestGuard, createLatestRequestGuard } from './latestRequest'
 
 describe('latest request guards', () => {
+  it('can cancel a whole workspace without reusing its active request tokens', () => {
+    const guard = createKeyedLatestRequestGuard<string>()
+    const previous = ['a', 'b'].map(key => guard.start(key))
+    guard.cancelAll()
+    const next = guard.start('a')
+    expect(previous.every(item => item.signal.aborted)).toBe(true)
+    expect(guard.isCurrent('a', previous[0].token)).toBe(false)
+    expect(guard.isCurrent('b', previous[1].token)).toBe(false)
+    expect(guard.isCurrent('a', next.token)).toBe(true)
+  })
+
   it('aborts and invalidates the previous unkeyed request', () => {
     const guard = createLatestRequestGuard()
     const first = guard.start()

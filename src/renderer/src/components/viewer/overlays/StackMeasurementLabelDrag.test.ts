@@ -32,6 +32,53 @@ function setup() {
 }
 
 describe('numeric Stack/PET measurement label gesture', () => {
+  it('keeps the measured card across reprojections and releases it for a manual anchor', async () => {
+    let resize!: ResizeObserverCallback
+    const disconnect = vi.fn()
+    const observe = vi.fn()
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: ResizeObserverCallback) { resize = callback }
+      observe = observe
+      disconnect = disconnect
+    })
+    try {
+      const { wrapper, el } = setup()
+      await nextTick()
+      resize([{
+        target: el, borderBoxSize: [{ inlineSize: 112, blockSize: 60 }],
+        contentBoxSize: [], contentRect: new DOMRect(), devicePixelContentBoxSize: []
+      }], {} as ResizeObserver)
+      await nextTick()
+      expect(el.style.translate).toBe('none')
+      const points = [{ x: 0.4, y: 0.35 }, { x: 0.6, y: 0.65 }]
+      await wrapper.setProps({ measurements: [{ ...record, points }] })
+      expect(observe).toHaveBeenCalledOnce()
+      expect(disconnect).not.toHaveBeenCalled()
+      expect(el.style.translate).toBe('none')
+      expect(el.style.left).toBe('252px')
+      const guide = { left: 246, top: 40, width: 154, height: 152 }
+      await wrapper.setProps({ labelGuides: [guide], focusState: 'context' })
+      // The scale is in the usual right hand position. Keep the values fully
+      // legible while another tool is active and move only the automatic box.
+      const left = Number.parseFloat(el.style.left)
+      const top = Number.parseFloat(el.style.top)
+      expect(left + 112).toBeLessThanOrEqual(guide.left - 3)
+      expect(left + 112 <= 160 || left >= 240 || top + 60 <= 70 || top >= 130).toBe(true)
+      expect(el.parentElement?.classList.contains('opacity-[0.48]')).toBe(false)
+      expect(observe).toHaveBeenCalledOnce()
+      expect(move).not.toHaveBeenCalled()
+      await wrapper.setProps({ labelGuides: [] })
+      expect(el.style.left).toBe('252px')
+      await wrapper.setProps({ labelGuides: [{ left: 100, top: 42, width: 95, height: 117 }] })
+      await wrapper.setProps({ measurements: [{ ...record, points, labelPosition: { x: .25, y: .25 } }] })
+      expect(disconnect).toHaveBeenCalledOnce()
+      expect(el.style.left).toBe('100px')
+      expect(el.style.top).toBe('50px')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('does not pin an automatic label when an outward drag is clamped to its displayed start', async () => {
     const { el, pointer, release } = setup()
     const automatic = el.style.left

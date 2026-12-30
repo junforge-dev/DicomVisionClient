@@ -295,3 +295,62 @@ describe('trusted local AI desktop bridge', () => {
     expect(host.getSessionAccess(event, access.backendOrigin)).toEqual(access)
   })
 })
+
+describe('packaged viewer socket', () => {
+  const document = 'file:///Applications/DICOM%20Vision.app/Contents/Resources/app.asar/out/renderer/index.html'
+  const url = 'ws://127.0.0.1:8100/socket.io/?EIO=4&transport=websocket'
+  const headers = { Origin: 'file://', Upgrade: 'websocket' }
+  function reader() {
+    const ctx = fixture()
+    ctx.frame.url = document
+    ctx.host.registerRenderer(ctx.sender, document)
+    return ctx
+  }
+
+  it('maps a registered file document to its opaque origin only for its own Socket.IO upgrade', () => {
+    const { host, event, frame } = reader()
+    frame.url += '#/viewer'
+    expect(host.nativeSocketHeaders(event, url, headers)).toEqual({ ...headers, Origin: 'null' })
+    expect(host.nativeSocketHeaders(event, url + '&sid=aa', { origin: 'file://' })).toEqual({ origin: 'null' })
+    expect(headers.Origin).toBe('file://')
+  })
+
+  it('never normalizes another origin, a different route, or an unrelated endpoint', () => {
+    const { host, event } = reader()
+    const unrelated: Record<string, string>[] = [{}, { Origin: 'https://example.test' }, { origin: 'null' }, { ...headers, origin: 'file://' }]
+    for (const h of unrelated) {
+      expect(host.nativeSocketHeaders(event, url, h)).toBe(h)
+    }
+    for (const destination of [url.replace('ws:', 'http:'), url.replace('8100', '9100'),
+      url.replace('127.0.0.1', 'localhost'), url.replace('127.0.0.1', 'user@127.0.0.1'),
+      url.replace('socket.io/', 'other/'), url.replace('websocket', 'polling'),
+      url.replace('EIO=4', 'EIO=3'), url + '&transport=polling', url + '&EIO=5', 'not a url']) {
+      expect(host.nativeSocketHeaders(event, destination, headers)).toBe(headers)
+    }
+  })
+
+  it('refuses subframes, changed documents, destroyed windows and unready, replaced or external sessions', () => {
+    const { host, event, sender, frame, access } = reader()
+    expect(host.nativeSocketHeaders({ ...event, senderFrame: null }, url, headers)).toBe(headers)
+    expect(host.nativeSocketHeaders({ ...event, senderFrame: { ...frame } }, url, headers)).toBe(headers)
+    for (const changed of [document + '?other', 'file:///other.html', 'http://127.0.0.1:8100/']) {
+      frame.url = changed
+      expect(host.nativeSocketHeaders(event, url, headers)).toBe(headers)
+    }
+    frame.url = document
+    host.beginOwned(access.backendOrigin)
+    expect(host.nativeSocketHeaders(event, url, headers)).toBe(headers)
+    host.provisionExternal(access.backendOrigin, access.capability)
+    expect(host.nativeSocketHeaders(event, url, headers)).toBe(headers)
+    const next = host.beginOwned('http://127.0.0.1:9110')
+    host.markReady(next)
+    expect(host.nativeSocketHeaders(event, url, headers)).toBe(headers)
+    const updated = url.replace('8100', '9110')
+    expect(host.nativeSocketHeaders(event, updated, headers).Origin).toBe('null')
+    sender.isDestroyed = () => true
+    expect(host.nativeSocketHeaders(event, updated, headers)).toBe(headers)
+    sender.isDestroyed = () => false
+    host.revoke()
+    expect(host.nativeSocketHeaders(event, updated, headers)).toBe(headers)
+  })
+})

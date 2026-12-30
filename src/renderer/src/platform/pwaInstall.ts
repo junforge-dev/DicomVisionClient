@@ -15,7 +15,7 @@ type StandaloneNavigator = Navigator & {
 const deferredPrompt = shallowRef<BeforeInstallPromptEvent | null>(null)
 const installedState = ref(false)
 
-const SERVICE_WORKER_CACHE_PREFIX = 'dicomvision-'
+const LEGACY_SHELL_CACHE = 'dicomvision-web-shell-v1'
 
 let isInitialized = false
 let displayModeQuery: MediaQueryList | null = null
@@ -106,24 +106,25 @@ async function unregisterDevelopmentServiceWorkers(): Promise<void> {
   const getRegistrations = serviceWorkerContainer.getRegistrations?.bind(serviceWorkerContainer)
   if (getRegistrations) {
     const registrations = await getRegistrations()
-    await Promise.all(registrations.map((registration) => registration.unregister()))
+    const scope = new URL('/', window.location.href).href
+    const script = new URL('sw.js', scope).href
+    const owned = registrations.filter(registration => {
+      const worker = registration.installing ?? registration.waiting ?? registration.active
+      return registration.scope === scope && worker?.scriptURL === script
+    })
+    await Promise.all(owned.map(registration => registration.unregister()))
   }
 
   if ('caches' in window) {
-    const keys = await window.caches.keys()
-    await Promise.all(
-      keys
-        .filter((key) => key.startsWith(SERVICE_WORKER_CACHE_PREFIX))
-        .map((key) => window.caches.delete(key))
-    )
+    await window.caches.delete(LEGACY_SHELL_CACHE)
   }
 }
 
 export function registerPwaServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window !== 'undefined' && import.meta.env.DEV) {
     serviceWorkerRegistrationPromise ??= unregisterDevelopmentServiceWorkers()
-      .catch((error) => {
-        console.warn('Failed to clear stale DicomVision service worker state.', error)
+      .catch(() => {
+        console.warn('Failed to clear stale DicomVision service worker state.')
       })
       .then(() => null)
     return serviceWorkerRegistrationPromise
@@ -138,8 +139,8 @@ export function registerPwaServiceWorker(): Promise<ServiceWorkerRegistration | 
     return Promise.resolve(null)
   }
 
-  serviceWorkerRegistrationPromise ??= navigator.serviceWorker.register('/sw.js').catch((error) => {
-    console.warn('Failed to register DicomVision service worker.', error)
+  serviceWorkerRegistrationPromise ??= navigator.serviceWorker.register('/sw.js').catch(() => {
+    console.warn('Failed to register DicomVision service worker.')
     return null
   })
   return serviceWorkerRegistrationPromise

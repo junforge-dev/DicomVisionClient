@@ -1,6 +1,6 @@
 import { isLocalAiOrigin, type LocalAiDesktopBridge, type LocalAiSessionAccess } from '@shared/localAi'
 import { getBackendOrigin, onApiBaseURLChange } from './apiBase'
-import { getWorkspaceId, WORKSPACE_HEADER } from './workspaceIdentity'
+import { getWorkspaceId, onWorkspaceIdRotation, workspaceHeaders } from './workspaceIdentity'
 import { readonly, shallowRef, watch, type Ref } from 'vue'
 import { ctAiEnabled } from '../composables/ui/ctAiPreference'
 import type { LocalAiCapabilitiesResponse, LocalAiTargetResponse, LocalAiStartRequest, LocalAiJobResponse, LocalAiApplyRequest, LocalAiApplyResponse, LocalAiWithdrawalReceipt } from '@shared/generated/backendApi'
@@ -96,17 +96,29 @@ export function setLocalAiSessionAccess(capability: string | null): void {
 }
 
 onApiBaseURLChange(() => { backendEpoch++; setLocalAiSessionAccess(null) })
+onWorkspaceIdRotation(() => setLocalAiSessionAccess(null))
 if (typeof window !== 'undefined') window.addEventListener('pagehide', () => setLocalAiSessionAccess(null))
 
-export async function connectLocalAiDesktop(bridge: LocalAiDesktopBridge): Promise<void> {
-  setLocalAiSessionAccess(null)
+export async function connectLocalAiDesktop(
+  bridge: LocalAiDesktopBridge,
+  { preserveIfUnchanged = false } = {}
+): Promise<void> {
+  if (!preserveIfUnchanged) setLocalAiSessionAccess(null)
   const capturedRevision = revision
   const origin = getBackendOrigin()
-  const result = await bridge.getSessionAccess()
-  if (revision !== capturedRevision || result.backendOrigin !== origin || getBackendOrigin() !== origin) {
-    throw new Error('local_ai_unavailable')
+  try {
+    const result = await bridge.getSessionAccess()
+    if (revision !== capturedRevision || result.backendOrigin !== origin || getBackendOrigin() !== origin) {
+      throw new Error('local_ai_unavailable')
+    }
+    // Selecting the already active environment does not restart the service.
+    // Keep review data only if the host confirms the exact same session.
+    if (preserveIfUnchanged && access?.backendOrigin === origin && access.capability === result.capability) return
+    setLocalAiSessionAccess(result.capability)
+  } catch (error) {
+    if (revision === capturedRevision && access) setLocalAiSessionAccess(null)
+    throw error
   }
-  setLocalAiSessionAccess(result.capability)
 }
 
 type LocalAiPath = 'capabilities' | 'probe' | 'radiomics/probe' | 'nodules/probe' | 'jobs' | 'submissions/withdraw' | 'submissions/withdraw?receipt=true' | `targets/${string}` | `jobs/${string}`
@@ -166,7 +178,7 @@ async function requestProtected<T>(path: `ai/${LocalAiPath}` | MaskPath | Archiv
     response = await fetch(`${captured.backendOrigin}/api/v1/${path}`, {
       method, redirect: 'error', credentials: 'omit', cache: 'no-store',
       ...(signal ? { signal } : {}),
-      headers: { 'X-DicomVision-AI-Capability': captured.capability, [WORKSPACE_HEADER]: workspace,
+      headers: { 'X-DicomVision-AI-Capability': captured.capability, ...workspaceHeaders(workspace, captured.backendOrigin),
         ...(file || body ? { 'Content-Type': file ? OCTET_STREAM : 'application/json' } : {}) },
       body: file ?? (body && JSON.stringify(body))
     })

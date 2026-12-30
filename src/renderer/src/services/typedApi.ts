@@ -1,6 +1,10 @@
 import type { AxiosRequestConfig, AxiosResponse } from 'axios'
-import type { ApiOperations } from '@shared/generated/backendApi'
+import type {
+  ApiOperations, ExpectedFusionPetDisplay, ExpectedFusionRegistration, FusionRegistrationExportResponse,
+  FusionRegistrationExportRequest as ExportRegistration, FusionRegistrationArtifactExportRequest as DownloadRegistration
+} from '@shared/generated/backendApi'
 import { api } from './api'
+import { beginDicomRegistration, validateUploadRetention, type UploadRetention } from './dicomRegistration'
 import { DICOM_METADATA_COPY_ROOT, dicomMetadataCopyFileName } from '../constants/dicomMetadataCopy'
 
 type ApiOperationKey = keyof ApiOperations
@@ -13,6 +17,7 @@ const API_V1_PREFIX_PATTERN = /^\/api\/v1(?=\/)/
 // paths. Adding an endpoint here makes the request and response types available
 // through postApi without hand-writing Axios generics at call sites.
 const operationPaths = {
+  ProjectMprLocatorApiV1ViewMprLocatorPost: '/api/v1/view/mpr/locator',
   AnalyzeMtfApiV1ViewMtfAnalyzePost: '/api/v1/view/mtf/analyze',
   AnalyzeQaWaterApiV1ViewQaWaterAnalyzePost: '/api/v1/view/qa/water/analyze',
   AnalyzeQaRampApiV1ViewQaRampAnalyzePost: '/api/v1/view/qa/ramp/analyze',
@@ -23,6 +28,7 @@ const operationPaths = {
   CreateViewApiV1ViewCreatePost: '/api/v1/view/create',
   DeidentifyDicomSeriesApiV1DicomDeidentifyPost: '/api/v1/dicom/deidentify',
   GetCornerInfoApiV1DicomCornerInfoPost: '/api/v1/dicom/cornerInfo',
+  GetSliceIdentityApiV1DicomSliceIdentityPost: '/api/v1/dicom/slice-identity',
   GetDicomTagsApiV1DicomTagsPost: '/api/v1/dicom/tags',
   SourceIdentitiesApiV1WorkspaceSourceIdentitiesPost: '/api/v1/workspace/source-identities',
   GetFourDPhasesApiV1DicomFourDPhasesPost: '/api/v1/dicom/fourD/phases',
@@ -72,6 +78,7 @@ export interface DicomUploadProgress {
 
 export interface DicomTagModifyArtifact {
   artifactKind: 'dicom' | 'zip'
+  dataVersion?: string
   data: Uint8Array
   fileName: string
   mediaType: string
@@ -83,6 +90,7 @@ export type DicomDeidentifyArtifact = DicomTagModifyArtifact
 
 export interface DicomTagModifyJob {
   jobId: string
+  dataVersion?: string
   status: DicomTagModifyJobStatus
   statusUrl: string
   artifactUrl?: string | null
@@ -108,28 +116,14 @@ export type PacsDimseSeriesDownloadJob =
 export type PacsSeriesDownloadJob = PacsWadoSeriesDownloadJob | PacsDimseSeriesDownloadJob
 export type FusionRegistrationExportMode = 'newDicom' | 'br'
 
-export interface FusionRegistrationExportRequest {
-  viewId: string
-  mode: FusionRegistrationExportMode
-  seriesDescription?: string | null
-  outputDirectory: string
+export type { FusionRegistrationExportResponse }
+type RegistrationChecks = {
+  expectedRegistration: ExpectedFusionRegistration
+  expectedPetDisplay: ExpectedFusionPetDisplay
+  displayedPetSettings?: ExpectedFusionPetDisplay
 }
-
-export interface FusionRegistrationArtifactExportRequest {
-  viewId: string
-  mode: FusionRegistrationExportMode
-  seriesDescription?: string | null
-}
-
-export interface FusionRegistrationExportResponse {
-  mode: FusionRegistrationExportMode
-  directoryPath: string
-  filePath?: string | null
-  fileCount: number
-  seriesDescription: string
-  petUnit: string
-  petUnitLabel: string
-}
+export type FusionRegistrationExportRequest = ExportRegistration & RegistrationChecks
+export type FusionRegistrationArtifactExportRequest = DownloadRegistration & RegistrationChecks
 
 export interface FusionRegistrationExportArtifact {
   artifactKind: 'br' | 'zip'
@@ -155,8 +149,23 @@ export async function postApi<K extends SupportedOperationKey>(
   data?: OperationRequest<K>,
   config?: AxiosRequestConfig
 ): Promise<OperationResponse<K>> {
-  const response = await api.post<OperationResponse<K>>(toApiBaseRelativePath(operationPaths[operation]), data, config)
+  const registration = operation === 'LoadFolderApiV1DicomLoadFolderPost' || operation === 'LoadSampleFolderApiV1DicomLoadSamplePost'
+    ? beginDicomRegistration(config) : undefined
+  const response = await api.post<OperationResponse<K>>(toApiBaseRelativePath(operationPaths[operation]), data, registration?.config ?? config)
+    .catch(error => {
+      registration?.interrupted()
+      throw error
+    })
+  registration?.receive(response.data)
   return response.data
+}
+
+function requireRegistrationCheck(headers: AxiosResponse['headers'], request: RegistrationChecks): void {
+  if (getResponseHeader(headers, 'x-dicomvision-registration-checked') !== '1' ||
+      getResponseHeader(headers, 'x-dicomvision-pet-display-checked') !== '1' ||
+      (request.displayedPetSettings && getResponseHeader(headers, 'x-dicomvision-local-display-checked') !== '1')) {
+    throw new Error('registration-check-missing')
+  }
 }
 
 export async function postFusionRegistrationExport(
@@ -171,6 +180,7 @@ export async function postFusionRegistrationExport(
       ...config
     }
   )
+  requireRegistrationCheck(response.headers, data)
   return response.data
 }
 
@@ -187,6 +197,7 @@ export async function postFusionRegistrationExportArtifact(
       responseType: 'arraybuffer'
     }
   )
+  requireRegistrationCheck(response.headers, data)
   const contentDisposition = getResponseHeader(response.headers, 'content-disposition')
   const mediaType = getResponseHeader(response.headers, 'content-type') || 'application/octet-stream'
   const artifactKindHeader = getResponseHeader(response.headers, 'x-dicomvision-artifact-kind')
@@ -253,9 +264,11 @@ function buildDicomBinaryArtifact(
     getFileNameFromContentDisposition(getResponseHeader(response.headers, 'content-disposition')) ||
     (artifactKind === 'zip' ? 'dicom-tag-edits.zip' : 'dicom-tag-edit.dcm')
   const modifiedCount = Number.parseInt(getResponseHeader(response.headers, 'x-dicomvision-modified-count'), 10)
+  const dataVersion = getResponseHeader(response.headers, 'x-dicomvision-data-version').trim()
 
   return {
     artifactKind,
+    ...(dataVersion ? { dataVersion } : {}),
     data: new Uint8Array(response.data),
     fileName,
     mediaType,
@@ -297,18 +310,26 @@ export async function postDicomDeidentifyArtifact(
 export async function postDicomUpload(
   files: DicomUploadItem[],
   config?: AxiosRequestConfig,
-  onProgress?: (progress: DicomUploadProgress) => void
+  onProgress?: (progress: DicomUploadProgress) => void,
+  retention?: UploadRetention
 ): Promise<LoadFolderResponse> {
   const formData = new FormData()
+  if (retention) {
+    validateUploadRetention(retention, config?.baseURL)
+    formData.append('retainedSeriesIds', JSON.stringify(retention.seriesIds))
+  }
   for (const item of files) {
     formData.append('files', item.file, item.relativePath || item.file.name || 'dicom-file')
     formData.append('relativePaths', item.relativePath || item.file.name || 'dicom-file')
   }
 
+  const registration = beginDicomRegistration(config, 'upload')
   const response = await api.post<LoadFolderResponse>(toApiBaseRelativePath('/api/v1/dicom/upload'), formData, {
     timeout: 0,
-    ...config,
-    onUploadProgress: (event) => {
+    ...registration.config,
+    // Axios' fetch progress shim materializes FormData to measure it and
+    // uses request streaming. Keep File bodies native on large HTTP/1 uploads.
+    onUploadProgress: registration.config.adapter === 'fetch' ? undefined : (event) => {
       onProgress?.({
         lengthComputable: event.lengthComputable,
         loaded: event.loaded,
@@ -316,7 +337,11 @@ export async function postDicomUpload(
       })
       config?.onUploadProgress?.(event)
     }
+  }).catch(error => {
+    registration.interrupted()
+    throw error
   })
+  registration.receive(response.data)
   return response.data
 }
 

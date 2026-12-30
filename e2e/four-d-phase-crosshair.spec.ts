@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { execFileSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -64,7 +65,11 @@ function installProbe() {
       const canvas = el.querySelector<HTMLCanvasElement>('[data-testid="mpr-crosshair"]')
       const numeric = el.querySelector('canvas.viewer-numeric-slice')
       const img = el.querySelector<HTMLImageElement>('img.viewer-image-buffer--active')
-      const view = numeric ? painted.get(numeric) : img?.complete && img.naturalWidth ? urls.get(img.currentSrc) : ''
+      // Decoding can finish before the image's load handler accepts the
+      // slot. Count every visible image, even if its locator is missing.
+      const visible = (node: Element) => node.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+      const view = numeric && visible(numeric) ? painted.get(numeric)
+        : img?.complete && img.naturalWidth && !img.hidden && visible(img) ? urls.get(img.currentSrc) : ''
       const ctx = canvas?.checkVisibility() && canvas.getContext('2d')
       let xy: number[] | null = null
       if (ctx && canvas && canvas.width > 5 && canvas.height > 5) {
@@ -141,6 +146,7 @@ test('4D phase switches present the off-center crosshair from the first target f
     const choose = page.waitForEvent('filechooser')
     await page.getByRole('button', {name:/上传文件夹/}).click()
     await (await choose).setFiles(dir)
+    await confirmWebUpload(page)
     await page.getByText('Respiratory nodule QA', {exact:true}).click({button:'right'})
     const manifestResponse = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/dicom/fourD/phases' && r.ok())
     await page.getByText('呼吸相位播放', {exact:true}).click()

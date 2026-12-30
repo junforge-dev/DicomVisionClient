@@ -1,14 +1,19 @@
-import { effectScope, nextTick, ref, shallowRef } from 'vue'
+import { createApp, effectScope, nextTick, ref, shallowRef } from 'vue'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { useWorkspaceViewExport } from './useWorkspaceViewExport'
 import { useUiLocale } from '../../ui/useUiLocale'
 import { useUiPreferences } from '../../ui/useUiPreferences'
 import type { ViewerTabItem } from '../../../types/viewer'
+import { MPR_SLAB_READING, createMprSlabReading } from '../views/mprSlabReading'
+import { createDefaultMprMipConfig } from '../../../types/viewer'
 
-const {post,capture,save} = vi.hoisted(()=>({post:vi.fn(),capture:vi.fn(),save:vi.fn()}))
+const {post,capture,save,identity} = vi.hoisted(()=>({post:vi.fn(),capture:vi.fn(),save:vi.fn(),identity:vi.fn()}))
 vi.mock('../../../services/api',()=>({api:{post}}))
 vi.mock('../../../rendering/slice/export',()=>({captureNumericExport:capture,captureMeasurementCsv:vi.fn()}))
-vi.mock('../../../rendering/presentedExportFrame',()=>({getPresentedNumericCorners:()=>({cornerInfo:null})}))
+vi.mock('../../../rendering/presentedExportFrame',()=>({
+  getPresentedNumericCorners:()=>({cornerInfo:null}),
+  getPresentedFrameIdentity:identity
+}))
 vi.mock('../../../platform/exporting',()=>({saveFilePayload:save,openExportLocation:vi.fn(),captureExportDirectory:()=>Promise.resolve(null)}))
 
 function deferred<T>() {
@@ -23,7 +28,7 @@ function setup() {
   const ui=scope.run(()=>useWorkspaceViewExport({activeTab,activeViewportKey:key,exportNameInputRef:ref(null),
     getAnnotations:()=>[],
     getExportMeasurements,workspaceExportCopy:useUiLocale().workspaceExportCopy}))!
-  return {ui,key,scope,getExportMeasurements}
+  return {ui,key,scope,getExportMeasurements,activeTab}
 }
 const { exportPreference: prefs, setExportPreference } = useUiPreferences()
 beforeEach(()=>{
@@ -31,14 +36,77 @@ beforeEach(()=>{
   setExportPreference({...prefs.value,useDefaultFileName:false,includePngMeasurements:true})
   save.mockResolvedValue({mode:'download'})
   post.mockResolvedValue({data:new Uint8Array([1]).buffer})
-  capture.mockReturnValue({ measurements: [] })
+  identity.mockReturnValue({mode:'numeric',frameId:'painted',dataVersion:'v1',supportsSourceGeometryExport:true})
+  capture.mockReturnValue({ frameId: 'painted', dataVersion: 'v1', measurements: [] })
 })
+
+it.each(['slab', 'scroll'])('holds all export formats on %s without blocking a confirmed neighbouring pane', async kind => {
+  const app = createApp({})
+  const tab = { key: 'mpr', viewType: 'MPR', seriesId: 'ct',
+    viewportViewIds: { 'mpr-ax': 'ax', 'mpr-sag': 'sag' },
+    viewportImages: { 'mpr-ax': 'a', 'mpr-sag': 's' }
+  } as ViewerTabItem
+  const slabs = createMprSlabReading(() => tab, vi.fn())
+  app.provide(MPR_SLAB_READING, slabs)
+  const { ui, key, scope, getExportMeasurements } = app.runWithContext(setup)
+  try {
+    setExportPreference({ ...prefs.value, useDefaultFileName: true })
+    const config = createDefaultMprMipConfig()
+    config.enabled = true
+    config.viewports['mpr-sag'].thickness = 0
+    if (kind === 'scroll') slabs.scroll(tab, 'mpr-ax')
+    else slabs.begin(tab, config, 'end')
+    for (const format of ['measurement-csv', 'png', 'dicom', 'dicom-sr', 'dicom-gsps'] as const) {
+      await ui.handleExportCurrentView(format)
+      expect(ui.exportNotice.value?.message).toMatch(/等待目标切片|Wait for the requested slice/)
+    }
+    expect(post).not.toHaveBeenCalled()
+    expect(getExportMeasurements).not.toHaveBeenCalled()
+    expect(save).not.toHaveBeenCalled()
+    key.value = 'mpr-sag'
+    await ui.handleExportCurrentView('png')
+    expect(capture).toHaveBeenCalledWith('sag', 'png')
+    expect(post).toHaveBeenCalledTimes(1)
+  } finally {
+    slabs.clear()
+    scope.stop()
+  }
+})
+
+it.each(['switch','mixed','playing','preloading','loading','error'])(
+  'does not capture an outgoing 4D phase during %s and resumes after confirmation', async state => {
+    const { ui, activeTab, getExportMeasurements, scope } = setup()
+    const first = { 'mpr-ax': 'a', 'mpr-cor': 'b', 'mpr-sag': 'c' }
+    const next = { 'mpr-ax': 'd', 'mpr-cor': 'e', 'mpr-sag': 'f' }
+    const tab = { ...activeTab.value, viewType: '4D', fourDPhaseIndex: 1, fourDPhaseCount: 2,
+      fourDPhaseViewIds: { '0': first, '1': next }, viewportViewIds: next } as ViewerTabItem
+    try {
+      setExportPreference({ ...prefs.value, useDefaultFileName: true })
+      activeTab.value = {
+        ...tab, fourDIsPlaying: state === 'playing', fourDIsPreloading: state === 'preloading',
+        viewportViewIds: state === 'switch' ? first : state === 'mixed' ? { ...next, 'mpr-cor': 'b' } : next,
+        fourDPhaseCache: state === 'loading' || state === 'error' ? { '1': { status: state } } : {}
+      }
+      for (const format of ['png', 'dicom', 'dicom-sr', 'dicom-gsps', 'measurement-csv'] as const) {
+        await ui.handleExportCurrentView(format)
+        expect(ui.exportNotice.value?.message).toMatch(/相位|phase/)
+      }
+      expect(getExportMeasurements).not.toHaveBeenCalled()
+      expect(capture).not.toHaveBeenCalled()
+      expect(post).not.toHaveBeenCalled()
+      expect(save).not.toHaveBeenCalled()
+      activeTab.value = tab
+      await ui.handleExportCurrentView('png')
+      expect(capture).toHaveBeenCalledExactlyOnceWith('d', 'png')
+      expect(post).toHaveBeenCalledOnce()
+    } finally { scope.stop() }
+  })
 
 it('captures pane and overlays before opening a custom-name prompt and never reads them again',async()=>{
   const {ui,key,scope,getExportMeasurements}=setup()
   try{
     const action=ui.handleExportCurrentView('png')
-    expect(capture).toHaveBeenCalledWith('ax','png',[])
+    expect(capture).toHaveBeenCalledWith('ax','png')
     expect(getExportMeasurements).toHaveBeenCalledTimes(1)
     expect(post.mock.calls[0][1].overlays.measurements[0].labelLines).toEqual(['old mm'])
     key.value='mpr-sag';setExportPreference({...prefs.value,includePngMeasurements:false})
@@ -121,7 +189,7 @@ it('reports the older accepted failure after the newer prompt and notice, with i
     const older = ui.handleExportCurrentView('png')
     setExportPreference({ ...prefs.value, useDefaultFileName: false })
     const newer = ui.handleExportCurrentView('dicom')
-    response.reject(new Error('earlier export failed'))
+    response.reject(new Error('Export source file changed; reload the series.'))
     await older
     expect(ui.exportNotice.value).toBeNull()
     expect(ui.isExportNameDialogOpen.value).toBe(true)
@@ -130,7 +198,7 @@ it('reports the older accepted failure after the newer prompt and notice, with i
     expect(save).toHaveBeenCalledOnce()
     ui.exportNotice.value = null
     await nextTick()
-    expect(ui.exportNotice.value).toMatchObject({ message: 'earlier export failed' })
+    expect(ui.exportNotice.value).toMatchObject({ message: expect.stringMatching(/源影像文件已变更|Export source file changed/) })
     expect(ui.exportNotice.value).toMatchObject({ title: expect.stringContaining('CT-mpr-ax.png') })
   } finally {
     scope.stop()
@@ -154,16 +222,23 @@ it('forwards disposal through a save still awaiting platform handoff', async () 
 })
 
 it('settles cancellation in the same turn that the name dialog opens',async()=>{
-  const {ui,scope}=setup()
+  const {ui,scope,activeTab,key,getExportMeasurements}=setup()
+  activeTab.value = { ...activeTab.value, viewportMeasurements: { 'mpr-ax': getExportMeasurements() } }
   try {
     const action=ui.handleExportCurrentView('dicom-sr')
     expect(ui.exportNameInput.value).toBe('CT-mpr-ax-measurements-sr')
     ui.cancelExportNameDialog()
     await action
     expect(save).not.toHaveBeenCalled()
+    // GSPS requires a source image. Switch from the previous MPR plane.
+    activeTab.value = { viewType:'Stack', seriesTitle:'CT', viewId:'original', pseudocolorPreset:'bw' } as ViewerTabItem
+    key.value = 'single'
+    capture.mockReturnValue(undefined)
+    identity.mockReturnValue({mode:'remote', frameId:'original', dataVersion:'v1', supportsSourceGeometryExport:true})
+    post.mockResolvedValue({ data:new Uint8Array([1]).buffer, headers:{'x-dicomvision-export-frame-id':'original'} })
     const next=ui.handleExportCurrentView('dicom-gsps')
     await nextTick()
-    expect(ui.exportNameInput.value).toBe('CT-mpr-ax-presentation-state')
+    expect(ui.exportNameInput.value).toBe('CT-stack-presentation-state')
     ui.confirmExportNameDialog()
     await next
     expect(save).toHaveBeenCalledOnce()
@@ -174,9 +249,9 @@ it('reports a current preparation failure and dismisses the pending name prompt'
   const {ui,scope}=setup()
   const log=vi.spyOn(console,'error').mockImplementation(()=>{})
   try{
-    post.mockRejectedValueOnce(new Error('capture failed'))
+    post.mockRejectedValueOnce(new Error('Wait for the requested slice before exporting.'))
     await ui.handleExportCurrentView('png')
-    expect(ui.exportNotice.value?.message).toBe('capture failed')
+    expect(ui.exportNotice.value?.message).toMatch(/等待目标切片|Wait for the requested slice/)
     expect(ui.isExportNameDialogOpen.value).toBe(false)
     expect(save).not.toHaveBeenCalled()
   }finally{scope.stop();log.mockRestore()}
@@ -248,4 +323,25 @@ it('does not reopen an obsolete PNG preview when its capture returns late',async
       fileName:'CT-mpr-sag.png',data:preview
     }))
   } finally {scope.stop()}
+})
+
+it('keeps opaque transport details and submitted patient annotations out of diagnostics', async () => {
+  const {ui,scope} = setup()
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    const detail = 'server detail: SYNTHETIC-RAW-BACKEND'
+    const config = {data: '{"overlays":{"annotations":[{"text":"SYNTHETIC-ANNOTATION"}]}}', headers: {'X-DicomVision-Workspace':'SYNTHETIC-WORKSPACE'}}
+    const data = new Uint8Array(new TextEncoder().encode(JSON.stringify({detail}))).buffer
+    const error = Object.assign(new Error('Request failed with status code 400'), {
+      isAxiosError: true, config, response: {status: 400, data}
+    })
+    post.mockRejectedValueOnce(error)
+    await ui.handleExportCurrentView('png')
+    expect(log).toHaveBeenCalledExactlyOnceWith('Failed to export current view. (HTTP 400)')
+    expect(ui.exportNotice.value?.message).toBe(useUiLocale().workspaceExportCopy.value.exportFailedMessage)
+    expect(save).not.toHaveBeenCalled()
+  } finally {
+    scope.stop()
+    log.mockRestore()
+  }
 })

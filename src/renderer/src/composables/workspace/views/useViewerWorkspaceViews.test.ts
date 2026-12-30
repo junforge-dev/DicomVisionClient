@@ -1,7 +1,14 @@
-import { computed, ref } from 'vue'
+import { flushPromises } from '@vue/test-utils'
+import { computed, effectScope, ref, watch } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AnnotationOverlay, CornerInfo, FolderSeriesItem, FusionInfo, MeasurementOverlay, MprCrosshairInfo, MprViewportKey, ViewerTabItem } from '../../../types/viewer'
+import type { AnnotationOverlay, CornerInfo, FolderSeriesItem, FusionInfo, MeasurementOverlay, MprCrosshairInfo, MprPlaneInfo, MprViewportKey, ViewerTabItem } from '../../../types/viewer'
+import { createDefaultMprMipConfig } from '../../../types/viewer'
 import { useViewerWorkspaceViews } from './useViewerWorkspaceViews'
+import { registerPresentedExportPane } from '../../../rendering/presentedExportFrame'
+import { getApiBaseURL, setApiBaseURL } from '../../../services/apiBase'
+import { getWorkspaceId, resetWorkspaceIdentityForTest, WORKSPACE_HEADER } from '../../../services/workspaceIdentity'
+import { imagingModeController } from '../../../rendering/modes/imagingMode'
+import * as sliceRuntime from '../../../rendering/slice/runtime'
 import { useUiPreferences } from '../../ui/useUiPreferences'
 import { createDefaultVolumeRenderConfig } from '../volume/volumeRenderConfig'
 import { createUniformLayoutTemplate } from '../layout/viewerLayoutTemplates'
@@ -31,17 +38,31 @@ import {
 } from './viewerWorkspaceTabs'
 
 const postApiMock = vi.hoisted(() => vi.fn())
+const socketMock = vi.hoisted(() => ({ connected: true, id: undefined as string | undefined, io: { engine: {} } }))
+const transportMode = vi.hoisted(() => ({ value: 'webp' as 'webp' | 'webrtc' }))
+const requestInitialStackFrameMock = vi.hoisted(() => vi.fn(async () => false))
+const conditionalFirstFrame = vi.hoisted(() => vi.fn(() => false))
 const bindViewMock = vi.hoisted(() => vi.fn())
 const bindViewSilentlyMock = vi.hoisted(() => vi.fn())
-const bindViewSilentlyWithAckMock = vi.hoisted(() => vi.fn(async () => ({ ok: true })))
+const bindViewSilentlyWithAckMock = vi.hoisted(() => vi.fn(async (_viewId: string) => true))
+const bindInitialViewWithAckMock = vi.hoisted(() => vi.fn((viewId: string, _current: () => boolean) =>
+  bindViewSilentlyWithAckMock(viewId)))
 const emitViewOperationWithAckMock = vi.hoisted(() => vi.fn(async (_payload: {opType:string; interactionId?:string}) => true))
 
 vi.mock('../../../services/typedApi', () => ({
   postApi: postApiMock
 }))
 
+vi.mock('../../../services/threeDWebRtcTransport', () => ({ threeDTransportMode: transportMode }))
+
 vi.mock('../../../services/socket', () => ({
   VIEWER_IMAGE_TRANSPORT_FORMAT: 'webp',
+  bindInitialViewWithAck: bindInitialViewWithAckMock,
+  getSocket: () => socketMock,
+  FIRST_STACK_TRANSFER_LIMIT_MS: 60_000,
+  isReceivingBinaryEvent: () => false,
+  supportsConditionalFirstFrame: conditionalFirstFrame,
+  requestInitialStackFrame: requestInitialStackFrameMock,
   bindView: bindViewMock,
   bindViewSilently: bindViewSilentlyMock,
   bindViewSilentlyWithAck: bindViewSilentlyWithAckMock,
@@ -49,11 +70,16 @@ vi.mock('../../../services/socket', () => ({
 }))
 
 afterEach(() => {
+  transportMode.value = 'webp'
+  socketMock.id = undefined
+  socketMock.connected = true
   postApiMock.mockReset()
+  requestInitialStackFrameMock.mockReset()
+  conditionalFirstFrame.mockReset()
   bindViewMock.mockReset()
   bindViewSilentlyMock.mockReset()
-  bindViewSilentlyWithAckMock.mockClear()
-  bindViewSilentlyWithAckMock.mockResolvedValue({ ok: true })
+  bindViewSilentlyWithAckMock.mockReset()
+  bindInitialViewWithAckMock.mockClear()
   emitViewOperationWithAckMock.mockClear()
   emitViewOperationWithAckMock.mockResolvedValue(true)
   vi.unstubAllGlobals()
@@ -297,6 +323,8 @@ function createTagTab(): ViewerTabItem {
     cornerInfo: createEmptyCornerInfo(),
     orientation: createEmptyOrientationInfo(),
     tagIndex: 0,
+    tagDataVersion: 'volume::' + 'a'.repeat(64),
+    tagSourceStatus: 'verified',
     tagTotal: 3,
     tagItems: [{ tag: '(0010,0010)', name: 'Patient Name', keyword: 'PatientName', vr: 'PN', value: 'Patient CT' }],
     tagIsLoading: false,
@@ -351,6 +379,57 @@ function createPetTab(pseudocolorPreset = 'bwinverse'): ViewerTabItem {
   } as ViewerTabItem
 }
 
+function createPetLayoutTab(): ViewerTabItem {
+  const pet = createPetTab('rainbow')
+  const petInfo = { ...pet.petInfo!, petUnit: 'SUVbw', petUnitLabel: 'SUVbw', petWindowMin: 0.5, petWindowMax: 6.5 }
+  return {
+    ...pet,
+    key: 'layout',
+    viewType: 'Layout',
+    viewId: '',
+    imageSrc: '',
+    petInfo,
+    petSeriesDisplayPending: { petUnit: 'SUVbw', petWindowMax: 6.5 },
+    layoutSlots: [{
+      id: 'single', row: 0, column: 0, rowSpan: 1, columnSpan: 1,
+      seriesId: pet.seriesId, viewType: 'PET', sourceViewType: 'PET', viewId: pet.viewId,
+      imageSrc: pet.imageSrc, sliceLabel: '4 / 320', pseudocolorPreset: pet.pseudocolorPreset, petInfo,
+      initialWindowInfo: { ww: 7, wl: 3.5 }, currentWindowInfo: { ww: 6, wl: 3.5 }
+    }]
+  }
+}
+
+function createAnnotatedLayoutTab(): ViewerTabItem {
+  const tab = createPetLayoutTab()
+  const stack = createStackTab()
+  const arrow = stack.annotations![0]
+  return {
+    ...tab,
+    layoutSlots: [
+      { ...tab.layoutSlots![0], id: 'slot-1-1' },
+      {
+        id: 'slot-1-2', row: 0, column: 1, rowSpan: 1, columnSpan: 1,
+        seriesId: stack.seriesId, viewType: 'Stack', viewId: stack.viewId, imageSrc: 'slice:stack-view:1'
+      }
+    ],
+    viewportAnnotations: {
+      'slot-1-1': [{ ...arrow, annotationId: 'pet-arrow', scope: 'series' }],
+      'slot-1-2': [{ ...arrow, annotationId: 'ct-arrow', scope: 'image', sliceIndex: 0 }]
+    },
+    viewportMeasurements: {
+      'slot-1-1': [{ ...stack.measurements![0], measurementId: 'pet-line' }],
+      'slot-1-2': stack.measurements
+    },
+    mtfState: {
+      items: [
+        { mtfId: 'pet-mtf', viewportKey: 'slot-1-1', points: [], status: 'ready' },
+        { mtfId: 'ct-mtf', viewportKey: 'slot-1-2', points: [], status: 'ready' }
+      ],
+      selectedMtfId: 'ct-mtf'
+    }
+  }
+}
+
 function createSeriesItem(seriesId = 'ct-series'): FolderSeriesItem {
   return {
     seriesId,
@@ -380,6 +459,8 @@ function createLifecycleHarness(
   const emptyCornerInfo: CornerInfo = createEmptyCornerInfo()
   const onViewUnavailable = vi.fn()
   const isViewLoading = ref(false)
+  const message = ref('')
+  const onBackgroundRenderError = vi.fn()
   const ensureSeriesCornerInfo = vi.fn(async () => emptyCornerInfo)
   const views = useViewerWorkspaceViews({
     activeMprCrosshairDragLock: ref(null),
@@ -389,7 +470,8 @@ function createLifecycleHarness(
     completeActiveMprCrosshairDragLock: vi.fn(),
     ensureSeriesCornerInfo,
     isViewLoading,
-    message: ref(''),
+    message,
+    onBackgroundRenderError,
     onViewUnavailable,
     selectedSeries: computed(() => seriesList.value.find((item) => item.seriesId === selectedSeriesId.value) ?? null),
     selectedSeriesId,
@@ -406,7 +488,7 @@ function createLifecycleHarness(
     viewerTabs,
     withHoverCornerInfo: (cornerInfo) => cornerInfo
   })
-  return { activeTabKey, activeViewportKey, onViewUnavailable, selectedSeriesId, seriesList, viewerTabs, views, isViewLoading, ensureSeriesCornerInfo }
+  return { activeTabKey, activeViewportKey, message, onBackgroundRenderError, onViewUnavailable, selectedSeriesId, seriesList, viewerTabs, views, isViewLoading, ensureSeriesCornerInfo }
 }
 
 function createMprViewportStage(): HTMLElement {
@@ -600,7 +682,751 @@ function createPetHarness(pseudocolorPreset = 'bwinverse') {
   return { viewerTabs, views }
 }
 
+describe('Stack layout changes before initial pixels arrive', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it.each(['delayed', 'unconfirmed', 'conditional', 'error', 'timeout', 'palette'])(
+    'tracks the first encoded frame of a remote layout slot during %s', async scenario => {
+      vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(false)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const tab = createPetLayoutTab()
+      const series = createSeriesItem()
+      const stage = document.createElement('div')
+      const surface = stage.appendChild(createSingleViewportStage())
+      document.body.appendChild(stage)
+      const { views, viewerTabs } = createLifecycleHarness([tab], tab.key, [series], series.seriesId, stage)
+      const drop = () => views.setLayoutSlotSeries({ tabKey: tab.key, slotId: 'single', series })
+      let created = 0
+      const sizes: string[] = []
+      const widths: number[] = []
+      postApiMock.mockImplementation((name, body) => {
+        if (name === 'CreateViewApiV1ViewCreatePost') return { viewId: 'remote-' + ++created }
+        if (name === 'SetViewSizeApiV1ViewSetSizePost') {
+          sizes.push(body.viewId)
+          widths.push(body.size.width)
+          if (scenario === 'conditional') return { supportsConditionalBind: true }
+        }
+        return {}
+      })
+      const unconfirmed = scenario === 'unconfirmed' || scenario === 'conditional'
+      if (unconfirmed) bindViewSilentlyWithAckMock.mockResolvedValueOnce(false)
+      try {
+        expect(await drop()).toBe(true)
+        const fallback = scenario === 'conditional' ? ['remote-1', 'webp', 'if-unbound'] : ['remote-1']
+        expect(bindViewMock.mock.calls).toEqual(unconfirmed ? [fallback] : [])
+        if (scenario === 'delayed') {
+          for (const width of [590, 530]) {
+            surface.getBoundingClientRect = () => new DOMRect(0, 0, width, 420)
+            await views.renderTab(tab.key)
+          }
+        }
+        if (scenario === 'error') views.failInitialStackFrame('remote-1')
+        if (scenario === 'palette') viewerTabs.value[0].layoutSlots![0].pseudocolorPreset = 'rainbow'
+        if (scenario === 'timeout') {
+          await vi.advanceTimersByTimeAsync(30_000)
+          expect(bindViewMock).toHaveBeenCalledExactlyOnceWith('remote-1')
+        }
+        const live = scenario === 'delayed' || unconfirmed
+        expect(await drop()).toBe(true)
+        expect(sizes).toEqual(live ? ['remote-1'] : ['remote-1', 'remote-2'])
+        const viewId = 'remote-' + created
+        if (scenario === 'palette') expect(emitViewOperationWithAckMock).toHaveBeenCalledWith(expect.objectContaining({
+          viewId, pseudocolorPreset: 'rainbow'
+        }))
+        views.updateTabImage(tab.key, { viewId }, new Uint8Array([1]), {}, 'blob:encoded')
+        if (scenario === 'delayed') {
+          await vi.waitFor(() => expect(widths).toEqual([640, 530]))
+          expect(bindViewMock).not.toHaveBeenCalled()
+        }
+        expect(await drop()).toBe(true)
+        expect(viewerTabs.value[0].layoutSlots![0].imageSrc).toBe('blob:encoded')
+        expect(created).toBe(live ? 1 : 2)
+        bindViewMock.mockClear()
+        await vi.advanceTimersByTimeAsync(30_000)
+        expect(bindViewMock).not.toHaveBeenCalled()
+        expect(requestInitialStackFrameMock).not.toHaveBeenCalled()
+      } finally {
+        views.closeTab(tab.key)
+        stage.remove()
+        vi.useRealTimers()
+      }
+    })
+
+  it.each(['binding', 'superseded', 'failure', 'unknown failure', 'palette'])(
+    'reselects a blank layout slot during %s', async scenario => {
+      vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(true)
+      const tab = createAnnotatedLayoutTab()
+      const series = createSeriesItem('new-ct'), other = createSeriesItem('other')
+      const stage = document.createElement('div')
+      stage.appendChild(createSingleViewportStage()).dataset.viewportKey = 'slot-1-2'
+      document.body.appendChild(stage)
+      const { views, viewerTabs, activeViewportKey } = createLifecycleHarness(
+        [tab], tab.key, [series, other], series.seriesId, stage)
+      const drop = { tabKey: tab.key, slotId: 'slot-1-2', series, activateSlot: false }
+      activeViewportKey.value = 'slot-1-1'
+      const sizes: string[] = []
+      let created = 0
+      let resume: (() => void) | undefined
+      if (scenario === 'binding') {
+        bindViewSilentlyWithAckMock.mockImplementationOnce(() => new Promise(resolve => { resume = () => resolve(true) }))
+      }
+      postApiMock.mockImplementation((name, body) => {
+        if (name === 'CreateViewApiV1ViewCreatePost') {
+          if (body.seriesId === other.seriesId) {
+            return new Promise(resolve => { resume = () => resolve({ viewId: 'other' }) })
+          }
+          return { viewId: 'new-' + ++created }
+        }
+        if (name === 'SetViewSizeApiV1ViewSetSizePost') sizes.push(body.viewId)
+        return {}
+      })
+      try {
+        let earlier = views.setLayoutSlotSeries(drop)
+        if (scenario !== 'binding') await earlier
+        if (scenario === 'superseded') earlier = views.setLayoutSlotSeries({ ...drop, series: other, activateSlot: true })
+        if (scenario === 'failure') views.failInitialStackFrame('new-1')
+        if (scenario === 'unknown failure') views.failInitialStackFrame()
+        if (scenario === 'palette') viewerTabs.value[0].layoutSlots![1].pseudocolorPreset = 'rainbow'
+        const pending = scenario === 'binding' || scenario === 'superseded'
+        if (pending) await vi.waitFor(() => expect(resume).toBeDefined())
+        const repeated = views.setLayoutSlotSeries(drop)
+        resume?.()
+        expect(await repeated).toBe(true)
+        if (pending) expect(await earlier).toBe(false)
+        expect(created).toBe(pending ? 1 : 2)
+        expect(sizes).toEqual(pending ? ['new-1'] : ['new-1', 'new-2'])
+        for (const [name, body] of postApiMock.mock.calls) {
+          if (name === 'SetViewSizeApiV1ViewSetSizePost') expect(body).not.toHaveProperty('preserveRelativeZoom')
+        }
+        expect(activeViewportKey.value).toBe('slot-1-1')
+        const slot = viewerTabs.value[0].layoutSlots![1]
+        expect(slot.viewId).toBe('new-' + created)
+        if (scenario === 'palette') expect(slot.pseudocolorPreset).toBe('rainbow')
+        if (scenario === 'superseded') {
+          await vi.waitFor(() => expect(postApiMock).toHaveBeenCalledWith('CloseViewApiV1ViewClosePost', { viewId: 'other' }))
+        }
+      } finally {
+        resume?.()
+        views.closeTab(tab.key)
+        stage.remove()
+      }
+    })
+
+  it('sizes a late layout slot only when its own tab is active again', async () => {
+    vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(true)
+    const tab = createPetLayoutTab()
+    const other = { ...createPetLayoutTab(), key: 'other', layoutSlots: [] }
+    const series = createSeriesItem('replacement')
+    const stage = document.createElement('div')
+    const surface = stage.appendChild(createSingleViewportStage(910))
+    document.body.appendChild(stage)
+    const { views, viewerTabs } = createLifecycleHarness([tab, other], tab.key, [series], series.seriesId, stage)
+    const sizes: number[] = []
+    let finish!: (value: { viewId: string }) => void
+    postApiMock.mockImplementation((operation, body) => {
+      if (operation === 'CreateViewApiV1ViewCreatePost') return new Promise(resolve => { finish = resolve })
+      if (operation === 'SetViewSizeApiV1ViewSetSizePost') sizes.push(body.size.width)
+      return {}
+    })
+    try {
+      const opening = views.setLayoutSlotSeries({ tabKey: tab.key, slotId: 'single', series })
+      await vi.waitFor(() => expect(finish).toBeDefined())
+      views.activateTab(other.key)
+      finish({ viewId: 'late' })
+      await opening
+      // A request queued just before switching tabs can run on the next animation frame.
+      await views.renderTab(tab.key)
+      expect(sizes).toEqual([])
+      surface.getBoundingClientRect = () => new DOMRect(0, 0, 570, 420)
+      views.activateTab(tab.key)
+      await views.renderTab(tab.key)
+      expect(sizes).toEqual([570])
+      expect(bindInitialViewWithAckMock).toHaveBeenCalledExactlyOnceWith('late', expect.any(Function))
+      views.updateTabImage(tab.key, { viewId: 'late' }, new Uint8Array(), {}, 'slice:late:1')
+      expect(viewerTabs.value[0].layoutSlots![0].imageSrc).toBe('slice:late:1')
+    } finally {
+      views.closeTab(tab.key)
+      stage.remove()
+    }
+  })
+
+  it('shares the first size when another slot opens before layout pixels arrive', async () => {
+    vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(true)
+    const resize = vi.spyOn(sliceRuntime, 'resizeSliceViewport')
+    const tab = createAnnotatedLayoutTab()
+    const first = createSeriesItem('first'), second = createSeriesItem('second')
+    const stage = document.createElement('div')
+    const left = stage.appendChild(createSingleViewportStage())
+    left.dataset.viewportKey = 'slot-1-1'
+    stage.appendChild(createSingleViewportStage()).dataset.viewportKey = 'slot-1-2'
+    document.body.appendChild(stage)
+    const { views } = createLifecycleHarness([tab], tab.key, [first, second], first.seriesId, stage)
+    const sizes: string[] = []
+    postApiMock.mockImplementation((operation, body) => {
+      if (operation === 'CreateViewApiV1ViewCreatePost') return { viewId: body.seriesId }
+      if (operation === 'SetViewSizeApiV1ViewSetSizePost') sizes.push(body.viewId)
+      return {}
+    })
+    try {
+      await views.setLayoutSlotSeries({ tabKey: tab.key, slotId: 'slot-1-1', series: first })
+      left.getBoundingClientRect = () => new DOMRect(0, 0, 530, 420)
+      await views.setLayoutSlotSeries({ tabKey: tab.key, slotId: 'slot-1-2', series: second })
+      expect(sizes.filter(id => id === 'first' || id === 'second')).toEqual(['first', 'second'])
+      views.updateTabImage(tab.key, { viewId: 'first' }, new Uint8Array(), {}, 'slice:first:1')
+      expect(resize).toHaveBeenCalledWith('first', 530, 420)
+    } finally {
+      views.closeTab(tab.key)
+      stage.remove()
+    }
+  })
+
+  it.each([true, false])('recovers only the blank remote Compare pane (conditional bind %s)', async supported => {
+    vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(false)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const stage = document.createElement('div')
+    for (const key of ['compare-a', 'compare-b']) stage.appendChild(createSingleViewportStage()).dataset.viewportKey = key
+    document.body.appendChild(stage)
+    const series = [createSeriesItem('source'), createSeriesItem('target')]
+    const { views, activeTabKey, viewerTabs } = createLifecycleHarness([], '', series, 'source', stage)
+    const sizes: string[] = []
+    postApiMock.mockImplementation((name, body) => {
+      if (name === 'CreateViewApiV1ViewCreatePost') return { viewId: body.seriesId }
+      if (name === 'SetViewSizeApiV1ViewSetSizePost') sizes.push(body.viewId)
+      return supported ? { supportsConditionalBind: true } : {}
+    })
+    bindViewSilentlyWithAckMock.mockResolvedValueOnce(false).mockResolvedValueOnce(false)
+    try {
+      await views.openSeriesCompare('source', 'target')
+      expect(sizes.sort()).toEqual(['source', 'target'])
+      for (const id of sizes) {
+        expect(bindViewMock).toHaveBeenCalledWith(...(supported ? [id, 'webp', 'if-unbound'] : [id]))
+      }
+      expect(bindViewMock).toHaveBeenCalledTimes(2)
+      bindViewMock.mockClear()
+      views.updateTabImage(activeTabKey.value, { viewId: 'target' }, new Uint8Array([1]), {}, 'blob:target')
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(bindViewMock).toHaveBeenCalledExactlyOnceWith('source')
+      views.updateTabImage(activeTabKey.value, { viewId: 'source' }, new Uint8Array([1]), {}, 'blob:source')
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(bindViewMock).toHaveBeenCalledOnce()
+      expect(viewerTabs.value[0].compareImages).toEqual({ 'compare-a': 'blob:source', 'compare-b': 'blob:target' })
+      expect(requestInitialStackFrameMock).not.toHaveBeenCalled()
+    } finally {
+      views.closeTab(activeTabKey.value)
+      stage.remove()
+      vi.useRealTimers()
+    }
+  })
+
+  function startStack(clientSlices = true, conditional = false) {
+    vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(clientSlices)
+    const stage = createSingleViewportStage()
+    const { activeTabKey, views } = createLifecycleHarness([], '', [createSeriesItem()], 'ct-series', stage)
+    const sizes: number[] = []
+    postApiMock.mockImplementation(async (operation, body) => {
+      if (operation === 'CreateViewApiV1ViewCreatePost') return { viewId: 'stack' }
+      if (operation === 'SetViewSizeApiV1ViewSetSizePost') sizes.push(body.size.width)
+      return conditional ? { supportsConditionalBind: true } : {}
+    })
+    const resize = (width: number, force = false) => {
+      stage.getBoundingClientRect = () => new DOMRect(0, 0, width, 420)
+      return views.renderTab(activeTabKey.value, force)
+    }
+    const open = () => views.openSeriesView('ct-series', 'Stack')
+    return { stage, views, activeTabKey, sizes, resize, open }
+  }
+
+  it.each([
+    ['Stack', 'before'], ['Stack', 'after'], ['PET', 'before'], ['PET', 'after']
+  ] as const)('shares one %s resize when a second open runs %s palette confirmation', async (viewType, timing) => {
+    vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(true)
+    const stage = createSingleViewportStage()
+    const pet = viewType === 'PET'
+    const series = { ...createSeriesItem('single'), modality: pet ? 'PT' : 'CT' } as FolderSeriesItem
+    const { activeTabKey, views } = createLifecycleHarness([], '', [series], series.seriesId, stage)
+    const preferences = useUiPreferences()
+    const palette = pet ? preferences.defaultPetPseudocolorKey : preferences.defaultCtPseudocolorKey
+    const initial = palette.value
+    palette.value = 'rainbow'
+    const sizes: number[] = []
+    postApiMock.mockImplementation(async (operation, body) => {
+      if (operation === 'CreateViewApiV1ViewCreatePost') return { viewId: 'one' }
+      if (operation === 'SetViewSizeApiV1ViewSetSizePost') sizes.push(body.size.width)
+      return {}
+    })
+    let finish!: (ok: boolean) => void
+    emitViewOperationWithAckMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    vi.useFakeTimers()
+    try {
+      const opening = views.openSeriesView(series.seriesId, viewType)
+      await vi.advanceTimersByTimeAsync(50)
+      expect(finish).toBeDefined()
+      const second = views.openSeriesView(series.seriesId, viewType)
+      // The second open may still be queued in requestAnimationFrame when
+      // the first HTTP size completes. No actual pixels have arrived yet.
+      await vi.advanceTimersByTimeAsync(timing === 'before' ? 100 : 0)
+      expect(sizes).toEqual([])
+      finish(true)
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(100)
+      await Promise.all([opening, second])
+      expect(sizes).toEqual([640])
+      const resizeRequest = postApiMock.mock.calls.find(([name]) => name === 'SetViewSizeApiV1ViewSetSizePost')?.[1]
+      expect(resizeRequest?.preserveRelativeZoom).toBe(pet ? undefined : true)
+      expect(emitViewOperationWithAckMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        viewId: 'one', opType: pet ? 'petConfig' : 'pseudocolor', pseudocolorPreset: 'rainbow', sliceProtocol: 'slice-v1'
+      }))
+      const resize = vi.spyOn(sliceRuntime, 'resizeSliceViewport')
+      stage.getBoundingClientRect = () => new DOMRect(0, 0, 555, 420)
+      const resized = views.renderTab(activeTabKey.value)
+      await vi.advanceTimersByTimeAsync(100)
+      await resized
+      expect(sizes).toEqual([640])
+      views.updateTabImage(activeTabKey.value, { viewId: 'one' }, new Uint8Array(), {}, 'slice:one:first')
+      expect(resize).toHaveBeenCalledExactlyOnceWith('one', 555, 420)
+      await vi.advanceTimersByTimeAsync(17_000)
+      expect(bindViewMock).not.toHaveBeenCalled()
+    } finally {
+      finish?.(true)
+      views.closeTab(activeTabKey.value)
+      palette.value = initial
+      vi.useRealTimers()
+      stage.remove()
+    }
+  })
+
+  it.each(['Stack', 'PET'] as const)('keeps the initial %s palette on the encoded transport in remote mode', async type => {
+    vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(false)
+    const stage = createSingleViewportStage()
+    const series = { ...createSeriesItem('single'), modality: type === 'PET' ? 'PT' : 'CT' } as FolderSeriesItem
+    const { activeTabKey, views } = createLifecycleHarness([], '', [series], series.seriesId, stage)
+    const preferences = useUiPreferences()
+    const palette = type === 'PET' ? preferences.defaultPetPseudocolorKey : preferences.defaultCtPseudocolorKey
+    const initial = palette.value
+    palette.value = 'rainbow'
+    postApiMock.mockResolvedValueOnce({ viewId: 'one' }).mockResolvedValue({})
+    try {
+      await views.openSeriesView(series.seriesId, type)
+      await views.openSeriesView(series.seriesId, type)
+      expect(postApiMock.mock.calls.filter(([name]) => name === 'SetViewSizeApiV1ViewSetSizePost')).toHaveLength(1)
+      expect(emitViewOperationWithAckMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        viewId: 'one', pseudocolorPreset: 'rainbow'
+      }))
+      expect(emitViewOperationWithAckMock.mock.calls[0][0]).not.toHaveProperty('sliceProtocol')
+      expect(requestInitialStackFrameMock).not.toHaveBeenCalled()
+    } finally {
+      views.closeTab(activeTabKey.value)
+      palette.value = initial
+      stage.remove()
+    }
+  })
+
+  it.each([true, false])('sizes once after a silent timeout on a capable connection (first frame arrives: %s)', async delivered => {
+    const { stage, views, activeTabKey, sizes, open } = startStack(true, true)
+    conditionalFirstFrame.mockReturnValue(true)
+    bindViewSilentlyWithAckMock.mockResolvedValueOnce(false)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await open()
+      expect(sizes).toEqual([640])
+      expect(requestInitialStackFrameMock).not.toHaveBeenCalled()
+      expect(bindViewMock).toHaveBeenCalledExactlyOnceWith('stack', 'webp', 'if-unbound')
+      if (delivered) {
+        views.updateTabImage(activeTabKey.value, { viewId: 'stack' }, new Uint8Array(), {}, 'slice:stack:first')
+      }
+      await vi.advanceTimersByTimeAsync(14_999)
+      expect(bindViewMock).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(30_001)
+      expect(bindViewMock).toHaveBeenCalledTimes(delivered ? 1 : 2)
+      if (!delivered) expect(bindViewMock).toHaveBeenLastCalledWith('stack')
+      expect(sizes).toEqual([640])
+    } finally {
+      vi.useRealTimers()
+      stage.remove()
+    }
+  })
+
+  it('uses one socket resize for an unconfirmed numeric Stack instead of requesting two renders', async () => {
+    const { stage, views, activeTabKey, sizes, resize, open } = startStack()
+    const localSize = vi.spyOn(sliceRuntime, 'resizeSliceViewport')
+    bindViewSilentlyWithAckMock.mockResolvedValueOnce(false)
+    requestInitialStackFrameMock.mockResolvedValueOnce(true)
+    try {
+      await open()
+      expect(requestInitialStackFrameMock).toHaveBeenCalledExactlyOnceWith('stack', { width: 640, height: 420 }, expect.any(Function))
+      await resize(550)
+      expect(sizes).toEqual([])
+      expect(bindViewMock).not.toHaveBeenCalled()
+      views.updateTabImage(activeTabKey.value, { viewId: 'stack' }, new Uint8Array(), {}, 'slice:stack:first')
+      expect(localSize).toHaveBeenCalledExactlyOnceWith('stack', 550, 420)
+    } finally {
+      stage.remove()
+    }
+  })
+
+  it.each(['closed', 'painted', 'missing'])('guards HTTP recovery if the socket resize ACK is lost (%s)', async state => {
+    const { stage, views, activeTabKey, sizes, open } = startStack()
+    let finish!: (value: boolean) => void
+    bindViewSilentlyWithAckMock.mockResolvedValueOnce(false)
+    requestInitialStackFrameMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const opening = open()
+      await vi.waitFor(() => expect(finish).toBeDefined())
+      if (state === 'closed') views.closeTab(activeTabKey.value)
+      if (state === 'painted') {
+        views.updateTabImage(activeTabKey.value, { viewId: 'stack' }, new Uint8Array(), {}, 'slice:stack:first')
+      }
+      finish(false)
+      await opening
+      expect(sizes).toEqual(state === 'missing' ? [640] : [])
+      expect(bindViewMock).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(7600)
+      expect(bindViewMock).toHaveBeenCalledTimes(state === 'missing' ? 1 : 0)
+    } finally {
+      finish?.(false)
+      vi.useRealTimers()
+      stage.remove()
+    }
+  })
+
+  it('keeps only the latest local dimensions after HTTP success and a reconnect', async () => {
+    const { stage, views, activeTabKey, sizes, resize, open } = startStack()
+    const localSize = vi.spyOn(sliceRuntime, 'resizeSliceViewport')
+    try {
+      await open()
+      await resize(570)
+      expect(sizes).toEqual([640])
+      expect(bindViewMock).not.toHaveBeenCalled()
+      views.rebindOpenViews()
+      await resize(555)
+      expect(bindViewMock).toHaveBeenCalledExactlyOnceWith('stack', 'webp', 'always', expect.any(Function))
+      expect(sizes).toEqual([640])
+      views.updateTabImage(activeTabKey.value, { viewId: 'stack' }, new Uint8Array(), {}, 'slice:stack:first')
+      expect(localSize).toHaveBeenCalledExactlyOnceWith('stack', 555, 420)
+    } finally {
+      stage.remove()
+    }
+  })
+
+  it('keeps absolute sizing for both panes of a comparison', async () => {
+    vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(false)
+    const tab: ViewerTabItem = {
+      ...createStackTab(), viewType: 'CompareStack', viewId: '',
+      compareViewIds: { 'compare-a': 'first', 'compare-b': 'second' }
+    }
+    const stage = document.createElement('div')
+    for (const key of ['compare-a', 'compare-b']) {
+      const pane = createSingleViewportStage()
+      pane.dataset.viewportKey = key
+      stage.appendChild(pane)
+    }
+    document.body.appendChild(stage)
+    const { views } = createLifecycleHarness([tab], tab.key, [createSeriesItem()], tab.seriesId, stage)
+    try {
+      postApiMock.mockResolvedValue({})
+      await views.renderTab(tab.key, true)
+      const requests = postApiMock.mock.calls.filter(([name]) => name === 'SetViewSizeApiV1ViewSetSizePost')
+      expect(requests.map(([, payload]) => payload.viewId).sort()).toEqual(['first', 'second'])
+      for (const [, payload] of requests) expect(payload).not.toHaveProperty('preserveRelativeZoom')
+    } finally {
+      stage.remove()
+    }
+  })
+
+  it.each([true, false])('requests only the final deferred size for encoded pixels (numeric %s)', async clientSlices => {
+    const { stage, views, activeTabKey, sizes, resize, open } = startStack(clientSlices)
+    try {
+      await open()
+      await resize(570)
+      await resize(550)
+      expect(sizes).toEqual([640])
+      views.updateTabImage(activeTabKey.value, { viewId: 'stack' }, new Uint8Array([1]), {}, 'blob:first')
+      await vi.waitFor(() => expect(sizes).toEqual([640, 550]))
+      expect(postApiMock).toHaveBeenCalledWith('SetViewSizeApiV1ViewSetSizePost', expect.objectContaining({
+        viewId: 'stack', size: { width: 550, height: 420 }, preserveRelativeZoom: true
+      }))
+      expect(bindViewMock).not.toHaveBeenCalled()
+      expect(bindViewSilentlyWithAckMock).toHaveBeenCalledTimes(1)
+    } finally {
+      stage.remove()
+    }
+  })
+
+  it.each([true, false])('coalesces an open while HTTP-sized pixels are pending and permits reopening after failure (numeric %s)', async clientSlices => {
+    const { stage, views, activeTabKey, sizes, open } = startStack(clientSlices)
+    try {
+      await open()
+      await open()
+      expect(sizes).toEqual([640])
+      expect(bindViewSilentlyWithAckMock).toHaveBeenCalledOnce()
+      views.failInitialStackFrame('stack')
+      await open()
+      expect(sizes).toEqual([640, 640])
+      expect(bindViewSilentlyWithAckMock).toHaveBeenCalledTimes(2)
+    } finally {
+      views.closeTab(activeTabKey.value)
+      stage.remove()
+    }
+  })
+
+  it.each(['before size acceptance', 'after size acceptance'] as const)(
+    'retains one lost remote frame retry when reconnect shares the opening %s', async when => {
+      const { stage, views, activeTabKey, sizes, open } = startStack(false, true)
+      const early = when === 'before size acceptance'
+      let acceptSize: (() => void) | undefined
+      postApiMock.mockImplementation(async (operation, body) => {
+        if (operation === 'CreateViewApiV1ViewCreatePost') return { viewId: 'stack' }
+        if (operation === 'SetViewSizeApiV1ViewSetSizePost') {
+          sizes.push(body.size.width)
+          if (early) await new Promise<void>(resolve => { acceptSize = resolve })
+        }
+        return { supportsConditionalBind: true }
+      })
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        const opening = open()
+        if (early) await vi.waitFor(() => expect(acceptSize).toBeDefined())
+        else await opening
+        views.rebindOpenViews()
+        if (early) {
+          expect(bindViewMock).toHaveBeenCalledExactlyOnceWith('stack', 'webp', 'share-initial')
+          acceptSize!()
+          await opening
+        } else {
+          expect(bindViewMock).toHaveBeenCalledExactlyOnceWith('stack', 'webp', 'always', expect.any(Function))
+          bindViewMock.mock.calls[0][3]()
+        }
+        await vi.advanceTimersByTimeAsync(14_999)
+        expect(bindViewMock).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(30_001)
+        expect(bindViewMock).toHaveBeenCalledTimes(2)
+        expect(bindViewMock).toHaveBeenLastCalledWith('stack')
+        expect(sizes).toEqual([640])
+      } finally {
+        acceptSize?.()
+        views.closeTab(activeTabKey.value)
+        vi.useRealTimers()
+        stage.remove()
+      }
+    })
+
+  it.each(['lost', 'reconnect'])('recovers a blank remote Stack once during %s and releases a failed transfer', async reason => {
+    const { stage, views, activeTabKey, sizes, open } = startStack(false)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await open()
+      if (reason === 'reconnect') views.rebindOpenViews()
+      await open()
+      expect(sizes).toEqual([640])
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(bindViewMock).toHaveBeenCalledOnce()
+      await open()
+      expect(sizes).toEqual([640, 640])
+      views.updateTabImage(activeTabKey.value, { viewId: 'stack' }, new Uint8Array([1]), {}, 'blob:retry')
+      await open()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(sizes).toEqual([640, 640])
+      expect(bindViewMock).toHaveBeenCalledOnce()
+      expect(requestInitialStackFrameMock).not.toHaveBeenCalled()
+    } finally {
+      views.closeTab(activeTabKey.value)
+      stage.remove()
+      vi.useRealTimers()
+    }
+  })
+
+  it('permits an explicit retry and a same-size retry after a render error', async () => {
+    const { stage, views, sizes, resize, open } = startStack()
+    try {
+      await open()
+      await resize(570, true)
+      expect(sizes).toEqual([640, 570])
+      views.failInitialStackFrame('stack')
+      await resize(570)
+      expect(sizes).toEqual([640, 570, 570])
+    } finally {
+      stage.remove()
+    }
+  })
+
+  it('cancels a deferred resize when the layout returns to the initial width', async () => {
+    const { stage, views, activeTabKey, sizes, resize, open } = startStack()
+    try {
+      await open()
+      await resize(570)
+      await resize(640)
+      views.updateTabImage(activeTabKey.value, { viewId: 'stack' }, new Uint8Array([1]), {}, 'blob:first')
+      await resize(640)
+      expect(sizes).toEqual([640])
+      await resize(600)
+      expect(sizes).toEqual([640, 600])
+    } finally {
+      stage.remove()
+    }
+  })
+
+  it('does not replay a stale deferred width after a switch to remote transport', async () => {
+    const { stage, views, activeTabKey, sizes, resize, open } = startStack()
+    try {
+      await open()
+      await resize(570)
+      vi.mocked(imagingModeController.isClientSliceModeActive).mockReturnValue(false)
+      await resize(640)
+      views.updateTabImage(activeTabKey.value, { viewId: 'stack' }, new Uint8Array([1]), {}, 'blob:remote')
+      await resize(640)
+      expect(sizes).toEqual([640])
+      await resize(600)
+      expect(sizes).toEqual([640, 600])
+    } finally {
+      stage.remove()
+    }
+  })
+
+  it('isolates the new owner when a view ID is reused during a pending resize', async () => {
+    const { stage, views, activeTabKey, sizes, resize, open } = startStack()
+    let finish!: () => void
+    bindViewSilentlyWithAckMock.mockResolvedValueOnce(false)
+    postApiMock.mockResolvedValueOnce({ viewId: 'stack' })
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+    try {
+      const old = open()
+      await vi.waitFor(() => expect(finish).toBeDefined())
+      views.closeTab(activeTabKey.value)
+      const reopened = open()
+      await vi.waitFor(() => expect(sizes).toEqual([640]))
+      finish()
+      await Promise.all([old, reopened])
+      await resize(570)
+      expect(sizes).toEqual([640])
+      expect(bindViewMock).not.toHaveBeenCalled()
+    } finally {
+      finish?.()
+      stage.remove()
+    }
+  })
+
+  it('keeps a pending ACK from submitting sizes or rebinding after close', async () => {
+    const { stage, views, activeTabKey, sizes, open } = startStack()
+    let finish!: (bound: boolean) => void
+    bindViewSilentlyWithAckMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    try {
+      const opening = open()
+      await vi.waitFor(() => expect(finish).toBeDefined())
+      const [, current] = bindInitialViewWithAckMock.mock.calls[0]
+      expect(current()).toBe(true)
+      views.closeTab(activeTabKey.value)
+      expect(current()).toBe(false)
+      finish(true)
+      await opening
+      expect(sizes).toEqual([])
+      views.rebindOpenViews()
+      expect(bindViewMock).not.toHaveBeenCalled()
+    } finally {
+      stage.remove()
+    }
+  })
+})
+
 describe('useViewerWorkspaceViews tab lifecycle', () => {
+  it.each([640, 0])('starts the first remote Stack resize immediately only for a ready surface (width %i)', async width => {
+    const mode = vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(false)
+    const stage = createSingleViewportStage(width, 420)
+    const queued: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => queued.push(callback))
+    const { activeTabKey, views } = createLifecycleHarness([], '', [createSeriesItem()], 'ct-series', stage)
+    const sizes: number[] = []
+    postApiMock.mockImplementation(async (operation, request) => {
+      if (operation === 'CreateViewApiV1ViewCreatePost') return { viewId: 'ready-stack' }
+      if (operation === 'SetViewSizeApiV1ViewSetSizePost') sizes.push(request.size.width)
+      return {}
+    })
+    try {
+      const opening = views.openSeriesView('ct-series', 'Stack')
+      await vi.waitFor(() => expect(queued.length + sizes.length).toBeGreaterThan(0))
+      expect(sizes).toEqual(width ? [640] : [])
+      if (!width) {
+        stage.getBoundingClientRect = () => new DOMRect(0, 0, 640, 420)
+        queued.shift()!(0)
+      }
+      await opening
+      expect(sizes).toEqual([640])
+      views.updateTabImage(activeTabKey.value, { viewId: 'ready-stack' }, new Uint8Array([1]), {}, 'blob:first')
+      stage.getBoundingClientRect = () => new DOMRect(0, 0, 900, 420)
+      const resize = views.renderTab(activeTabKey.value)
+      expect(queued).toHaveLength(1)
+      queued.shift()!(1)
+      await resize
+      expect(sizes).toEqual([640, 900])
+    } finally {
+      mode.mockRestore()
+      stage.remove()
+    }
+  })
+
+  it.each([true, false])('relies on resize only when the initial remote Stack subscription succeeded (%s)', async ack => {
+    const mode = vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(false)
+    const stage = createSingleViewportStage()
+    const { activeTabKey, views } = createLifecycleHarness([], '', [createSeriesItem()], 'ct-series', stage)
+    postApiMock.mockImplementation(async operation =>
+      operation === 'CreateViewApiV1ViewCreatePost' ? { viewId: 'initial-stack' } : {})
+    bindViewSilentlyWithAckMock.mockResolvedValueOnce(ack)
+    try {
+      await views.openSeriesView('ct-series', 'Stack')
+      expect(bindViewSilentlyWithAckMock).toHaveBeenCalledExactlyOnceWith('initial-stack')
+      expect(requestInitialStackFrameMock).not.toHaveBeenCalled()
+      expect(postApiMock.mock.calls.filter(([name]) => name === 'SetViewSizeApiV1ViewSetSizePost')).toHaveLength(1)
+      expect(bindViewMock.mock.calls).toEqual(ack ? [] : [['initial-stack']])
+      views.updateTabImage(activeTabKey.value, { viewId: 'initial-stack' }, new Uint8Array([1]), {}, 'blob:first')
+      views.rebindOpenViews()
+      expect(bindViewMock).toHaveBeenLastCalledWith('initial-stack')
+      expect(bindViewMock).toHaveBeenCalledTimes(ack ? 1 : 2)
+    } finally {
+      mode.mockRestore()
+      stage.remove()
+    }
+  })
+
+  it('requests a fallback render only for the unconfirmed MPR pane', async () => {
+    const stage = createMprViewportStage()
+    const { views } = createLifecycleHarness([], '', [createSeriesItem()], 'ct-series', stage)
+    const created = ['ax', 'cor', 'sag']
+    postApiMock.mockImplementation(async operation =>
+      operation === 'CreateViewApiV1ViewCreatePost' ? { viewId: created.shift() } : {})
+    bindViewSilentlyWithAckMock.mockImplementation(async id => id !== 'cor')
+    try {
+      await views.openSeriesView('ct-series', 'MPR')
+      expect(postApiMock.mock.calls.filter(([name]) => name === 'SetViewSizeApiV1ViewSetSizePost')).toHaveLength(3)
+      expect(bindViewMock).toHaveBeenCalledExactlyOnceWith('cor')
+    } finally {
+      stage.remove()
+    }
+  })
+
+  it('does not request a fallback for a tab closed while its first resize was in flight', async () => {
+    const stage = createSingleViewportStage()
+    const { activeTabKey, views } = createLifecycleHarness([], '', [createSeriesItem()], 'ct-series', stage)
+    let completeResize: (() => void) | undefined
+    postApiMock.mockImplementation(async operation => {
+      if (operation === 'CreateViewApiV1ViewCreatePost') return { viewId: 'closed-stack' }
+      if (operation === 'SetViewSizeApiV1ViewSetSizePost') {
+        return new Promise<void>(resolve => { completeResize = resolve })
+      }
+      return {}
+    })
+    bindViewSilentlyWithAckMock.mockResolvedValueOnce(false)
+    try {
+      const opening = views.openSeriesView('ct-series', 'Stack')
+      await vi.waitFor(() => expect(completeResize).toBeDefined())
+      views.closeTab(activeTabKey.value)
+      completeResize!()
+      await opening
+      expect(bindViewMock).not.toHaveBeenCalled()
+    } finally {
+      stage.remove()
+    }
+  })
+
   it('releases every fusion pane and its displayed images when the tab closes', async () => {
     let sequence = 0
     const revoke = vi.fn()
@@ -629,6 +1455,119 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     expect(bindViewMock).toHaveBeenCalledExactlyOnceWith('mpr-ax-view')
   })
 
+  function startPendingFusion() {
+    const source = { ...createStackTab(), key: 'previous', seriesId: 'previous' }
+    const ct = createSeriesItem('ct'), pet = { ...createSeriesItem('pet'), modality: 'PT' }
+    const setup = createLifecycleHarness(
+      [source, { ...createStackTab(), key: 'other', viewId: 'other-view' }], source.key,
+      [createSeriesItem('previous'), ct, pet, { ...pet, seriesId: 'second' }]
+    )
+    const jobs: Array<(failure?: unknown) => void> = []
+    const closed: string[] = []
+    postApiMock.mockImplementation((name, payload) => {
+      if (name === 'CreateViewApiV1ViewCreatePost') return new Promise((resolve, reject) => {
+        const viewId = 'staged-' + jobs.length
+        jobs.push(failure => failure ? reject(failure) : resolve({ viewId }))
+      })
+      if (name === 'CloseViewApiV1ViewClosePost') closed.push(payload.viewId)
+      return {}
+    })
+    const expectOriginal = () => {
+      expect(setup.activeTabKey.value).toBe('previous')
+      expect(setup.selectedSeriesId.value).toBe('previous')
+      expect(setup.activeViewportKey.value).toBe('single')
+      expect(setup.viewerTabs.value.map(tab => tab.key)).toEqual(['previous', 'other'])
+      expect(setup.viewerTabs.value[0].imageSrc).toBe('blob:stack')
+      expect(setup.isViewLoading.value).toBe(false)
+    }
+    return { ...setup, jobs, closed, expectOriginal }
+  }
+
+  it('keeps the existing image while awaiting fusion authorization and displays a safe rejection', async () => {
+    const { views, jobs, closed, message, onBackgroundRenderError, expectOriginal } = startPendingFusion()
+    const opening = views.openPetCtFusion('ct', 'pet')
+    await vi.waitFor(() => expect(jobs).toHaveLength(4))
+    expectOriginal()
+    jobs[0]()
+    jobs[1]({ response: { status: 422, data: { detail: 'private-issuer-test' } } })
+    jobs[2]()
+    jobs[3]()
+    await opening
+    expectOriginal()
+    expect(message.value).toMatch(/issuer|签发机构/i)
+    expect(message.value).not.toContain('private-issuer-test')
+    expect(onBackgroundRenderError).toHaveBeenCalledWith(message.value)
+    await vi.waitFor(() => expect(closed.sort()).toEqual(['staged-0', 'staged-2', 'staged-3']))
+  })
+
+  it.each(['switch back', 'replace source', 'dismiss sheet', 'close request'])(
+    'does not activate or leak an accepted pair after %s', async action => {
+      const { views, jobs, closed, seriesList, onBackgroundRenderError, expectOriginal } = startPendingFusion()
+      let requested = true
+      const opening = views.openPetCtFusion('ct', 'pet', () => requested)
+      await vi.waitFor(() => expect(jobs).toHaveLength(4))
+      if (action === 'switch back') {
+        views.activateTab('other')
+        views.activateTab('previous')
+      } else if (action === 'replace source') {
+        seriesList.value = seriesList.value.map(series => series.seriesId === 'ct' ? { ...series } : series)
+      } else if (action === 'close request') {
+        views.closeTab('fusion:ct:pet')
+      } else {
+        requested = false
+      }
+      jobs.forEach(done => done())
+      await opening
+      expectOriginal()
+      expect(onBackgroundRenderError).not.toHaveBeenCalled()
+      await vi.waitFor(() => expect(closed.sort()).toEqual(['staged-0', 'staged-1', 'staged-2', 'staged-3']))
+    }
+  )
+
+  it.each(['pet', 'second'])('ignores the previous accepted fusion after a newer %s request failed', async id => {
+    const { views, jobs, closed, message, onBackgroundRenderError, expectOriginal } = startPendingFusion()
+    const old = views.openPetCtFusion('ct', 'pet')
+    await vi.waitFor(() => expect(jobs).toHaveLength(4))
+    const fresh = views.openPetCtFusion('ct', id)
+    await vi.waitFor(() => expect(jobs).toHaveLength(8))
+    jobs.slice(4).forEach(done => done({ response: { status: 422 } }))
+    await fresh
+    const rejection = message.value
+    jobs.slice(0, 4).forEach(done => done())
+    await old
+    expectOriginal()
+    expect(message.value).toBe(rejection)
+    expect(onBackgroundRenderError).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => expect(closed).toHaveLength(4))
+  })
+
+  it('retires late panes through the original server when the destination changes', async () => {
+    const oldBase = getApiBaseURL()
+    const owner = getWorkspaceId()
+    const release = vi.fn(async () => new Response('{}'))
+    vi.stubGlobal('fetch', release)
+    try {
+      const { views, jobs, closed, expectOriginal } = startPendingFusion()
+      const opening = views.openPetCtFusion('ct', 'pet')
+      await vi.waitFor(() => expect(jobs).toHaveLength(4))
+      setApiBaseURL('http://127.0.0.1:27889/api/v1')
+      jobs.forEach(done => done())
+      await opening
+      expectOriginal()
+      expect(closed).toEqual([])
+      expect(release).toHaveBeenCalledTimes(4)
+      for (const index of [0, 1, 2, 3]) {
+        expect(release).toHaveBeenCalledWith(oldBase + '/view/close', expect.objectContaining({
+          headers: expect.objectContaining({ [WORKSPACE_HEADER]: owner }),
+          redirect: 'error',
+          body: JSON.stringify({ viewId: 'staged-' + index })
+        }))
+      }
+    } finally {
+      setApiBaseURL(oldBase)
+    }
+  })
+
   it.each(['CompareStack', 'PETCTFusion'] as const)('retires the other %s panes after partial creation', async mode => {
     const ct = createSeriesItem(), pet = { ...createSeriesItem('pet'), modality: 'PT' }
     const { views, viewerTabs } = createLifecycleHarness([], '', [ct, pet])
@@ -648,6 +1587,190 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     expect(created).toHaveLength(mode === 'CompareStack' ? 1 : 3)
     await vi.waitFor(() => expect(closed.sort()).toEqual(created.sort()))
     expect(viewerTabs.value).toEqual([])
+  })
+
+  it('keeps a reset baseline only within one continuous window domain and source version', () => {
+    const tab = createStackTab()
+    const { views, viewerTabs } = createLifecycleHarness([tab], tab.key, [createSeriesItem(tab.seriesId)])
+    const show = (windowDomain: string | undefined, wl: number, dataVersion = 'a', windowUnit?: string) => {
+      views.updateTabImage(tab.key, {
+        viewId: tab.viewId, windowDomain, windowLayerUnit: windowUnit, dataVersion, window_info: { ww: 256, wl }
+      }, new Uint8Array(), {}, 'slice:stack:1')
+      return viewerTabs.value[0].initialWindowInfo
+    }
+    const initial = show('0', 128)
+    expect(show('0', -600)).toBe(initial)
+    expect(show('1', 1152)?.wl).toBe(1152)
+    expect(show('0', 128)).not.toBe(initial)
+    expect(show('0', 50, 'b')?.wl).toBe(50)
+    const legacy = show(undefined, 60, 'b', 'HU')
+    expect(show(undefined, 75, 'b', 'HU')).toBe(legacy)
+    expect(show(undefined, 1152, 'b', 'Bq/ml')?.wl).toBe(1152)
+  })
+
+  it.each(['Stack', 'CompareStack', 'Layout'] as const)('rebases a legacy %s only when a new slice also changes the displayed window', type => {
+    const tab: ViewerTabItem = { ...createStackTab(), viewType: type }
+    if (type === 'Layout') {
+      tab.layoutSlots = [{ id:'single', row:0, column:0, rowSpan:1, columnSpan:1, seriesId:tab.seriesId,
+        viewType:'Stack', viewId:'stack-view' }]
+      tab.viewId = ''
+    } else if (type === 'CompareStack') {
+      tab.compareViewIds = { 'compare-a': 'stack-view', 'compare-b': 'other-view' }
+      tab.viewId = ''
+    }
+    const { views, viewerTabs } = createLifecycleHarness([tab], tab.key, [createSeriesItem(tab.seriesId)])
+    const show = (current: number, wl: number) => {
+      views.updateTabImage(tab.key, {
+        viewId: 'stack-view', slice_info: { current, total: 3 }, window_info: { ww: 256, wl }
+      }, new Uint8Array([1]))
+      const active = viewerTabs.value[0]
+      return type === 'Layout' ? active.layoutSlots![0].initialWindowInfo
+        : type === 'CompareStack' ? active.compareInitialWindowInfos?.['compare-a'] : active.initialWindowInfo
+    }
+    const initial = show(0, 128)
+    expect(initial?.wl).toBe(128)
+    expect(show(0, -600)).toBe(initial)
+    expect(show(1, -600)).toBe(initial)
+    expect(show(2, 1152)?.wl).toBe(1152)
+    expect(show(1, 128)).not.toBe(initial)
+  })
+
+  it.each(['CT', 'PT'])('isolates layout display settings when replacing PET with another %s series', async modality => {
+    const tab = createPetLayoutTab()
+    const source = { ...createSeriesItem(tab.seriesId), modality: 'PT' }
+    const series = { ...createSeriesItem('replacement'), modality }
+    const { views, viewerTabs } = createLifecycleHarness([tab], tab.key, [source, series])
+    postApiMock.mockImplementation(name => name === 'CreateViewApiV1ViewCreatePost' ? { viewId: 'new-view' } : {})
+
+    expect(await views.setLayoutSlotSeries({ tabKey: tab.key, slotId: 'single', series, activateSlot: false })).toBe(true)
+    const pending = viewerTabs.value[0]
+    expect.soft(pending.petInfo).toBeNull()
+    expect.soft(pending.petSeriesDisplayPending).toBeNull()
+    expect.soft(pending.layoutSlots![0]).toMatchObject({
+      seriesId: series.seriesId, viewId: 'new-view', petInfo: null, initialWindowInfo: null, currentWindowInfo: null
+    })
+    if (modality === 'PT') {
+      expect.soft(emitViewOperationWithAckMock.mock.calls.at(-1)?.[0]).toMatchObject({
+        opType: 'petConfig', viewId: 'new-view', petUnit: undefined, petWindowMin: undefined, petWindowMax: undefined
+      })
+    }
+
+    views.updateTabImage(tab.key, {
+      viewId: 'new-view', renderIntent: 'pixel-only', window_info: { ww: 480, wl: 40 },
+      ...(modality === 'PT' ? { petInfo: { seriesId: series.seriesId } } : {})
+    }, new Uint8Array(), {}, 'slice:new-view:1')
+    const first = viewerTabs.value[0].layoutSlots![0]
+    expect.soft(first.initialWindowInfo).toEqual({ ww: 480, wl: 40 })
+    expect(first.currentWindowInfo).toEqual({ ww: 480, wl: 40 })
+    if (modality === 'CT') {
+      expect.soft(first.windowLabel).toBe('WW 480  WL 40')
+      expect(first.petInfo).toBeNull()
+    } else {
+      expect(first.petInfo).toMatchObject({ seriesId: series.seriesId, petUnit: 'source', petWindowMin: 0, petWindowMax: 1 })
+    }
+  })
+
+  it('keeps the displayed PET view and settings when it supersedes another layout drop in the same slot', async () => {
+    const tab = createPetLayoutTab()
+    const source = { ...createSeriesItem(tab.seriesId), modality: 'PT' }
+    const series = createSeriesItem()
+    const { views, viewerTabs } = createLifecycleHarness([tab], tab.key, [source, series])
+    postApiMock.mockImplementation(name => name === 'CreateViewApiV1ViewCreatePost' ? { viewId: 'new-view' } : {})
+    const replacing = views.setLayoutSlotSeries({ tabKey: tab.key, slotId: 'single', series })
+    expect(await views.setLayoutSlotSeries({ tabKey: tab.key, slotId: 'single', series: source })).toBe(true)
+    expect(await replacing).toBe(false)
+    expect(viewerTabs.value[0].layoutSlots).toEqual(tab.layoutSlots)
+    expect(postApiMock).not.toHaveBeenCalled()
+  })
+
+  it('retries a blank PET slot without changing display settings for the active neighbour', async () => {
+    const tab = createPetLayoutTab()
+    const series = { ...createSeriesItem('retry'), modality: 'PT' }
+    tab.layoutSlots!.push({
+      id: 'retry', row: 0, column: 1, rowSpan: 1, columnSpan: 1,
+      seriesId: series.seriesId, viewType: 'PET', viewId: 'blank-view', imageSrc: ''
+    })
+    const { views, viewerTabs, activeViewportKey } = createLifecycleHarness([tab], tab.key, [series])
+    postApiMock.mockImplementation(name => name === 'CreateViewApiV1ViewCreatePost' ? { viewId: 'new-view' } : {})
+    expect(await views.setLayoutSlotSeries({ tabKey: tab.key, slotId: 'retry', series, activateSlot: false })).toBe(true)
+    expect(viewerTabs.value[0].layoutSlots![1].viewId).toBe('new-view')
+    expect(viewerTabs.value[0].petInfo).toEqual(tab.petInfo)
+    expect(viewerTabs.value[0].petSeriesDisplayPending).toEqual(tab.petSeriesDisplayPending)
+    expect(activeViewportKey.value).toBe('single')
+  })
+
+  it('removes layout drawings only from the replaced view before a pixel-only first frame', async () => {
+    const tab = createAnnotatedLayoutTab()
+    const source = { ...createSeriesItem(tab.seriesId), modality: 'PT' }
+    const series = createSeriesItem('new-ct')
+    const { views, viewerTabs, activeViewportKey } = createLifecycleHarness([tab], tab.key, [source, createSeriesItem(), series])
+    const drop = { tabKey: tab.key, slotId: 'slot-1-1', series, activateSlot: false }
+    activeViewportKey.value = drop.slotId
+    postApiMock.mockRejectedValueOnce(new Error('view unavailable'))
+    expect(await views.setLayoutSlotSeries(drop)).toBe(false)
+    expect(viewerTabs.value[0].viewportAnnotations).toEqual(tab.viewportAnnotations)
+    expect(await views.setLayoutSlotSeries({ ...drop, series: source })).toBe(true)
+    expect(viewerTabs.value[0].viewportAnnotations).toEqual(tab.viewportAnnotations)
+
+    postApiMock.mockImplementation(name => name === 'CreateViewApiV1ViewCreatePost' ? { viewId: 'new-view' } : {})
+    expect(await views.setLayoutSlotSeries(drop)).toBe(true)
+    expect.soft(viewerTabs.value[0].viewportAnnotations?.[drop.slotId]).toEqual([])
+    views.updateTabImage(tab.key, {
+      viewId: 'new-view', renderIntent: 'pixel-only', slice_info: { current: 0, total: 320 }
+    }, new Uint8Array(), {}, 'slice:new-view:1')
+    expect(viewerTabs.value[0].viewportAnnotations).toEqual({ ...tab.viewportAnnotations, [drop.slotId]: [] })
+    expect(viewerTabs.value[0].viewportMeasurements).toEqual({ ...tab.viewportMeasurements, [drop.slotId]: [] })
+    expect(viewerTabs.value[0].mtfState).toEqual({ items: [tab.mtfState!.items[1]], selectedMtfId: 'ct-mtf' })
+  })
+
+  it('moves layout drawings with the retained view when the second slot becomes the first', async () => {
+    const tab = createAnnotatedLayoutTab()
+    tab.mtfState!.selectedMtfId = 'pet-mtf'
+    const source = { ...createSeriesItem(tab.seriesId), modality: 'PT' }
+    const { views, viewerTabs, activeViewportKey } = createLifecycleHarness([tab], tab.key, [source, createSeriesItem()])
+    activeViewportKey.value = 'slot-1-2'
+    await views.openLayoutView(createUniformLayoutTemplate(1, 1))
+    const retained = viewerTabs.value[0]
+    expect(retained.layoutSlots![0]).toMatchObject({ id: 'slot-1-1', viewId: 'stack-view' })
+    expect.soft(retained.viewportAnnotations).toEqual({ 'slot-1-1': tab.viewportAnnotations!['slot-1-2'] })
+    expect.soft(retained.viewportMeasurements).toEqual({ 'slot-1-1': tab.viewportMeasurements!['slot-1-2'] })
+    expect(retained.mtfState).toEqual({
+      items: [{ ...tab.mtfState!.items[1], viewportKey: 'slot-1-1' }],
+      selectedMtfId: null
+    })
+  })
+
+  it('keeps existing Stack annotations and measurements on transfer to a live layout view', async () => {
+    const tab = { ...createStackTab(), imageSrc: 'slice:stack-view:1' }
+    const { views, viewerTabs } = createLifecycleHarness([tab], tab.key)
+    await views.openLayoutView(createUniformLayoutTemplate(1, 2))
+    expect(viewerTabs.value[0].viewportAnnotations?.['slot-1-1']).toEqual(tab.annotations)
+    expect(viewerTabs.value[0].viewportMeasurements?.['slot-1-1']).toEqual(tab.measurements)
+  })
+
+  it('keeps Compare PET settings on its retained layout view when CT becomes active', async () => {
+    const source = createSeriesItem()
+    const pet = { ...createSeriesItem('pet-series'), modality: 'PT' }
+    const petInfo = createPetLayoutTab().petInfo!
+    const tab: ViewerTabItem = {
+      ...createStackTab(), viewType: 'CompareStack', viewId: '', imageSrc: '', petInfo,
+      compareSeriesIds: { 'compare-a': source.seriesId, 'compare-b': pet.seriesId },
+      compareSeriesModalities: { 'compare-a': 'CT', 'compare-b': 'PT' },
+      compareViewIds: { 'compare-a': 'ct-view', 'compare-b': 'pet-view' },
+      comparePetInfos: { 'compare-b': petInfo },
+      comparePseudocolorPresets: { 'compare-a': 'bw', 'compare-b': 'rainbow' }
+    }
+    const { views, viewerTabs, activeViewportKey } = createLifecycleHarness([tab], tab.key, [source, pet])
+    activeViewportKey.value = 'compare-b'
+    await views.openLayoutView(createUniformLayoutTemplate(1, 2))
+    const layout = viewerTabs.value[0]
+    expect(activeViewportKey.value).toBe('slot-1-1')
+    expect.soft(layout.petInfo).toBeNull()
+    expect.soft(layout.layoutSlots![1]).toMatchObject({ viewId: 'pet-view', petInfo, pseudocolorPreset: 'rainbow' })
+    expect(emitViewOperationWithAckMock).toHaveBeenCalledWith({
+      opType: 'petConfig', viewId: 'pet-view', pseudocolorPreset: 'rainbow',
+      petUnit: 'SUVbw', petWindowMin: 0.5, petWindowMax: 6.5
+    })
   })
 
   it.each(['failure', 'superseded', 'closed'] as const)('keeps layout slot ownership consistent after %s', async outcome => {
@@ -706,7 +1829,7 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     const opening = mode === 'CompareStack' ? views.openSeriesCompare('ct', 'pet')
       : mode === 'PETCTFusion' ? views.openPetCtFusion('ct', 'pet') : views.openSeriesView('ct', mode)
     await vi.waitFor(() => expect(completions).toHaveLength(count))
-    views.closeTab(viewerTabs.value[0].key)
+    views.closeTab(mode === 'PETCTFusion' ? 'fusion:ct:pet' : viewerTabs.value[0].key)
     expect(isViewLoading.value).toBe(false)
     completions.forEach(complete => complete())
     await opening
@@ -899,6 +2022,335 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     return {tab, ...createLifecycleHarness([tab],tab.key,undefined,undefined,stage)}
   }
 
+
+  it.each(['all', 'axial', 'none', 'error'])('rechecks a warm 4D bitmap against the mounted viewport sizes (%s)', async change => {
+    const stage = createMprViewportStage()
+    try {
+      const { tab, views, viewerTabs } = warmPhases(stage)
+      const image = (viewId: string, interactionId?: string) => views.updateTabImage(tab.key,
+        { viewId, interactionId }, new Uint8Array(), {}, `rendered-${viewId}`)
+      let rotated = false
+      const widths: Record<string, number> = {}
+      postApiMock.mockImplementation(async (_name, payload) => {
+        if (rotated && payload.viewId.endsWith('-a')) {
+          widths[payload.viewId] = payload.size.width
+          if (change === 'error') throw new Error('phase resize unavailable')
+          expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('ax-b')
+        }
+        image(payload.viewId)
+        return {}
+      })
+      emitViewOperationWithAckMock.mockImplementation(async payload => {
+        if (payload.opType === 'mprStateSync') {
+          const next = rotated ? 'a' : 'b'
+          expect(payload).toMatchObject({ viewId: 'ax-' + next, sourceViewId: rotated ? 'ax-b' : 'ax-a' })
+          for (const plane of ['ax', 'cor', 'sag']) image(plane + '-' + next, payload.interactionId)
+        }
+        return true
+      })
+      await views.renderTab(tab.key)
+      await views.setFourDPhase(tab.key, 1)
+      expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('ax-b')
+      for (const [i, pane] of Array.from(stage.children).entries()) {
+        if (change === 'none' || (change === 'axial' && i !== 0)) continue
+        pane.getBoundingClientRect = () => new DOMRect(0, 0, 220 + i, 320)
+      }
+      await views.renderTab(tab.key)
+      rotated = true
+      postApiMock.mockClear()
+      emitViewOperationWithAckMock.mockClear()
+      const switching = views.setFourDPhase(tab.key, 0)
+      if (change === 'error') {
+        await expect(switching).rejects.toThrow('phase resize unavailable')
+        expect(viewerTabs.value[0].fourDPhaseIndex).toBe(1)
+        expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('ax-b')
+        return
+      }
+      await switching
+      expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('ax-a')
+      if (change === 'none') {
+        expect(postApiMock).not.toHaveBeenCalled()
+        expect(emitViewOperationWithAckMock).not.toHaveBeenCalled()
+      } else {
+        expect(widths).toEqual(change === 'axial' ? { 'ax-a': 220 } : { 'ax-a': 220, 'cor-a': 221, 'sag-a': 222 })
+      }
+    } finally { stage.remove() }
+  })
+
+
+  it('rechecks the final canvas if the phone turns back during a phase switch', async () => {
+    const stage = createMprViewportStage()
+    try {
+      const { tab, views, viewerTabs } = warmPhases(stage)
+      const image = (viewId: string, interactionId?: string) => views.updateTabImage(tab.key,
+        { viewId, interactionId }, new Uint8Array(), {}, `rendered-${viewId}`)
+      const widths: number[] = []
+      const pane = stage.children[0]
+      const initialRect = pane.getBoundingClientRect
+      postApiMock.mockImplementation(async (_name, payload) => {
+        if (payload.viewId === 'ax-a') widths.push(payload.size.width)
+        image(payload.viewId)
+        return {}
+      })
+      emitViewOperationWithAckMock.mockImplementation(async payload => {
+        if (payload.opType === 'mprStateSync') {
+          const phase = viewerTabs.value[0].fourDPhaseIndex === 0 ? 'a' : 'b'
+          if (phase === 'a') {
+            expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('ax-b')
+            pane.getBoundingClientRect = initialRect
+          }
+          for (const plane of ['ax', 'cor', 'sag']) image(plane + '-' + phase, payload.interactionId)
+        }
+        return true
+      })
+      await views.renderTab(tab.key)
+      await views.setFourDPhase(tab.key, 1)
+      await views.renderTab(tab.key)
+      pane.getBoundingClientRect = () => new DOMRect(0, 0, 220, 320)
+      await views.setFourDPhase(tab.key, 0)
+      expect(widths).toEqual([640, 220, 640])
+      expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('ax-a')
+    } finally { stage.remove() }
+  })
+
+
+  it.each(['preload', 'interrupt'])('confirms resized planes before reusing a phase after %s', async action => {
+    const stage = createMprViewportStage()
+    try {
+      const { tab, views, viewerTabs } = warmPhases(stage)
+      const image = (viewId: string, interactionId?: string) => views.updateTabImage(tab.key,
+        { viewId, interactionId }, new Uint8Array(), {}, `rendered-${viewId}`)
+      const revisions: string[] = []
+      postApiMock.mockImplementation(async (_name, payload) => { image(payload.viewId); return {} })
+      emitViewOperationWithAckMock.mockImplementation(async payload => {
+        if (payload.opType !== 'mprStateSync') return true
+        expect(payload).toMatchObject({ sourceViewId: 'ax-b', viewId: 'ax-a' })
+        revisions.push(payload.interactionId!)
+        image('ax-a', payload.interactionId)
+        if (action === 'interrupt' && revisions.length === 1) return true
+        image('cor-a', payload.interactionId)
+        image('sag-a', payload.interactionId)
+        return true
+      })
+      await views.renderTab(tab.key)
+      await views.setFourDPhase(tab.key, 1)
+      await views.renderTab(tab.key)
+      stage.children[0].getBoundingClientRect = () => new DOMRect(0, 0, 220, 320)
+      await views.renderTab(tab.key)
+      if (action === 'preload') {
+        await views.preloadFourDPhases(tab.key)
+        expect(revisions).toHaveLength(1)
+      } else {
+        const interrupted = views.setFourDPhase(tab.key, 0)
+        await vi.waitFor(() => expect(revisions).toHaveLength(1))
+        await views.setFourDPhase(tab.key, 1)
+        await interrupted
+        image('cor-a', revisions[0])
+        image('sag-a', revisions[0])
+      }
+      expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('ax-b')
+      await views.setFourDPhase(tab.key, 0)
+      expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('ax-a')
+      expect(new Set(revisions).size).toBe(action === 'preload' ? 1 : 2)
+      expect(viewerTabs.value[0].fourDPhaseCache?.['0']?.pendingMprSync).toBeUndefined()
+    } finally { stage.remove() }
+  })
+
+  it('keeps the displayed phase if a plane is rejected after checking the cycle', async () => {
+    const { tab, viewerTabs, views } = warmPhases()
+    delete viewerTabs.value[0].fourDPhaseViewIds!['1']
+    delete viewerTabs.value[0].fourDPhaseCache!['1']
+    postApiMock.mockRejectedValue({ response: { status: 422 } })
+    await expect(views.setFourDPhase(tab.key, 1)).rejects.toBeDefined()
+    expect(viewerTabs.value[0].fourDPhaseIndex).toBe(0)
+    expect(viewerTabs.value[0].viewportViewIds).toEqual(tab.fourDPhaseViewIds!['0'])
+    expect(viewerTabs.value[0].fourDPhaseCache!['1'].status).toBe('error')
+  })
+
+  it.each(['current', 'moved', 'closed', 'interrupted'] as const)(
+    'rechecks the source on a rejected phase without interrupting another task (%s)',
+    async (owner) => {
+      const { tab, views, viewerTabs, activeTabKey, seriesList, onViewUnavailable } = warmPhases()
+      seriesList.value = [{ ...createSeriesItem(tab.seriesId), isFourDSeries: true, fourDPhaseCount: 2,
+        fourDPhases: tab.fourDPhaseItems, viewCapabilities: { '4d': { supported: true } } }]
+      delete viewerTabs.value[0].fourDPhaseViewIds!['1']
+      delete viewerTabs.value[0].fourDPhaseCache!['1']
+      let rejectPane!: () => void
+      const failed = new Promise((_resolve, reject) => {
+        rejectPane = () => reject({ response: { status: 422 } })
+      })
+      const manifest = 'GetFourDPhasesApiV1DicomFourDPhasesPost'
+      postApiMock.mockImplementation(async (id) => {
+        if (id === 'CreateViewApiV1ViewCreatePost') return failed
+        if (id === manifest) {
+          return { seriesId: tab.seriesId, isFourDSeries: false, fourDPhaseCount: 0, fourDPhases: [],
+            viewCapability: { supported: false, blockedCode: 'phase-source-conflict' } }
+        }
+        return { ok: true }
+      })
+      const pending = views.setFourDPhase(tab.key, 1)
+      await vi.waitFor(() => expect(postApiMock.mock.calls.filter(([id]) =>
+        id === 'CreateViewApiV1ViewCreatePost')).toHaveLength(3))
+      if (owner === 'moved') {
+        activeTabKey.value = 'other'
+        activeTabKey.value = tab.key
+      }
+      if (owner === 'closed') views.closeTab(tab.key)
+      if (owner === 'interrupted') views.interruptFourDTab(tab)
+      rejectPane()
+      await pending
+
+      const checked = owner === 'current' || owner === 'moved'
+      expect(postApiMock.mock.calls.filter(([id]) => id === manifest)).toHaveLength(checked ? 1 : 0)
+      expect(viewerTabs.value).toHaveLength(owner === 'interrupted' ? 1 : 0)
+      expect(onViewUnavailable).toHaveBeenCalledTimes(owner === 'current' ? 1 : 0)
+      if (owner === 'current') {
+        expect(onViewUnavailable).toHaveBeenCalledWith({ viewType: '4D', blockedCode: 'phase-source-conflict' })
+      }
+    }
+  )
+
+  it('drops a pending warm phase when registration begins, retaining the last displayed phase', async () => {
+    const { tab, views, viewerTabs } = warmPhases()
+    const pending = views.setFourDPhase(tab.key, 1)
+    views.interruptFourDTab(tab)
+    await pending
+    expect(bindViewSilentlyMock.mock.calls.flat()).not.toContain('ax-b')
+    expect(viewerTabs.value[0].fourDPhaseIndex).toBe(0)
+    expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('ax-a')
+  })
+
+  it.each(['complete', 'reject', 'retry', 'moved', 'reopened'] as const)(
+    'rolls back a deferred 4D selection at registration and isolates its late planes (%s)',
+    async outcome => {
+      const { open, views, viewerTabs, activeTabKey, creates, stage, onViewUnavailable } = delayedFourDOpen()
+      try {
+        const opening = open()
+        await vi.waitFor(() => expect(creates).toHaveLength(3))
+        creates.forEach(plane => plane.ok())
+        await opening
+        const { key, viewportViewIds } = viewerTabs.value[0]
+        const pending = views.setFourDPhase(key, 1)
+        await vi.waitFor(() => expect(creates).toHaveLength(6))
+        expect(viewerTabs.value[0].fourDPhaseIndex).toBe(1)
+        expect(viewerTabs.value[0].viewportViewIds).toEqual(viewportViewIds)
+        const current = views.interruptFourDTab(viewerTabs.value[0])
+        const restored = viewerTabs.value[0].fourDPhaseIndex
+        const status = viewerTabs.value[0].fourDPhaseCache?.['1'].status
+        let syncId: string | undefined
+        if (outcome === 'moved') activeTabKey.value = 'other'
+        if (outcome === 'reopened') {
+          views.closeTab(key)
+          const reopening = open()
+          await vi.waitFor(() => expect(creates).toHaveLength(9))
+          creates.slice(6).forEach(plane => plane.ok())
+          await reopening
+          expect(current()).toBe(false)
+        }
+        if (outcome === 'retry') {
+          emitViewOperationWithAckMock.mockImplementation(async payload => {
+            if (payload.opType === 'mprStateSync') syncId = payload.interactionId
+            return true
+          })
+          await views.setFourDPhase(key, 1)
+        }
+        creates.slice(3, 6).forEach(plane => outcome === 'reject' ? plane.fail() : plane.ok())
+        if (outcome === 'retry') {
+          await vi.waitFor(() => expect(syncId).toBeTruthy())
+          for (const { id } of creates.slice(3, 6)) {
+            views.updateTabImage(key, { viewId: id, interactionId: syncId }, new Uint8Array(), {}, 'synced-' + id)
+          }
+        }
+        await pending
+        expect(restored).toBe(0)
+        expect(status).toBe('pending')
+        expect(viewerTabs.value[0].fourDPhaseIndex).toBe(outcome === 'retry' ? 1 : 0)
+        const index = outcome === 'retry' ? 3 : outcome === 'reopened' ? 6 : 0
+        expect(viewerTabs.value[0].viewportViewIds?.['mpr-ax']).toBe('created-' + index)
+        expect(activeTabKey.value).toBe(outcome === 'moved' ? 'other' : key)
+        expect(onViewUnavailable).not.toHaveBeenCalled()
+      } finally {
+        stage.remove()
+      }
+    }
+  )
+
+  it('does not infer a displayed phase from a single plane during registration', async () => {
+    const { tab, views, viewerTabs } = warmPhases()
+    delete viewerTabs.value[0].fourDPhaseViewIds!['1']
+    delete viewerTabs.value[0].fourDPhaseCache!['1']
+    let release!: () => void
+    const delayed = new Promise<void>(resolve => { release = resolve })
+    postApiMock.mockImplementation(async (_id, payload) => {
+      await delayed
+      return { viewId: 'late-' + payload.viewType }
+    })
+    const selection = views.setFourDPhase(tab.key, 1)
+    await vi.waitFor(() => expect(viewerTabs.value[0].fourDPhaseIndex).toBe(1))
+    const current = viewerTabs.value[0]
+    current.viewportViewIds = { ...current.viewportViewIds, 'mpr-sag': 'sag-b' }
+    views.interruptFourDTab(current)
+    release()
+    await selection
+    expect(viewerTabs.value[0].fourDPhaseIndex).toBe(1)
+  })
+
+  it('checks the latest manifest after a registration without accepting a late pre-upload response', async () => {
+    const { tab, views, seriesList, viewerTabs, onViewUnavailable } = warmPhases()
+    const previous = { ...createSeriesItem(tab.seriesId), isFourDSeries: true, fourDPhaseCount: 2,
+      fourDPhases: tab.fourDPhaseItems, viewCapabilities: { '4d': { supported: true } } }
+    seriesList.value = [previous]
+    let resolve!: () => void
+    postApiMock.mockImplementationOnce(() => new Promise(done => {
+      resolve = () => done(previous)
+    })).mockResolvedValueOnce({
+      seriesId: tab.seriesId, isFourDSeries: false, fourDPhaseCount: 0, fourDPhases: [],
+      viewCapability: { supported: false, blockedCode: 'phase-source-conflict' }
+    }).mockResolvedValue({ok: true})
+    const old = views.verifyFourDTab(tab.key)
+    await vi.waitFor(() => expect(resolve).toBeTypeOf('function'))
+    const current = views.interruptFourDTab(tab)
+    expect(current()).toBe(true)
+    expect(await views.verifyFourDTab(tab.key, { passive: true })).toBe(false)
+    resolve()
+    expect(await old).toBe(false)
+    expect(current()).toBe(false)
+    expect(viewerTabs.value).toHaveLength(0)
+    expect(seriesList.value[0].isFourDSeries).toBe(false)
+    expect(onViewUnavailable).toHaveBeenCalledExactlyOnceWith({ viewType: '4D', blockedCode: 'phase-source-conflict' })
+  })
+
+  it('does not infer a source conflict or close the view if the passive check fails', async () => {
+    const { tab, views, viewerTabs, onViewUnavailable } = warmPhases()
+    postApiMock.mockRejectedValueOnce({ response: { status: 503 } })
+    expect(await views.verifyFourDTab(tab.key, { passive: true })).toBe(false)
+    expect(viewerTabs.value).toHaveLength(1)
+    expect(onViewUnavailable).not.toHaveBeenCalled()
+  })
+
+  it('shares a single check for rapid 4D selections and accepts only the last one', async () => {
+    const { tab, views, seriesList } = warmPhases()
+    const series = { ...createSeriesItem(tab.seriesId), isFourDSeries: true, fourDPhaseCount: 2,
+      fourDPhases: tab.fourDPhaseItems, viewCapabilities: { '4d': { supported: true } } }
+    seriesList.value = [series]
+    postApiMock.mockResolvedValueOnce(series)
+    expect(await Promise.all([views.verifyFourDTab(tab.key), views.verifyFourDTab(tab.key)])).toEqual([false, true])
+    expect(postApiMock).toHaveBeenCalledOnce()
+  })
+
+  it('commits MPR annotations only in the 4D phase that supplied the image', () => {
+    const { tab, views, viewerTabs } = warmPhases()
+    const arrow: AnnotationOverlay = {
+      annotationId: 'phase2', toolType: 'arrow', points: [{ x: .3, y: .2 }, { x: .5, y: .6 }],
+      color: '#ffffff', text: 'Phase B', size: 'md', scope: 'image', sliceIndex: 1
+    }
+    views.updateTabImage(tab.key, { viewId: 'ax-b', imageFormat: 'png', annotations: [arrow] }, new Uint8Array([1]))
+    const cache = viewerTabs.value[0]!.fourDPhaseCache
+    expect(cache?.['1']?.viewportAnnotations?.['mpr-ax']).toEqual([arrow])
+    expect(cache?.['0']?.viewportAnnotations?.['mpr-ax'] ?? []).toEqual([])
+    expect(viewerTabs.value[0]!.viewportAnnotations?.['mpr-ax'] ?? []).toEqual([])
+  })
+
   it('does not bind the intermediate warm phase after the user has already returned to A', async () => {
     const {tab,views,viewerTabs}=warmPhases()
     const switching=views.setFourDPhase(tab.key,1)
@@ -913,6 +2365,28 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     views.invalidateFourDMprState(tab.key)
     views.updateTabImage(tab.key, {viewId:'ax-b',mprRevision:1}, new Uint8Array(), {}, 'old-B')
     expect(viewerTabs.value[0].fourDPhaseCache?.['1']?.status).not.toBe('ready')
+  })
+
+  it('does not combine two 4D phases with equal interaction and revision numbers', async () => {
+    let index = 0
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:frame-' + ++index, revokeObjectURL: vi.fn() })
+    vi.stubGlobal('Image', class { decode() { return Promise.resolve() } })
+    const { tab, views, viewerTabs } = warmPhases()
+    const send = (phase: string, plane: string) => views.queueMprFrameBatch(tab.key, {
+      viewId: plane + '-' + phase, interactionId: 'drag', mprRevision: 23, mprBatchId: 'drag:23:final',
+      mprBatchFinal: true, mprBatchViewportKeys: ['mpr-ax','mpr-cor'], imageFormat: 'webp'
+    }, new Uint8Array([1]), {})
+    send('a', 'ax')
+    send('b', 'cor')
+    await flushPromises()
+    expect(index).toBe(0)
+    send('a', 'cor')
+    await flushPromises()
+    expect(viewerTabs.value[0].fourDPhaseCache?.['0']?.viewportMprImageRevisions?.['mpr-cor']).toBe(23)
+    expect(viewerTabs.value[0].fourDPhaseCache?.['1']?.viewportMprImageRevisions?.['mpr-cor']).toBeUndefined()
+    send('b', 'ax')
+    await flushPromises()
+    expect(viewerTabs.value[0].fourDPhaseCache?.['1']?.viewportMprImageRevisions?.['mpr-ax']).toBe(23)
   })
 
   it('decodes interleaved crosshair batches independently for different 4D phase groups', async () => {
@@ -1184,6 +2658,67 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     expect(viewerTabs.value[0].windowLabel).toBe('WW 0.0147  WL 0.0075')
   })
 
+  it.each([
+    'subscribed', 'no presented image', 'missing version', 'same size', 'no handshake', 'legacy response',
+    'no response', 'rejected size', 'another view', 'disconnected', 'new SID', 'new engine', 'closed', 'other tab',
+    'negotiating', 'WebRTC', 'switch to WebRTC', 'reconnected'
+  ])('asks for a missing subscription only on a confirmed WebP volume resize (%s)', async scenario => {
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      queueMicrotask(() => callback(0))
+      return 1
+    })
+    const stage = createSingleViewportStage(390, 660)
+    stage.dataset.viewportKey = 'volume'
+    const tab = createVolumeTab()
+    const { views, activeTabKey } = createLifecycleHarness([tab], tab.key, undefined, undefined, stage)
+    socketMock.id = 'sid'
+    conditionalFirstFrame.mockReturnValue(true)
+    const accepted = { success: true, viewId: tab.viewId, supportsConditionalBind: true }
+    postApiMock.mockResolvedValue(accepted)
+    const unregister = registerPresentedExportPane({
+      matches: (id, key) => id === tab.viewId && key === 'volume',
+      readIdentity: () => scenario === 'no presented image' ? null
+        : { mode: 'remote', frameId: 'frame', dataVersion: scenario === 'missing version' ? '' : 'volume::' + 'a'.repeat(64) },
+      read: () => null, readNumericCorners: () => null
+    })
+    try {
+      await views.renderTab(tab.key)
+      expect(bindViewMock).toHaveBeenCalledExactlyOnceWith(tab.viewId)
+      bindViewMock.mockClear()
+      if (scenario !== 'same size') stage.getBoundingClientRect = () => new DOMRect(0, 0, 660, 390)
+      if (scenario === 'no handshake') conditionalFirstFrame.mockReturnValue(false)
+      if (scenario === 'WebRTC') transportMode.value = 'webrtc'
+      if (scenario === 'negotiating') views.rebindOpenViews({ deferVolumes: true })
+      postApiMock.mockImplementationOnce(async () => {
+        if (scenario === 'no response') return undefined
+        if (scenario === 'legacy response') return { success: true, viewId: tab.viewId }
+        if (scenario === 'rejected size') return { ...accepted, success: false }
+        if (scenario === 'another view') return { ...accepted, viewId: 'other' }
+        if (scenario === 'closed') views.closeTab(tab.key)
+        if (scenario === 'other tab') activeTabKey.value = 'other'
+        if (scenario === 'disconnected') socketMock.connected = false
+        if (scenario === 'new SID') socketMock.id = 'replacement'
+        if (scenario === 'new engine') socketMock.io.engine = {}
+        if (scenario === 'switch to WebRTC') transportMode.value = 'webrtc'
+        if (scenario === 'reconnected') views.rebindOpenViews()
+        return accepted
+      })
+      await views.renderTab(tab.key, scenario === 'same size')
+      if (scenario === 'subscribed') {
+        expect(bindViewMock).toHaveBeenCalledExactlyOnceWith(tab.viewId, 'webp', 'if-unbound')
+      } else if (scenario === 'closed') {
+        expect(bindViewMock).not.toHaveBeenCalled()
+      } else if (scenario === 'reconnected') {
+        expect(bindViewMock.mock.calls).toEqual([[tab.viewId], [tab.viewId]])
+      } else {
+        expect(bindViewMock).toHaveBeenCalledExactlyOnceWith(tab.viewId)
+      }
+    } finally {
+      unregister()
+      stage.remove()
+    }
+  })
+
   it('opens a 3D tab by creating a backend view and selecting the volume viewport', async () => {
     postApiMock.mockResolvedValueOnce({ viewId: 'created-volume-view' })
     const series = createSeriesItem('open-series')
@@ -1260,13 +2795,156 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     expect(postApiMock).toHaveBeenCalledOnce()
     expect(postApiMock).toHaveBeenCalledWith('GetFourDPhasesApiV1DicomFourDPhasesPost', {
       seriesId: series.seriesId
-    })
+    }, expect.objectContaining({ headers: { [WORKSPACE_HEADER]: getWorkspaceId() } }))
     expect(viewerTabs.value).toEqual([])
     expect(onViewUnavailable).toHaveBeenCalledWith({
       viewType: '4D',
       blockedCode: 'phase-mpr-unavailable',
       detail: 'Phase 25%: irregular slice spacing.'
     })
+  })
+
+  it('keeps the active stack when another import withdrew a formerly supported cycle', async () => {
+    const stack = createStackTab()
+    const series = createSeriesItem(stack.seriesId)
+    Object.assign(series, {
+      isFourDSeries: true, fourDPhaseCount: 2,
+      fourDPhases: [{ phaseIndex: 0, label: 'A', seriesId: stack.seriesId }, { phaseIndex: 1, label: 'B', seriesId: 'other' }],
+      viewCapabilities: { '4d': { supported: true } }
+    })
+    const h = createLifecycleHarness([stack], stack.key, [series])
+    const activated: string[] = []
+    const stop = watch(h.activeTabKey, key => activated.push(key), { flush: 'sync' })
+    postApiMock.mockResolvedValueOnce({
+      seriesId: series.seriesId, isFourDSeries: false, fourDPhaseCount: 0, fourDPhases: [],
+      viewCapability: { supported: false, blockedCode: 'not-four-d-series' }
+    }).mockResolvedValue({ ok: false })
+    try {
+      await h.views.openSeriesView(series.seriesId, '4D')
+      expect(postApiMock).toHaveBeenCalledOnce()
+      expect(h.ensureSeriesCornerInfo).not.toHaveBeenCalled()
+      expect(activated).toEqual([])
+      expect(h.viewerTabs.value).toEqual([stack])
+      expect(h.activeViewportKey.value).toBe('single')
+      expect(h.onViewUnavailable).toHaveBeenCalledWith(expect.objectContaining({ blockedCode: 'not-four-d-series' }))
+      expect(h.isViewLoading.value).toBe(false)
+    } finally {
+      stop()
+    }
+  })
+
+  it.each(['switch-back', 'new-source'])('ignores a late positive 4D response after %s', async action => {
+    const stack = createStackTab()
+    const series = createSeriesItem(stack.seriesId)
+    const h = createLifecycleHarness([stack], stack.key, [series])
+    let resolve!: () => void
+    postApiMock.mockImplementationOnce(() => new Promise(done => {
+      resolve = () => done({
+        seriesId: series.seriesId, isFourDSeries: true, fourDPhaseCount: 2,
+        fourDPhases: [{ phaseIndex: 0, label: 'A', seriesId: stack.seriesId }, { phaseIndex: 1, label: 'B', seriesId: 'other' }]
+      })
+    }))
+    const pending = h.views.openSeriesView(series.seriesId, '4D')
+    await vi.waitFor(() => expect(resolve).toBeTypeOf('function'))
+    if (action === 'switch-back') {
+      h.activeTabKey.value = 'other'
+      h.activeTabKey.value = stack.key
+    } else {
+      h.seriesList.value = [{ ...series, sourceRevision: 'new', isFourDSeries: false }]
+    }
+    resolve()
+    await pending
+    expect(postApiMock).toHaveBeenCalledOnce()
+    expect(h.viewerTabs.value).toEqual([stack])
+    expect(h.activeTabKey.value).toBe(stack.key)
+    if (action === 'new-source') expect(h.seriesList.value[0].isFourDSeries).toBe(false)
+  })
+
+  it.each(['workspace', 'server-and-back'])('drops a late 4D manifest when switching %s', async action => {
+    const stack = createStackTab()
+    const series = { ...createSeriesItem(stack.seriesId), isFourDSeries: true }
+    const h = createLifecycleHarness([stack], stack.key, [series])
+    const oldBase = getApiBaseURL(), oldWorkspace = getWorkspaceId()
+    let resolve!: () => void
+    postApiMock.mockImplementationOnce(() => new Promise(done => {
+      resolve = () => done({ seriesId: stack.seriesId, isFourDSeries: false, fourDPhases: [] })
+    }))
+    try {
+      const pending = h.views.openSeriesView(stack.seriesId, '4D')
+      await vi.waitFor(() => expect(resolve).toBeTypeOf('function'))
+      if (action === 'workspace') resetWorkspaceIdentityForTest('different-workspace')
+      else {
+        setApiBaseURL('http://127.0.0.1:27889/api/v1')
+        setApiBaseURL(oldBase)
+      }
+      resolve()
+      await pending
+      expect(h.seriesList.value).toEqual([series])
+      expect(h.viewerTabs.value).toEqual([stack])
+      expect(h.onViewUnavailable).not.toHaveBeenCalled()
+    } finally {
+      resetWorkspaceIdentityForTest(oldWorkspace)
+      setApiBaseURL(oldBase)
+    }
+  })
+
+  it.each(['new', 'active', 'away-and-back'])('reports a conflicting 4D source only for the current %s request', async status => {
+    const stack = createStackTab(), cycle = createMprTab()
+    cycle.viewType = '4D'
+    cycle.seriesId = stack.seriesId
+    cycle.fourDPhaseViewIds = { '0': cycle.viewportViewIds! }
+    const series = { ...createSeriesItem(stack.seriesId), isFourDSeries: true }
+    const h = status === 'new'
+      ? createLifecycleHarness([stack], stack.key, [series])
+      : createLifecycleHarness([stack, cycle], cycle.key, [series])
+    let resolve!: () => void
+    postApiMock.mockImplementationOnce(() => new Promise(done => {
+      resolve = () => done({
+        seriesId: series.seriesId, isFourDSeries: false, fourDPhaseCount: 0, fourDPhases: [],
+        viewCapability: { supported: false, blockedCode: 'phase-source-conflict', blockedReason: 'private path' }
+      })
+    })).mockResolvedValue({ ok: true })
+    const check = status === 'new' ? h.views.openSeriesView(series.seriesId, '4D') : h.views.verifyFourDTab(cycle.key)
+    await vi.waitFor(() => expect(resolve).toBeTypeOf('function'))
+    if (status === 'away-and-back') {
+      h.activeTabKey.value = stack.key
+      h.activeTabKey.value = cycle.key
+    }
+    resolve()
+    await check
+    expect(h.viewerTabs.value).toEqual([stack])
+    expect(h.activeTabKey.value).toBe(stack.key)
+    expect(h.seriesList.value[0].viewCapabilities?.['4d']?.blockedCode).toBe('phase-source-conflict')
+    expect(h.onViewUnavailable).toHaveBeenCalledTimes(status === 'away-and-back' ? 0 : 1)
+    if (status !== 'away-and-back') {
+      expect(h.onViewUnavailable).toHaveBeenCalledWith({ viewType: '4D', blockedCode: 'phase-source-conflict' })
+    }
+    expect(postApiMock.mock.calls.some(([name]) => name.includes('CreateView'))).toBe(false)
+  })
+
+  it.each(['withdrawn', 'replaced', 'unsupported'])('disposes an open %s cycle but retains the independent stack', async status => {
+    const stack = createStackTab(), cycle = createMprTab()
+    cycle.viewType = '4D'
+    cycle.seriesId = stack.seriesId
+    cycle.fourDPhaseViewIds = { '0': cycle.viewportViewIds! }
+    cycle.fourDPhaseItems = [
+      { phaseIndex: 0, seriesId: stack.seriesId, label: 'A', stablePhaseKey: 'a'.repeat(64) },
+      { phaseIndex: 1, seriesId: 'other', label: 'B', stablePhaseKey: 'b'.repeat(64) }
+    ]
+    const series = { ...createSeriesItem(stack.seriesId), isFourDSeries: true }
+    postApiMock.mockResolvedValueOnce(status === 'withdrawn' ? {
+      seriesId: series.seriesId, isFourDSeries: false, fourDPhaseCount: 0, fourDPhases: []
+    } : {
+      seriesId: series.seriesId, isFourDSeries: true, fourDPhaseCount: 2,
+      fourDPhases: status === 'unsupported' ? cycle.fourDPhaseItems :
+        [cycle.fourDPhaseItems[0], { ...cycle.fourDPhaseItems[1], stablePhaseKey: 'c'.repeat(64) }],
+      viewCapability: { supported: status !== 'unsupported' }
+    }).mockResolvedValue({ ok: true })
+    const h = createLifecycleHarness([stack, cycle], stack.key, [series])
+    await h.views.openSeriesView(series.seriesId, '4D')
+    expect(h.viewerTabs.value).toEqual([stack])
+    expect(h.activeTabKey.value).toBe(stack.key)
+    await vi.waitFor(() => expect(postApiMock).toHaveBeenCalledWith('CloseViewApiV1ViewClosePost', { viewId: 'mpr-ax-view' }))
   })
 
   it('releases partially created MPR views and closes the unfinished tab', async () => {
@@ -1372,6 +3050,51 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
         petControlWindowMax: 30
       })
     )
+  })
+
+  it.each(['missing', 'wrong', 'matched'] as const)('checks the montage source before using its window (%s)', async evidence => {
+    const version = 'volume::' + 'a'.repeat(64)
+    const { viewerTabs, views } = createLifecycleHarness([], '',
+      [{ ...createSeriesItem('ct-series'), dataVersion: version }], 'ct-series')
+    const headers = new Headers()
+    if (evidence !== 'missing') headers.set('X-DicomVision-Data-Version',
+      evidence === 'matched' ? version : 'volume::' + 'b'.repeat(64))
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      seriesId: 'ct-series', modality: 'CT', windowInfo: { ww: 527, wl: 65 }
+    }, { headers })))
+    await views.openSeriesView('ct-series', 'Montage')
+    const tab = viewerTabs.value.find(t => t.viewType === 'Montage')!
+    if (evidence === 'matched') {
+      expect(tab.currentWindowInfo).toMatchObject({ ww: 527, wl: 65 })
+      expect(tab.montageDataVersion).toBe(version)
+    } else {
+      expect(tab.montageDisplayConfigError).toMatch(
+        evidence === 'missing' ? /更新服务|Update the server/ : /刷新序列|Refresh the series/
+      )
+      expect(tab.currentWindowInfo?.ww).not.toBe(527)
+    }
+  })
+
+  it.each([true, false])('does not let an old montage retry write to the reopened tab (success=%s)', async ok => {
+    const { viewerTabs, views } = createLifecycleHarness([], '', [createSeriesItem('ct-series')], 'ct-series')
+    stubMontageDisplayConfig()
+    await views.openSeriesView('ct-series', 'Montage')
+    const key = viewerTabs.value.find(t => t.viewType === 'Montage')!.key
+    let finish!: (value: Response) => void
+    const late = vi.fn(() => new Promise<Response>(resolve => { finish = resolve }))
+    vi.stubGlobal('fetch', late)
+    const first = views.retryMontageDisplayConfig(key)
+    expect(late).toHaveBeenCalledOnce()
+    views.closeTab(key)
+    stubMontageDisplayConfig({ windowInfo: { ww: 615, wl: 52 } })
+    await views.openSeriesView('ct-series', 'Montage')
+    const current = () => viewerTabs.value.find(t => t.key === key)!
+    expect(current().currentWindowInfo?.ww).toBe(615)
+    finish(Response.json({ seriesId: 'ct-series', modality: 'CT', windowInfo: { ww: 378, wl: 17 } },
+      { status: ok ? 200 : 409 }))
+    await first
+    expect(current().montageDisplayConfigError).toBeFalsy()
+    expect(current().currentWindowInfo).toMatchObject({ ww: 615, wl: 52 })
   })
 
   it('inherits a same-series CT stack pseudocolor when creating a montage tab even if another tab is active', async () => {
@@ -1587,6 +3310,27 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
       'mpr-cor': 'rainbow',
       'mpr-sag': 'rainbow'
     })
+  })
+
+  it('keeps a plane selected before MPR viewport creation finishes', async () => {
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      callback(0)
+      return 1
+    })
+    const stack = createStackTab()
+    const { views, activeViewportKey, viewerTabs } = createLifecycleHarness([stack], stack.key)
+    const ids = ['ax-view', 'cor-view', 'sag-view']
+    postApiMock.mockImplementation(async (operation: string) => {
+      if (operation !== 'CreateViewApiV1ViewCreatePost') return { success: true }
+      if (ids.length === 3) activeViewportKey.value = 'mpr-sag'
+      return { viewId: ids.shift() }
+    })
+
+    await views.openSeriesView('ct-series', 'MPR')
+
+    expect(ids).toHaveLength(0)
+    expect(viewerTabs.value.find(tab => tab.viewType === 'MPR')?.viewportViewIds?.['mpr-sag']).toBe('sag-view')
+    expect(activeViewportKey.value).toBe('mpr-sag')
   })
 
   it('inherits the same-series CT stack pseudocolor across all MPR viewports', async () => {
@@ -1806,6 +3550,115 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     ])
   })
 
+  it('revokes hidden tag tables and their paths on a backend change even when the owner immediately returns', async () => {
+    const initial = getApiBaseURL()
+    const scope = effectScope()
+    const tab = { ...createTagTab(), tagFilePath: 'private.dcm', tagSelectedIndex: 1, tagSopInstanceUid: '1.2.3' }
+    try {
+      const { viewerTabs, views } = scope.run(() => createLifecycleHarness([createStackTab(), tab], 'stack-tab'))!
+      setApiBaseURL('http://127.0.0.1:19844/api/v1')
+      setApiBaseURL(initial)
+      expect(viewerTabs.value[1]).toMatchObject({
+        tagItems: [], tagFilePath: null, tagSelectedIndex: undefined, tagSourceStatus: 'changed',
+        tagIndex: 0, tagTotal: 0, tagDataVersion: null, tagSopInstanceUid: null
+      })
+      expect(viewerTabs.value[1].tagLoadError).toBeTruthy()
+      const requests = postApiMock.mock.calls.length
+      await views.setTagTabIndex(tab.key, 2)
+      expect(postApiMock.mock.calls).toHaveLength(requests)
+    } finally {
+      scope.stop()
+      setApiBaseURL(initial)
+    }
+  })
+
+  it('binds tags to the displayed instance even when returning to an open tag tab and the list is newer', async () => {
+    const version = 'volume::' + 'a'.repeat(64)
+    const unregister = registerPresentedExportPane({
+      matches: (id, key) => id === 'stack-view' && key === 'single',
+      readIdentity: () => ({ mode: 'remote', frameId: 'f', dataVersion: version,
+        stackSource: { index: 2, total: 3, sopInstanceUid: '1.2.4' } }),
+      read: () => null, readNumericCorners: () => null
+    })
+    try {
+      const tab = createTagTab()
+      const { viewerTabs, views } = createLifecycleHarness(
+        [createStackTab(), tab], 'stack-tab', [{ ...createSeriesItem('ct-series'), dataVersion: 'volume::' + 'b'.repeat(64) }]
+      )
+      postApiMock.mockResolvedValueOnce({ seriesId: 'ct-series', dataVersion: version, index: 2, total: 3, sopInstanceUid: '1.2.4', items: [] })
+      await views.openSeriesView('ct-series', 'Tag')
+      expect(postApiMock.mock.calls.at(-1)?.[1]).toEqual({ seriesId: 'ct-series', index: 2, expectedDataVersion: version })
+      expect(viewerTabs.value[1]).toMatchObject({ tagIndex: 2, tagDataVersion: version, tagSourceStatus: 'verified' })
+    } finally { unregister() }
+  })
+
+  it.each([
+    ['wrong version', { dataVersion: 'volume::' + 'b'.repeat(64) }, 'changed'],
+    ['malformed version', { dataVersion: '' }, 'changed'],
+    ['no version from earlier server', {}, 'unsupported']
+  ] as const)('retains the last table on %s', async (_, receipt, status) => {
+    const tab = createTagTab()
+    const { viewerTabs, views } = createLifecycleHarness([tab], tab.key)
+    postApiMock.mockResolvedValueOnce({ seriesId: 'ct-series', ...receipt, index: 1, total: 3, items: [{ value: 'wrong' }] })
+    await views.setTagTabIndex(tab.key, 1)
+    expect(postApiMock.mock.calls.at(-1)?.[1]).toMatchObject({ expectedDataVersion: tab.tagDataVersion })
+    expect(viewerTabs.value[0]).toMatchObject({ tagIndex: 0, tagSourceStatus: status, tagItems: [{ value: 'Patient CT' }] })
+    expect(viewerTabs.value[0].tagLoadError).toBeTruthy()
+  })
+
+  it.each(['legacy', 'mismatch', 'missing', 'invalid', 'downgrade'])('allows only an exact original SOP in read-only legacy mode (%s)', async kind => {
+    const uid = kind === 'invalid' ? '0.0' : '1.2.4'
+    const version = 'volume::' + 'a'.repeat(64)
+    const unregister = registerPresentedExportPane({
+      matches: (id, key) => id === 'stack-view' && key === 'single',
+      readIdentity: () => ({ mode: 'numeric', frameId: 'frame', dataVersion: version,
+        stackSource: { index: 1, total: 3, sopInstanceUid: uid } }),
+      read: () => null, readNumericCorners: () => null
+    })
+    try {
+      const { viewerTabs, views } = createLifecycleHarness([createStackTab()], 'stack-tab',
+        [{ ...createSeriesItem('ct-series'), ...(kind === 'downgrade' && {dataVersion:version}) }])
+      const sopInstanceUid = kind === 'mismatch' ? '1.2.5' : kind === 'missing' ? undefined : uid
+      postApiMock.mockResolvedValueOnce({ seriesId: 'ct-series', index: 1, total: 3, sopInstanceUid, items: [{ value: 'legacy' }] })
+      await views.openSeriesView('ct-series', 'Tag')
+      const result = viewerTabs.value.at(-1)!
+      if (kind === 'legacy') {
+        expect(result).toMatchObject({ tagSourceStatus: 'unverified', tagIndex: 1, tagItems: [{ value: 'legacy' }] })
+        await views.setTagTabIndex(result.key, 2)
+        expect(postApiMock).toHaveBeenCalledTimes(1)
+      } else {
+        expect(result.tagItems).toEqual([])
+        expect(result.tagLoadError).toBeTruthy()
+      }
+    } finally { unregister() }
+  })
+
+  it('reopens a reconstruction at the manually chosen item, never the background stack position', async () => {
+    const tab = createTagTab()
+    const original = { ...createStackTab(), sliceLabel: '3 / 3' }
+    const { viewerTabs, views, activeTabKey, activeViewportKey } = createLifecycleHarness(
+      [original, { ...original, key: 'volume', viewId: 'vol', viewType: '3D' }], 'volume'
+    )
+    const unregister = registerPresentedExportPane({
+      matches: (id, key) => id === 'vol' && key === 'volume',
+      readIdentity: () => ({ mode: 'remote', frameId: 'f', dataVersion: tab.tagDataVersion! }),
+      read: () => null, readNumericCorners: () => null
+    })
+    try {
+      const item = (index: number) => ({ seriesId: 'ct-series', index, dataVersion: tab.tagDataVersion, total: 3, items: [{ value: 'ok' }] })
+      postApiMock.mockResolvedValueOnce(item(0)).mockResolvedValueOnce(item(1)).mockResolvedValueOnce(item(1))
+      activeViewportKey.value = 'volume'
+      await views.openSeriesView('ct-series', 'Tag')
+      expect(postApiMock.mock.calls.at(-1)?.[1]).toMatchObject({ index: 0 })
+      await views.setTagTabIndex(activeTabKey.value, 1)
+      activeTabKey.value = 'volume'
+      activeViewportKey.value = 'volume'
+      await views.openSeriesView('ct-series', 'Tag')
+      expect(postApiMock.mock.calls.at(-1)?.[1]).toMatchObject({ index: 1 })
+      expect(viewerTabs.value.at(-1)).toMatchObject({ tagIndex: 1, tagSelectedIndex: 1 })
+    } finally { unregister() }
+  })
+
   it('keeps the previous Tag instance visible while the next instance is loading', async () => {
     let resolveRequest: ((value: unknown) => void) | undefined
     const pendingResponse = new Promise((resolve) => {
@@ -1824,6 +3677,8 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     })
 
     resolveRequest?.({
+      seriesId: tagTab.seriesId,
+      dataVersion: tagTab.tagDataVersion,
       index: 1,
       total: 3,
       items: [{ tag: '(0008,0060)', name: 'Modality', keyword: 'Modality', vr: 'CS', value: 'CT' }]
@@ -1835,6 +3690,35 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
       tagIsLoading: false,
       tagItems: [{ value: 'CT' }]
     })
+  })
+
+  it.each([
+    ['different series', { seriesId: 'other', index: 1, total: 3 }],
+    ['wrong instance', { seriesId: 'ct-series', index: 2, total: 3 }],
+    ['invalid total', { seriesId: 'ct-series', index: 1, total: 1 }],
+    ['missing source', { index: 1, total: 3 }],
+    ['service failure', null]
+  ] as const)('rejects an unconfirmed tag response (%s) without exposing transport details', async (_, reply) => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const tab = createTagTab()
+      const { viewerTabs, views } = createLifecycleHarness([tab], tab.key)
+      if (reply) postApiMock.mockResolvedValueOnce({ ...reply, items: [{ value: 'wrong item' }] })
+      else postApiMock.mockRejectedValueOnce(new Error('/synthetic/secrets.dcm'))
+      await views.setTagTabIndex(tab.key, 1)
+      expect(viewerTabs.value[0]).toMatchObject({
+        tagIndex: 0, tagTotal: 3, tagIsLoading: false, tagItems: [{ value: 'Patient CT' }]
+      })
+      expect(viewerTabs.value[0].tagLoadError).toMatch(/DICOM 标签加载失败|Failed to load DICOM tags/)
+      expect(JSON.stringify(error.mock.calls)).not.toContain('secrets.dcm')
+      postApiMock.mockResolvedValueOnce({ seriesId: tab.seriesId, index: 1, total: 3, dataVersion: tab.tagDataVersion, items: [{ value: 'confirmed' }] })
+      await views.setTagTabIndex(tab.key, 1)
+      expect(viewerTabs.value[0]).toMatchObject({
+        tagIndex: 1, tagLoadError: null, tagItems: [{ value: 'confirmed' }]
+      })
+    } finally {
+      error.mockRestore()
+    }
   })
 
   it('keeps a live 3D backend view when converting a volume tab to Layout', async () => {
@@ -2171,6 +4055,62 @@ describe('useViewerWorkspaceViews overlay payload preservation', () => {
     expect(tab.initialWindowInfo).toEqual({ ww: 900, wl: 120 })
   })
 
+  it.each([
+    [0.0147, 700.00049, 'W: 0.0147 L: 700'],
+    [0.0147, 699.99951, 'W: 0.0147 L: 700'],
+    [1.0000001, 0.50000002, 'W: 1 L: 0.5'],
+    [1, -700.88433, 'W: 1 L: -700.884']
+  ] as const)('uses the same frame’s WW %s and WL %s instead of the rounded bitmap caption', (ww, wl, caption) => {
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:stack', revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createStackHarness()
+    const cornerInfo = { ...createEmptyCornerInfo(), bottomLeft: ['2mm', caption], tags: { windowLevel: [caption] } }
+    views.updateTabImage('stack-tab', {
+      viewId: 'stack-view', imageFormat: 'png', window_info: { ww, wl }, cornerInfo
+    }, new Uint8Array([1]))
+    const tab = viewerTabs.value[0]
+    expect(tab.currentWindowInfo).toEqual({ ww, wl })
+    expect(tab.windowLabel).toBe(`WW ${ww}  WL ${wl}`)
+    expect(tab.cornerInfo.tags?.windowLevel).toEqual([`W: ${ww} L: ${wl}`])
+    expect(tab.cornerInfo.bottomLeft).toEqual(['2mm', `W: ${ww} L: ${wl}`])
+    expect(cornerInfo.tags.windowLevel).toEqual([caption])
+  })
+
+  it.each(['VOI LUT', 'SUVbw:0.00--4.49g/ml', 'W: 1 L: 0.5 (custom)'])('retains a non-scalar caption %s', caption => {
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:stack', revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createStackHarness()
+    views.updateTabImage('stack-tab', {
+      viewId: 'stack-view', imageFormat: 'png', window_info: { ww: 1, wl: 0.50000002 },
+      cornerInfo: { ...createEmptyCornerInfo(), bottomLeft: [caption], tags: { windowLevel: [caption] } }
+    }, new Uint8Array([1]))
+    expect(viewerTabs.value[0].cornerInfo.tags?.windowLevel).toEqual([caption])
+  })
+
+  it('does not fill in a missing level from another image of the same stack', () => {
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:stack', revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createStackHarness()
+    const frame = { viewId: 'stack-view', imageFormat: 'png' as const }
+    views.updateTabImage('stack-tab', { ...frame, window_info: { ww: 1, wl: 0.50000002 } }, new Uint8Array([1]))
+    const caption = 'W: 1 L: 0.3'
+    views.updateTabImage('stack-tab', {
+      ...frame,
+      cornerInfo: { ...createEmptyCornerInfo(), bottomLeft: [caption], tags: { windowLevel: [caption] } }
+    }, new Uint8Array([2]))
+    expect(viewerTabs.value[0].cornerInfo.tags?.windowLevel).toEqual([caption])
+  })
+
+  it('restores a rounded MPR caption from the matching viewport revision only', () => {
+    const { viewerTabs, views } = createMprHarness()
+    const caption = 'WW 1  WL 0.5'
+    const update = (mprRevision: number, wl: number) => views.updateMprState('mpr-tab', {
+      viewId: 'mpr-ax-view', mprRevision, window_info: { ww: 1.0000001, wl },
+      cornerInfo: { ...createEmptyCornerInfo(), bottomLeft: [caption], tags: { windowLevel: [caption] } }
+    })
+    update(5, 0.50000003)
+    update(4, 0.50000002)
+    const corner = viewerTabs.value[0].viewportCornerInfos?.['mpr-ax']
+    expect(corner?.tags?.windowLevel).toEqual(['WW 1.0000001  WL 0.50000003'])
+  })
+
   it('preserves decimal window labels and corner tags from image updates', () => {
     let urlIndex = 0
     vi.stubGlobal('URL', {
@@ -2375,6 +4315,35 @@ describe('useViewerWorkspaceViews overlay payload preservation', () => {
     })
   })
 
+  it.each(['3D', 'MPR', 'Layout'] as const)('only uses the pose of the current %s volume raster', viewType => {
+    let id = 0
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:pose-' + ++id, revokeObjectURL: vi.fn() })
+    const tab = createVolumeTab()
+    const { viewerTabs, views } = createVolumeHarness({
+      ...tab, viewType, viewId: viewType === 'Layout' ? '' : tab.viewId,
+      layoutSlots: viewType === 'Layout' ? [{
+        id: 'slot-1-1', row: 0, column: 0, rowSpan: 1, columnSpan: 1,
+        seriesId: tab.seriesId, viewType: '3D', sourceViewType: '3D',
+        viewId: tab.viewId, imageSrc: 'blob:initial', ownsImageSrc: true
+      }] : undefined
+    })
+    const pose = () => {
+      const next = viewerTabs.value[0]!
+      return (viewType === 'Layout' ? next.layoutSlots?.[0] : next)?.orientation?.volumeQuaternion
+    }
+    const first = { ...createEmptyOrientationInfo(), volumeQuaternion: [0, 0, 0, 1] as [number, number, number, number] }
+    const base = { viewId: tab.viewId, imageFormat: 'png' as const }
+    views.updateTabImage(tab.key, { ...base, renderRevision: 1, orientation: first }, new Uint8Array([1]))
+    expect(pose()).toEqual(first.volumeQuaternion)
+    views.updateTabImage(tab.key, { ...base, renderRevision: 2, imageTransport: 'webrtc', fastPreview: true,
+      renderIntent: 'geometry-preview', orientation: { ...first, volumeQuaternion: [0, 0, 1, 0] } }, new Uint8Array())
+    expect(pose()).toEqual(first.volumeQuaternion)
+    views.updateTabImage(tab.key, { ...base, renderRevision: 3 }, new Uint8Array([3]))
+    expect(pose()).toBeNull()
+    views.updateTabImage(tab.key, { ...base, renderRevision: 1, orientation: first }, new Uint8Array([1]))
+    expect(pose()).toBeNull()
+  })
+
   it('preserves the settled 3D image URL for WebRTC metadata-only previews', () => {
     const createObjectURL = vi.fn(() => 'blob:must-not-be-created')
     const revokeObjectURL = vi.fn()
@@ -2540,6 +4509,59 @@ describe('useViewerWorkspaceViews overlay payload preservation', () => {
     expect(layoutCornerInfo?.tags).not.toHaveProperty('windowLevel')
   })
 
+  it('binds render and blend modes to their own 3D layout slot across staggered replies', () => {
+    let index = 0
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:layout-' + ++index, revokeObjectURL: vi.fn() })
+    const tab = createVolumeTab()
+    const { viewerTabs, views } = createVolumeHarness({
+      ...tab, viewType: 'Layout', viewId: '', layoutSlots: ['CT', 'PT'].map((seriesModality, column) => ({
+        id: 'slot-1-' + (column + 1), row: 0, column, rowSpan: 1, columnSpan: 1,
+        seriesModality, viewType: '3D', viewId: seriesModality, seriesId: seriesModality
+      }))
+    })
+    for (const [viewId, render3dMode, blendMode, renderRevision] of [
+      ['CT', 'surface', 'composite', 4], ['PT', 'volume', 'mip', 5], ['PT', 'volume', 'composite', 3]
+    ] as const) {
+      views.updateTabImage(tab.key, {
+        viewId, imageFormat: 'png', renderRevision, render3dMode,
+        volumeValueUnit: viewId === 'CT' ? 'HU' : null,
+        volumeRenderOptions: { removeBed: false, supportsRemoveBed: viewId === 'CT' },
+        volumeConfig: { ...createDefaultVolumeRenderConfig('bone'), blendMode }
+      }, new Uint8Array([renderRevision]))
+    }
+    const updated = viewerTabs.value[0]
+    expect(updated.render3dMode).toBe('surface')
+    expect(updated.volumeValueUnit).toBe('HU')
+    expect(updated.layoutSlots?.[0].volumeValueUnit).toBe('HU')
+    expect(updated.layoutSlots?.[1].volumeValueUnit).toBeNull()
+    expect(updated.layoutSlots?.[1].volumeRenderOptions?.supportsRemoveBed).toBe(false)
+    expect(updated.layoutSlots?.[0]).toMatchObject({ render3dMode: 'surface', volumeRenderConfig: { blendMode: 'composite' } })
+    expect(updated.layoutSlots?.[1]).toMatchObject({ render3dMode: 'volume', volumeRenderConfig: { blendMode: 'mip' } })
+  })
+
+  it('clears both 3D declarations on a new legacy frame even if a preceding frame supported both', () => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:ct'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createVolumeHarness({ ...createVolumeTab(), seriesModality: 'CT' })
+    const frame = {
+      viewId: 'volume-view', imageFormat: 'png' as const, render3dMode: 'surface' as const,
+      volumeRenderOptions: { removeBed: false, supportsRemoveBed: true }
+    }
+    views.updateTabImage('volume-tab', { ...frame, renderRevision: 2, volumeValueUnit: 'HU' }, new Uint8Array([2]))
+    expect(viewerTabs.value[0].volumeValueUnit).toBe('HU')
+    expect(viewerTabs.value[0].volumeRenderOptions?.supportsRemoveBed).toBe(true)
+    views.updateTabImage('volume-tab', { ...frame, renderRevision: 3 }, new Uint8Array([3]))
+    expect(viewerTabs.value[0].volumeValueUnit).toBeNull()
+    expect(viewerTabs.value[0].volumeRenderOptions?.supportsRemoveBed).toBe(true)
+    views.updateTabImage('volume-tab', {
+      ...frame, renderRevision: 4, volumeValueUnit: 'HU', volumeRenderOptions: { removeBed: false }
+    }, new Uint8Array([4]))
+    expect(viewerTabs.value[0].volumeValueUnit).toBe('HU')
+    expect(viewerTabs.value[0].volumeRenderOptions?.supportsRemoveBed).toBeUndefined()
+    views.updateTabImage('volume-tab', { ...frame, renderRevision: 5, volumeRenderOptions: undefined }, new Uint8Array([5]))
+    expect(viewerTabs.value[0].volumeValueUnit).toBeNull()
+    expect(viewerTabs.value[0].volumeRenderOptions?.supportsRemoveBed).toBeUndefined()
+  })
+
   it('drops stale 3D preview updates by render revision', () => {
     let urlIndex = 0
     vi.stubGlobal('URL', {
@@ -2601,6 +4623,16 @@ describe('useViewerWorkspaceViews overlay payload preservation', () => {
         mode: 'inside'
       }
     })
+  })
+
+  it.each(['CBCT', 'MR', undefined])('does not present HU from inconsistent %s source metadata', seriesModality => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:volume'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createVolumeHarness({ ...createVolumeTab(), seriesModality })
+    views.updateTabImage('volume-tab', {
+      viewId: 'volume-view', imageFormat: 'png', renderRevision: 1,
+      render3dMode: 'volume', volumeValueUnit: 'HU'
+    }, new Uint8Array([1]))
+    expect(viewerTabs.value[0].volumeValueUnit).toBeNull()
   })
 
   it('shows 3D preprocess progress over an existing image', () => {
@@ -2766,6 +4798,63 @@ describe('useViewerWorkspaceViews PET standalone pseudocolor updates', () => {
     expect(montage?.currentWindowInfo).toEqual(standalone?.currentWindowInfo)
   })
 
+  it.each([
+    ['SUVbw', 'g/ml (SUVbw)', 'SUVbw:0.75--12.50g/ml'],
+    ['SUL', 'g/ml (SUL, Janmahasatian)', 'SUL:0.75--12.50g/ml'],
+    ['SUVbsa', 'cm²/ml (SUVbsa)', 'SUVbsa:0.75--12.50cm²/ml'],
+    ['kBqml', 'kBq/ml', 'PET:0.75--12.50kBq/ml'],
+    ['source', 'Source', 'PET:0.75--12.50Source']
+  ])('shows the active %s normalization even with identical PET limits and mixed server captions', (petUnit, petUnitLabel, label) => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:pet'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createPetHarness()
+    for (const serverCaption of ['SUV:0.75--12.50g/ml', 'SUV:0.75--12.50g/ml (SUL)', 'SUVbsa:0.75--12.50cm²/ml']) {
+      views.updateTabImage(
+        'pet-tab',
+        {
+          viewId: 'pet-view',
+          imageFormat: 'png',
+          petInfo: { ...createDefaultPetInfo('pet-series'), petUnit, petUnitLabel, petWindowMin: 0.75, petWindowMax: 12.5 },
+          cornerInfo: {
+            topLeft: [],
+            topRight: [],
+            bottomLeft: [serverCaption, '3.3mm'],
+            bottomRight: ['SUL:0.75--12.50g/ml', 'Zoom:1x'],
+            tags: { windowLevel: [serverCaption] }
+          }
+        },
+        new Uint8Array([4, 5, 6])
+      )
+      const tab = viewerTabs.value[0]!
+      expect(tab.cornerInfo.bottomLeft).toEqual([label, '3.3mm'])
+      expect(tab.cornerInfo.bottomRight).toEqual(['Zoom:1x'])
+      expect(tab.cornerInfo.tags?.windowLevel).toEqual([label])
+      expect(tab.windowLabel).toBe(label)
+    }
+  })
+
+  it.each([
+    ['SUV:0.75--12.50g/ml', 'SUV:0.75--12.50g/ml'],
+    ['SUV:0.75--12.50g/ml (SUVbw)', 'SUVbw:0.75--12.50g/ml'],
+    ['SUV:0.75--12.50g/ml (SUL)', 'SUL:0.75--12.50g/ml'],
+    ['SUV:0.75--12.50cm²/ml (SUVbsa)', 'SUVbsa:0.75--12.50cm²/ml'],
+    ['SUL:0.75--12.50g/ml', 'SUL:0.75--12.50g/ml']
+  ])('only abbreviates an explicit normalization on a corner-only frame: %s', (caption, expected) => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:pet'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createPetHarness()
+    views.updateTabImage(
+      'pet-tab',
+      {
+        viewId: 'pet-view',
+        imageFormat: 'png',
+        cornerInfo: { ...createEmptyCornerInfo(), bottomLeft: [caption], tags: { windowLevel: [caption] } }
+      },
+      new Uint8Array([4, 5, 6])
+    )
+    const tab = viewerTabs.value[0]!
+    expect(tab.cornerInfo.bottomLeft).toEqual([expected])
+    expect(tab.cornerInfo.tags?.windowLevel).toEqual([expected])
+  })
+
   it('keeps PET-only range lines while filtering CT window lines from standalone PET corner info', () => {
     vi.stubGlobal('URL', {
       createObjectURL: vi.fn(() => 'blob:pet-bwinverse'),
@@ -2803,6 +4892,121 @@ describe('useViewerWorkspaceViews PET standalone pseudocolor updates', () => {
 describe('useViewerWorkspaceViews PET-only corner info', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  it.each([
+    [0, 0.001, '0.00--0.001'],
+    [0.7501, 0.7502, '0.7501--0.7502'],
+    [0.750001, 0.750003, '0.750001--0.750003'],
+    [10.00001, 10.00002, '10.00001--10.00002'],
+    [-0.7502, -0.7501, '-0.7502---0.7501']
+  ] as const)('distinguishes PET window limits %s and %s', (petWindowMin, petWindowMax, expected) => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:pet'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createPetHarness()
+    views.updateTabImage(
+      'pet-tab',
+      {
+        viewId: 'pet-view',
+        imageFormat: 'png',
+        petInfo: {
+          ...createDefaultPetInfo('pet-series'), petUnit: 'SUL', petUnitLabel: 'g/ml (SUL)', petWindowMin, petWindowMax
+        },
+        cornerInfo: { topLeft: [], topRight: [], bottomLeft: ['SUV:0.75--0.75g/ml'], bottomRight: [] }
+      },
+      new Uint8Array([4, 5, 6])
+    )
+    const tab = viewerTabs.value[0]!
+    expect(tab.windowLabel).toBe(`SUL:${expected}g/ml`)
+    expect(tab.cornerInfo.bottomLeft).toEqual([tab.windowLabel])
+    expect(tab.cornerInfo.tags?.windowLevel).toEqual([tab.windowLabel])
+  })
+
+  it('unlocks PET ranges only after explicit matching replies for the visible panes, ignoring old units', () => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:pet'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createHarness()
+    const tab = () => viewerTabs.value[0]
+    tab().fusionViewIds![FUSION_PET_AXIAL_PANE_KEY] = 'pet-view'
+    tab().pendingFusionPetUnit = { unit: 'kBqml', views: ['overlay-view', 'pet-view'] }
+    const reply = (viewId: string, revision: number, petUnit?: string, controlsUnit = petUnit) =>
+      views.updateTabImage('fusion-tab', {
+        viewId,
+        fusionInfo: { ...createFusionInfo(revision), petUnit },
+        petInfo: controlsUnit ? { ...createDefaultPetInfo('pet-series'), petUnit: controlsUnit } : undefined
+      }, new Uint8Array([1]))
+    reply('pet-view', 3, 'SUVbw')
+    expect(tab().pendingFusionPetUnit?.views).toHaveLength(2)
+    reply('overlay-view', 4, 'kBqml')
+    expect(tab().pendingFusionPetUnit?.views).toEqual(['pet-view'])
+    reply('pet-view', 4)
+    expect(tab().pendingFusionPetUnit?.views).toEqual(['pet-view'])
+    reply('pet-view', 4, 'kBqml', 'SUVbw')
+    expect(tab().pendingFusionPetUnit?.views).toEqual(['pet-view'])
+    reply('pet-view', 4, 'kBqml')
+    expect(tab().pendingFusionPetUnit).toBeNull()
+    reply('pet-view', 3, 'SUVbw')
+    expect(tab().fusionInfo?.petUnit).toBe('kBqml')
+  })
+
+  it('preserves a positive PET upper bound below the two-decimal display resolution', () => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:pet'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createHarness()
+    viewerTabs.value[0].fusionViewIds![FUSION_PET_AXIAL_PANE_KEY] = 'pet-view'
+    views.updateTabImage('fusion-tab', {
+      viewId: 'pet-view',
+      fusionInfo: { ...createFusionInfo(2), petUnit: 'SUVbsa', petUnitLabel: 'cm²/ml', petWindowMin: 0, petWindowMax: 0.000284 }
+    }, new Uint8Array([1]))
+    const tab = viewerTabs.value[0]
+    expect(tab.fusionWindowLabels?.[FUSION_PET_AXIAL_PANE_KEY]).toContain('0.00--0.000284')
+    expect(tab.fusionCornerInfos?.[FUSION_PET_AXIAL_PANE_KEY]?.tags?.windowLevel?.[0]).toContain('0.00--0.000284')
+  })
+
+  it.each([false, true])('keeps a calibrated signed PET window even above the CT heuristic, snake case %s', snake => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:ranges'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createHarness()
+    viewerTabs.value[0].fusionViewIds![FUSION_PET_AXIAL_PANE_KEY] = 'pet-view'
+    const range = { petUnit: 'SUVbw', petUnitLabel: 'g/ml (SUVbw)', petWindowMin: -3, petWindowMax: 197 }
+    const frame = {
+      viewId: 'pet-view',
+      fusionInfo: { ...createFusionInfo(2), paneRole: FUSION_PET_AXIAL_PANE_KEY, ...range },
+      ...snake
+        ? { pet_info: { series_id: 'pet-series', pet_unit: 'SUVbw', pet_window_min: -3, pet_window_max: 197 } }
+        : { petInfo: { seriesId: 'pet-series', ...range } }
+    }
+    views.updateTabImage('fusion-tab', frame, new Uint8Array([1]))
+    const tab = viewerTabs.value[0]
+    expect(tab.fusionInfo).toMatchObject(range)
+    expect(tab.fusionWindowLabels?.[FUSION_PET_AXIAL_PANE_KEY]).toContain('-3.00--197.00')
+    expect(tab.fusionCornerInfos?.[FUSION_PET_AXIAL_PANE_KEY]?.tags?.windowLevel?.[0]).toContain('-3.00--197.00')
+  })
+
+  it.each(['series', 'unit', 'one bound', 'absent'])('requires matching PET metadata before using a possible CT window, conflict by %s', conflict => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:guard'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createHarness()
+    viewerTabs.value[0].fusionViewIds![FUSION_PET_AXIAL_PANE_KEY] = 'pet-view'
+    views.updateTabImage('fusion-tab', {
+      viewId: 'pet-view',
+      fusionInfo: { ...createFusionInfo(2), petUnit: 'SUVbw', petWindowMin: -135, petWindowMax: 215 },
+      petInfo: conflict === 'absent' ? undefined : {
+        seriesId: conflict === 'series' ? 'another' : 'pet-series',
+        petUnit: conflict === 'unit' ? 'SUL' : 'SUVbw',
+        petWindowMin: -135,
+        petWindowMax: conflict === 'one bound' ? 30 : 215
+      }
+    }, new Uint8Array([1]))
+    expect(viewerTabs.value[0].fusionInfo?.petWindowMin).not.toBe(-135)
+  })
+
+  it('reflects the confirmed CT target after a fusion reset from PET', () => {
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:confirmed'), revokeObjectURL: vi.fn() })
+    const { viewerTabs, views } = createHarness()
+    const tab = viewerTabs.value[0]
+    tab.fusionViewIds![FUSION_OVERLAY_AXIAL_PANE_KEY] = 'overlay'
+    tab.fusionInfo = { ...createFusionInfo(2), fusionWindowTarget: 'pet' }
+    views.updateTabImage('fusion-tab', {
+      viewId: 'overlay',
+      fusionInfo: { ...createFusionInfo(3), fusionWindowTarget: 'ct' }
+    }, new Uint8Array([1]))
+    expect(viewerTabs.value[0].fusionInfo?.fusionWindowTarget).toBe('ct')
   })
 
   it('keeps CT window labels in the CT fusion pane even when PET metadata is present', () => {
@@ -2862,9 +5066,9 @@ describe('useViewerWorkspaceViews PET-only corner info', () => {
     )
 
     const tab = viewerTabs.value[0]
-    expect(tab.fusionCornerInfos?.[FUSION_PET_AXIAL_PANE_KEY]?.bottomLeft).toEqual(['SUV:0.00--4.49g/ml', '3.3mm'])
+    expect(tab.fusionCornerInfos?.[FUSION_PET_AXIAL_PANE_KEY]?.bottomLeft).toEqual(['SUVbw:0.00--4.49g/ml', '3.3mm'])
     expect(tab.fusionCornerInfos?.[FUSION_PET_AXIAL_PANE_KEY]?.bottomRight).toEqual(['Zoom:1x'])
-    expect(tab.fusionCornerInfos?.[FUSION_PET_AXIAL_PANE_KEY]?.tags?.windowLevel).toEqual(['SUV:0.00--4.49g/ml'])
+    expect(tab.fusionCornerInfos?.[FUSION_PET_AXIAL_PANE_KEY]?.tags?.windowLevel).toEqual(['SUVbw:0.00--4.49g/ml'])
   })
 })
 
@@ -3199,6 +5403,52 @@ describe('useViewerWorkspaceViews MPR state updates', () => {
     expect(tab.mprRevision).toBe(5)
   })
 
+  it.each(['MPR', '4D'] as const)('only retries the missing %s pane after the other planes have had time to arrive', async viewType => {
+    const scope = effectScope()
+    const tab = createMprTab()
+    tab.viewType = viewType
+    tab.viewportViewIds = { 'mpr-ax': 'ax', 'mpr-cor': 'cor', 'mpr-sag': 'sag' }
+    const stage = createMprViewportStage()
+    const { viewerTabs, views, activeTabKey } = scope.run(() =>
+      createLifecycleHarness([tab], tab.key, undefined, undefined, stage))!
+    try {
+      await views.renderTab(tab.key)
+      postApiMock.mockClear()
+      bindViewMock.mockClear()
+      vi.useFakeTimers()
+      const current = viewerTabs.value[0]
+      current.viewportImages = { 'mpr-ax': 'blob:first', 'mpr-cor': '', 'mpr-sag': '' }
+      await vi.advanceTimersByTimeAsync(300)
+      expect(bindViewMock).not.toHaveBeenCalled()
+      current.viewportImages['mpr-cor'] = 'blob:second'
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(bindViewMock.mock.calls).toEqual([['sag']])
+      expect(postApiMock).not.toHaveBeenCalled()
+
+      // More frames from the ready panes must not loop the retry.
+      current.viewportImages['mpr-ax'] = 'blob:scroll'
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(bindViewMock).toHaveBeenCalledTimes(1)
+      current.viewportImages['mpr-sag'] = 'blob:last'
+      await vi.advanceTimersByTimeAsync(50)
+
+      current.viewportImages['mpr-cor'] = ''
+      await vi.advanceTimersByTimeAsync(300)
+      activeTabKey.value = 'different-study'
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(bindViewMock).toHaveBeenCalledTimes(1)
+      activeTabKey.value = tab.key
+      await vi.advanceTimersByTimeAsync(50)
+      current.viewportImages['mpr-cor'] = 'blob:delayed'
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(bindViewMock).toHaveBeenCalledTimes(1)
+    } finally {
+      scope.stop()
+      vi.useRealTimers()
+      stage.remove()
+    }
+  })
+
   it('fills a missing MPR image without rolling back newer state-only metadata', () => {
     vi.stubGlobal('URL', {
       createObjectURL: vi.fn(() => 'blob:mpr-cor-new'),
@@ -3258,6 +5508,52 @@ describe('useViewerWorkspaceViews MPR state updates', () => {
 describe('useViewerWorkspaceViews MPR segmentation preview updates', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  function rejectedEdit() {
+    const h = createMprHarness()
+    h.viewerTabs.value[0].mprSegmentationDelivery = {
+      viewId: 'mpr-ax-view', dataVersion: 'volume::' + 'a'.repeat(64), revision: 4, state: 'stale-interaction'
+    }
+    h.viewerTabs.value[0].viewportSegmentationOverlays = {}
+    return h
+  }
+
+  it('keeps accepting independent MPR images after a rejected edit with a newer revision', () => {
+    const { viewerTabs, views } = rejectedEdit()
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:after-rejection', revokeObjectURL: vi.fn() })
+    views.updateTabImage('mpr-tab', {
+      viewId: 'mpr-ax-view', imageFormat: 'png',
+      mprSegmentationConfig: {
+        ...viewerTabs.value[0].mprSegmentationConfig!, clientRevision: 3,
+        thresholdRegions: []
+      }
+    }, new Uint8Array([1, 2, 3]))
+    expect(viewerTabs.value[0].viewportImages?.['mpr-ax']).toBe('blob:after-rejection')
+    expect(viewerTabs.value[0].mprSegmentationConfig?.clientRevision).toBe(4)
+  })
+
+  it.each(['image', 'state'])('never reintroduces highlights or metrics on a late %s after refusal', channel => {
+    const { viewerTabs, views } = rejectedEdit()
+    const tab = viewerTabs.value[0]
+    const message = {
+      viewId: 'mpr-ax-view', imageFormat: 'png' as const,
+      mprSegmentationConfig: {
+        ...tab.mprSegmentationConfig!, clientRevision: 4, thresholdRegions: []
+      },
+      mprSegmentationOverlay: {
+        regions: [{
+          regionId: 'r1', visible: true, rect: null, sampleRevision: 42,
+          samples: { points: [1.5, 2.5, 512], totalCount: 1, sampledCount: 1 }
+        }]
+      }
+    }
+    if (channel === 'image') views.updateTabImage('mpr-tab', message, new Uint8Array([1, 2, 3]))
+    else views.updateMprState('mpr-tab', message)
+    const current = viewerTabs.value[0]
+    expect(current.viewportSegmentationOverlays?.['mpr-ax']).toBeFalsy()
+    expect(current.mprSegmentationConfig?.thresholdRegions).toHaveLength(1)
+    expect(current.mprSegmentationDelivery?.state).toBe('stale-interaction')
   })
 
   it('accepts stale segmentation preview samples without rolling back the local config', () => {
@@ -3349,6 +5645,91 @@ describe('useViewerWorkspaceViews MPR segmentation preview updates', () => {
     expect(tab.mprSegmentationConfig?.thresholdRegions).toHaveLength(1)
     expect(tab.viewportSegmentationOverlays?.['mpr-ax']?.regions[0]?.guideWorldPoints).toEqual(guideWorldPoints)
     expect(tab.viewportSegmentationOverlays?.['mpr-ax']?.regions[0]?.guideAuthoritative).toBe(true)
+  })
+
+  describe.each(['image', 'state'])('MPR %s samples', (channel) => {
+    it.each([
+      { name: 'null from an empty mask on the same plane', sampleRevision: 70, samples: null },
+      { name: 'explicit empty list', sampleRevision: 70, samples: { points: [], sampledCount: 0, totalCount: 0 } },
+      { name: 'different plane with a lower hash', sampleRevision: 10, samples: undefined },
+      { name: 'different plane with a higher hash', sampleRevision: 80, samples: undefined },
+      { name: 'unknown sample revision', sampleRevision: 0, samples: undefined }
+    ])('never copies previous intensities into a replacement overlay with $name', ({ sampleRevision, samples }) => {
+      const { viewerTabs, views } = createMprHarness()
+      const region = { regionId: 'r1', visible: true, rect: null }
+      const next = { ...region, sampleRevision, samples }
+      const initial = { ...region, sampleRevision: 70, samples: { points: [8, 12, 512], sampledCount: 1, totalCount: 1 } }
+      for (const item of [initial, next]) {
+        const update = { viewId: 'mpr-ax-view', imageFormat: 'png' as const, mprSegmentationOverlay: { regions: [item] } }
+        if (channel === 'image') views.updateTabImage('mpr-tab', update, new Uint8Array([1, 2, 3]))
+        else views.updateMprState('mpr-tab', update)
+        expect(viewerTabs.value[0]!.viewportSegmentationOverlays?.['mpr-ax']?.regions[0]).toEqual(item)
+      }
+    })
+  })
+
+  it('commits MPR annotations by viewport, distinguishes omitted data and removes deleted arrows', () => {
+    const { viewerTabs, views } = createMprHarness()
+    const frame = { viewId: 'mpr-ax-view', imageFormat: 'png' as const }
+    const arrow: AnnotationOverlay = {
+      annotationId: 'one', toolType: 'arrow', points: [{ x: .3, y: .2 }, { x: .5, y: .6 }],
+      color: '#ffffff', text: 'Confirmed', size: 'md', scope: 'image', sliceIndex: 1
+    }
+    const items = () => viewerTabs.value[0]!.viewportAnnotations?.['mpr-ax']
+    views.updateTabImage('mpr-tab', { ...frame, annotations: [arrow] }, new Uint8Array([1]))
+    expect(items()).toEqual([arrow])
+    views.updateTabImage('mpr-tab', frame, new Uint8Array([2]))
+    expect(items()).toEqual([arrow])
+    views.updateTabImage('mpr-tab', { ...frame, annotations: [] }, new Uint8Array([3]))
+    expect(items()).toEqual([])
+  })
+
+  describe.each(['image', 'state'])('MPR %s overlay provenance', channel => {
+    const plane: MprPlaneInfo = {
+      viewport: 'mpr-ax',
+      centerWorld: [54.4, -15, 100.2], cursorCenterWorld: [54.4, -15, 100.2],
+      rowWorld: [0, 1, 0], colWorld: [1, 0, 0], normalWorld: [0, 0, 1],
+      row: [0, 1, 0], col: [1, 0, 0], normal: [0, 0, 1],
+      pixelSpacingRowMm: 1.5, pixelSpacingColMm: 0.8, pixelSpacingNormalMm: 1.2,
+      outputShape: [41, 57], isOblique: false
+    }
+    const region = {
+      regionId: 'r1', visible: true, rect: null, sampleRevision: 80,
+      samples: { points: [8, 12, 512], sampledCount: 1, totalCount: 1 }
+    }
+    const cases: { name: string; changed: boolean; patch: Partial<MprPlaneInfo> }[] = [
+      { name: 'the same sampling plane with a new cursor', changed: false, patch: { cursorCenterWorld: [56, -15, 100.2] } },
+      { name: 'zooming and panning', changed: false, patch: { imageToCanvasMatrix: [[2, 0, 54], [0, 2, 30], [0, 0, 1]] } },
+      { name: 'a different slice', changed: true, patch: { centerWorld: [54.4, -15, 103.8] } },
+      { name: 'an oblique rotation', changed: true, patch: {
+        rowWorld: [0, 0.8, 0.6], normalWorld: [0, -0.6, 0.8], isOblique: true
+      } },
+      { name: 'a new sampling grid', changed: true, patch: { outputShape: [82, 114] } },
+      { name: 'different physical spacing', changed: true, patch: { pixelSpacingColMm: 1 } }
+    ]
+    it.each(cases)('handles an omitted threshold overlay after $name', ({ changed, patch }) => {
+      const { viewerTabs, views } = createMprHarness()
+      const key = 'mpr-ax'
+      const header = { viewId: 'mpr-ax-view', imageFormat: 'png' as const }
+      const overlay = () => viewerTabs.value[0]!.viewportSegmentationOverlays?.[key]
+      views.updateTabImage('mpr-tab', {
+        ...header, mprRevision: 1, mprPlane: plane, mprSegmentationOverlay: { regions: [region] }
+      }, new Uint8Array([1, 2, 3]))
+      expect(overlay()?.regions[0]).toEqual(region)
+      const preview = {
+        ...header, mprRevision: 2, mprPlane: { ...plane, ...patch },
+        metadataMode: 'mpr-crosshair-preview' as const
+      }
+      if (channel === 'image') views.updateTabImage('mpr-tab', preview, new Uint8Array([4, 5, 6]))
+      else views.updateMprState('mpr-tab', preview)
+      expect(viewerTabs.value[0]!.viewportPlanes?.[key]?.centerWorld).toEqual(preview.mprPlane.centerWorld)
+      expect(overlay()).toEqual(changed ? null : { regions: [region] })
+      const replacement = { ...region, sampleRevision: 13, samples: { ...region.samples, points: [8, 12, 64] } }
+      views.updateTabImage('mpr-tab', {
+        ...header, mprRevision: 3, mprPlane: preview.mprPlane, mprSegmentationOverlay: { regions: [replacement] }
+      }, new Uint8Array([7, 8, 9]))
+      expect(overlay()?.regions[0]).toEqual(replacement)
+    })
   })
 
   it('preserves segmentation overlay samples when an image update has no segmentation payload', () => {
@@ -3468,6 +5849,38 @@ describe('useViewerWorkspaceViews MPR segmentation preview updates', () => {
     expect(tab.viewportCrosshairs?.['mpr-ax']).toEqual(previousCrosshair)
     expect(tab.viewportCornerInfos?.['mpr-ax']?.tags?.windowLevel).toEqual(['WW 1500  WL 300'])
     expect(tab.viewportSegmentationOverlays?.['mpr-ax']).toEqual(existingOverlay)
+  })
+
+  it.each([
+    ['geometry-preview', undefined], ['full', false]
+  ] as const)('keeps a late slab preview out of the submitted MPR controls (%s)', (intent, batchFinal) => {
+    let seq = 0
+    vi.stubGlobal('URL', {
+      createObjectURL: vi.fn(() => 'blob:slab-' + ++seq),
+      revokeObjectURL: vi.fn()
+    })
+    const { viewerTabs, views } = createMprHarness()
+    const config = (thickness: number) => {
+      const config = createDefaultMprMipConfig()
+      config.enabled = true
+      config.viewports['mpr-ax'].thickness = thickness
+      return config
+    }
+    viewerTabs.value[0].mprMipConfig = config(10)
+    views.updateTabImage('mpr-tab', {
+      viewId: 'mpr-ax-view', imageFormat: 'png', renderIntent: intent, mprBatchFinal: batchFinal,
+      mprBatchId: batchFinal === false ? 'drag:4:preview' : undefined, mprMipConfig: config(17)
+    }, new Uint8Array([4, 5, 6]))
+    // The paint label describes the incoming plane, but cannot instruct the
+    // next COR drag to include an obsolete AX thickness.
+    expect(viewerTabs.value[0].viewportProjections?.['mpr-ax']).toMatchObject({ algorithm: 'maximum', thickness: 17 })
+    expect(viewerTabs.value[0].mprMipConfig).toEqual(config(10))
+    views.updateTabImage('mpr-tab', {
+      viewId: 'mpr-ax-view', imageFormat: 'png', renderIntent: 'full', mprBatchFinal: false,
+      mprBatchId: null, mprMipConfig: config(12)
+    }, new Uint8Array([7, 8, 9]))
+    expect(viewerTabs.value[0].viewportProjections?.['mpr-ax']).toMatchObject({ thickness: 12, provisional: false })
+    expect(viewerTabs.value[0].mprMipConfig).toEqual(config(12))
   })
 
   it('lets MPR geometry-preview update transform and measurements while preserving segmentation samples', () => {

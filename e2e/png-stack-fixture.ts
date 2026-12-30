@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { execFileSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { expect, type Page, type TestInfo } from '@playwright/test'
@@ -51,6 +52,7 @@ export async function setup(page: Page, mobile: boolean, info: TestInfo, {englis
   const choose = page.waitForEvent('filechooser')
   await (mobile ? page.getByTestId('mobile-load-local') : page.getByRole('button',{name:english?/^Upload Folder/i:/上传文件夹/})).click()
   await (await choose).setFiles(mobile ? join(dir,'A') : dir)
+  await confirmWebUpload(page)
   if (!mobile) await page.getByText('PNG QA A',{exact:true}).dblclick()
   await expect(surface(page)).toBeVisible()
   if (process.env.VITE_CLIENT_SLICE_RENDERING !== undefined)
@@ -83,7 +85,7 @@ export async function signal(page: Page) {
 }
 
 export async function mobileExportMenu(page: Page) {
-  const notice = page.getByRole('button',{name:/关闭导出提示|Close export notice/i})
+  const notice = page.getByRole('button',{name:/关闭导出提示|Close export notification/i})
   if (await notice.isVisible()) await notice.click()
   const back=page.getByTestId('mobile-inline-tool-back')
   if (await back.isVisible()) await back.click()

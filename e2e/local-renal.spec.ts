@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
 import type { MaskSliceResponse, RenalLesionSummary } from '../src/shared/generated/backendApi'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -26,6 +27,7 @@ async function openRenal(page: Page, isMobile: boolean) {
   const chooser=page.waitForEvent('filechooser')
   await page.getByRole('button',{name:/上传文件夹/}).click()
   await (await chooser).setFiles(dicom!)
+  await confirmWebUpload(page)
   await expect(page.getByText('KiTS23 case 00002',{exact:true}).first()).toBeVisible({timeout:60000})
   await page.getByRole('button',{name:'MPR',exact:true}).first().click()
   await page.getByTestId('workspace-automatic').click()
@@ -181,10 +183,11 @@ async function maskCommand(page:Page,command:string,action:()=>Promise<unknown>)
 async function inspectSingleMask(file:string) {
   // The digest covers the JSON header and packed voxels; compare voxels separately from provenance.
   const bytes=await readFile(file), length=bytes.readUInt32BE(8), body=bytes.subarray(44)
-  expect(bytes.subarray(0,8).toString('ascii')).toBe('DVMSK001')
+  expect(bytes.subarray(0,8).toString('ascii')).toBe('DVMSK002')
   const sha=(data:Buffer)=>createHash('sha256').update(data).digest('hex')
   expect(sha(body)).toBe(bytes.subarray(12,44).toString('hex'))
   const header=JSON.parse(body.subarray(0,length).toString()), bits=body.subarray(length)
+  expect(header.version).toBe(2)
   expect(header.masks).toHaveLength(1)
   const {offset,shape}=header.masks[0]
   expect(bits.length).toBe(Math.ceil(shape.reduce((a:number,b:number)=>a*b,1)/8))
@@ -375,6 +378,7 @@ test(masks?'round trips an editable renal mask archive in a fresh numeric worksp
     const upload=p.waitForEvent('filechooser')
     await p.getByRole('button',{name:/上传文件夹/}).click()
     await (await upload).setFiles(process.env.DICOMVISION_TEST_KITS23_CASE2!)
+    await confirmWebUpload(p)
     await expect(p.getByText('KiTS23 case 00002',{exact:true}).first()).toBeVisible({timeout:60000})
     await p.getByRole('button',{name:'MPR',exact:true}).first().click()
     await expect(p.locator('canvas.viewer-numeric-slice')).toHaveCount(3)

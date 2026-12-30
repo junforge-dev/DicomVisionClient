@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -21,6 +22,7 @@ async function openFourD(page:Page, directory:string, token:string, detect:boole
   const upload=page.waitForEvent('filechooser')
   await page.getByRole('button',{name:/上传文件夹/}).click()
   await (await upload).setFiles(directory)
+  await confirmWebUpload(page)
   await page.getByText('Respiratory nodule QA',{exact:true}).click({button:'right'})
   await page.getByText('呼吸相位播放',{exact:true}).click()
   await expect(page.getByRole('button',{name:/选择 4D 第 \d+ 帧/})).toHaveCount(2)

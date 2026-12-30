@@ -32,7 +32,7 @@ export function parseInstallProgress(input: unknown): ManagedInstallProgress | n
 
 export interface LocalAiDesktopBridge {
   getSessionAccess(): Promise<LocalAiSessionAccess>
-  configureEnvironment(): Promise<void>
+  configureEnvironment(): Promise<boolean | void>
   configureRadiomics?(): Promise<boolean>
   installTotalSeg?(): Promise<boolean>
   installRadiomics?(): Promise<boolean>

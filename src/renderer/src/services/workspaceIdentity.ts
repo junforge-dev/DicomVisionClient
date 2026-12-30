@@ -1,4 +1,8 @@
+import { tryRandomUuid } from '../utils/randomUuid'
+import { getBackendOrigin } from './apiBase'
+
 export const WORKSPACE_HEADER = 'X-DicomVision-Workspace-Id'
+export const WORKSPACE_LIFETIME_HEADER = 'X-DicomVision-Workspace-Lifetime'
 
 export function pinWorkspaceRequest(owner: {origin:string;workspace:string}, signal?:AbortSignal) {
   return {baseURL:owner.origin+'/api/v1',headers:{[WORKSPACE_HEADER]:owner.workspace},signal}
@@ -13,26 +17,21 @@ type WorkspacePresenceMessage =
   | { type: 'claim'; workspaceId: string; instanceId: string }
 
 let workspaceId = ''
+// A stored ID may belong to a restored window, a duplicated tab, an old
+// build, or a persistent owner. Never infer its lifetime from its syntax.
+let temporaryId = ''
 let browserInstanceId = ''
 let channel: BroadcastChannel | null = null
 let initialized = false
+const rotationListeners = new Set<() => void>()
+
+export function onWorkspaceIdRotation(listener: () => void): () => void {
+  rotationListeners.add(listener)
+  return () => { rotationListeners.delete(listener) }
+}
 
 function createWorkspaceId(): string {
-  const cryptoApi = globalThis.crypto
-  if (cryptoApi?.randomUUID) {
-    return cryptoApi.randomUUID()
-  }
-
-  const bytes = new Uint8Array(16)
-  cryptoApi?.getRandomValues?.(bytes)
-  if (bytes.some((value) => value !== 0)) {
-    bytes[6] = (bytes[6] & 0x0f) | 0x40
-    bytes[8] = (bytes[8] & 0x3f) | 0x80
-    const hex = [...bytes].map((value) => value.toString(16).padStart(2, '0')).join('')
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-  }
-
-  return `ws-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 18)}`
+  return tryRandomUuid() ?? `ws-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 18)}`
 }
 
 function readStoredWorkspaceId(): string {
@@ -53,8 +52,10 @@ function storeWorkspaceId(nextWorkspaceId: string): void {
 }
 
 function rotateWorkspaceId(): void {
+  retainWorkspaceReferences()
   workspaceId = createWorkspaceId()
   storeWorkspaceId(workspaceId)
+  rotationListeners.forEach(listener => listener())
   channel?.postMessage({ type: 'claim', workspaceId, instanceId: browserInstanceId } satisfies WorkspacePresenceMessage)
 }
 
@@ -79,14 +80,27 @@ function handlePresenceMessage(event: MessageEvent<WorkspacePresenceMessage>): v
   }
 }
 
+function copiedOpenerId(id: string): boolean {
+  try {
+    return window.opener?.sessionStorage?.getItem(WORKSPACE_STORAGE_KEY) === id
+  } catch {
+    // Cross-origin openers cannot be inspected. Presence checks still apply.
+    return false
+  }
+}
+
 function initializeWorkspaceIdentity(): void {
   if (initialized) {
     return
   }
   initialized = true
   browserInstanceId = createWorkspaceId()
-  workspaceId = readStoredWorkspaceId() || createWorkspaceId()
+  const previous = readStoredWorkspaceId()
+  // window.open copies sessionStorage before the first socket handshake.
+  // Isolate a copy immediately, but keep the child's own ID on reload.
+  workspaceId = previous && !copiedOpenerId(previous) ? previous : createWorkspaceId()
   storeWorkspaceId(workspaceId)
+  if (!previous && readStoredWorkspaceId() === workspaceId && isIndependentLaunch()) temporaryId = workspaceId
 
   if (typeof globalThis.BroadcastChannel !== 'function') {
     return
@@ -104,7 +118,42 @@ export function getWorkspaceId(): string {
   return workspaceId
 }
 
+function isIndependentLaunch(): boolean {
+  try {
+    if (window.opener || window.top !== window || location.search || location.hash) return false
+    return location.protocol === 'file:'
+      ? Boolean(window.viewerApi) && location.pathname.endsWith('/index.html')
+      : ['/', '/m', '/m/', '/index.html'].includes(location.pathname)
+  } catch { return false }
+}
+
+export function retainWorkspaceReferences(): void {
+  temporaryId = ''
+}
+
+export function usesSessionWorkspace(id: string, destination: string): boolean {
+  if (!id || id !== temporaryId) return false
+  if (readStoredWorkspaceId() !== id || !isIndependentLaunch()) {
+    retainWorkspaceReferences()
+    return false
+  }
+  try {
+    const target = new URL(destination, location.href)
+    if (target.protocol !== 'https:' && target.protocol !== 'http:') return false
+    // Do not require a new CORS preflight header at remote deployments.
+    return target.origin === location.origin ||
+      (location.protocol === 'file:' && ['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname))
+  } catch { return false }
+}
+
+export function workspaceHeaders(id: string, destination = getBackendOrigin()): Record<string, string> {
+  const headers: Record<string, string> = { [WORKSPACE_HEADER]: id }
+  if (usesSessionWorkspace(id, destination)) headers[WORKSPACE_LIFETIME_HEADER] = 'session'
+  return headers
+}
+
 export function resetWorkspaceIdentityForTest(nextWorkspaceId = ''): void {
+  retainWorkspaceReferences()
   channel?.close()
   channel = null
   workspaceId = nextWorkspaceId

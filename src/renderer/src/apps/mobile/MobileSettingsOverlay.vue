@@ -1,19 +1,25 @@
 <script setup lang="ts">
-import { formatWindowNumber } from '../../utils/windowValue'
+import { pacsAvailable } from '../../platform/webPacs'
+import { formatWindowNumber, hasValidWindow } from '../../utils/windowValue'
 import { roiStatOptionLabel } from '../../composables/measurements/measurementLabelPreferences'
 import { computed, ref } from 'vue'
+import MobilePacsCredentials from './MobilePacsCredentials.vue'
 import AppIcon from '../../components/AppIcon.vue'
+import PreferencesStorageWarning from '../../components/sidebar/settings/PreferencesStorageWarning.vue'
 import LocalAiSettingsPanel from '../../components/sidebar/settings/LocalAiSettingsPanel.vue'
 import PngExportSizeSettings from '../../components/sidebar/settings/PngExportSizeSettings.vue'
 import PngExportOverlaySettings from '../../components/sidebar/settings/PngExportOverlaySettings.vue'
 import RevealPngAfterSaveSetting from '../../components/sidebar/settings/RevealPngAfterSaveSetting.vue'
-import { toApiPacsDicomwebProfile, toApiPacsDimseProfile } from '../../composables/pacs/pacsProfileApi'
+import { testPacsConnection } from '../../composables/pacs/pacsProfileApi'
 import {
+  PACS_PROFILE_LIMIT,
   createPacsProfile,
   pacsAuthLabel,
   pacsPresetLabel,
   pacsProfileEndpoint,
-  pacsProfilePresetConnectionPatch
+  pacsProfilePresetConnectionPatch,
+  pacsSessionNote,
+  patchPacsProfile
 } from '../../composables/pacs/pacsProfileUtils'
 import { PSEUDOCOLOR_PRESET_OPTIONS, getPseudocolorGradient } from '../../constants/pseudocolor'
 import { UI_THEME_PRESETS } from '../../constants/uiThemes'
@@ -25,7 +31,6 @@ import {
   type ExportPreference,
   type MeasurementLineStyle,
   type MeasurementStylePreference,
-  type PacsAuthType,
   type PacsDicomwebProfile,
   type PacsPreference,
   type PacsProfilePreset,
@@ -88,6 +93,8 @@ const {
   windowPresets
 } = useUiPreferences()
 const {
+  mobileStorageIssue,
+  retryMobileSave,
   defaultShowCornerInfo,
   defaultShowPseudocolorBar,
   defaultShowScaleBar,
@@ -109,12 +116,7 @@ const {
   setStackDefaultTool,
   setVolumeDefaultTool
 } = useMobileViewerPreferences()
-let typedApiModulePromise: Promise<typeof import('../../services/typedApi')> | null = null
 
-function loadTypedApi(): Promise<typeof import('../../services/typedApi')> {
-  typedApiModulePromise ??= import('../../services/typedApi')
-  return typedApiModulePromise
-}
 
 type MobileSettingsPanelKey =
   | 'interface'
@@ -212,7 +214,6 @@ const pacsProtocolOptions: Array<{ value: PacsDicomwebProfile['protocol']; label
   { value: 'dimse', label: 'DIMSE' }
 ]
 const pacsPresetOptions: PacsProfilePreset[] = ['orthanc', 'dcm4chee', 'custom']
-const pacsAuthOptions: PacsAuthType[] = ['none', 'basic', 'bearer']
 
 const scaleBarColorPresets: ColorPreset[] = [
   { value: '#f8fafc', label: 'White' },
@@ -400,7 +401,7 @@ function closeOverlay(): void {
 }
 
 function handleLocaleChange(nextLocale: AppLocale): void {
-  setLocale(nextLocale)
+  setLocale(nextLocale, { markInitialSelection: true })
 }
 
 function isSameColor(left: string, right: string): boolean {
@@ -534,10 +535,11 @@ function updatePacsPreference(patch: Partial<PacsPreference>): void {
 }
 
 function updatePacsProfile(profileId: string, patch: Partial<PacsDicomwebProfile>): void {
+  removePacsTestResults([profileId])
   setPacsPreference({
     ...pacsPreference.value,
     profiles: pacsPreference.value.profiles.map((profile) => (
-      profile.id === profileId ? { ...profile, ...patch } : profile
+      profile.id === profileId ? patchPacsProfile(profile, patch) : profile
     ))
   })
 }
@@ -546,10 +548,12 @@ function updateDraftPacsProfile(patch: Partial<PacsDicomwebProfile>): void {
   if (!draftPacsProfile.value) {
     return
   }
-  draftPacsProfile.value = { ...draftPacsProfile.value, ...patch }
+  removePacsTestResults([draftPacsProfile.value.id])
+  draftPacsProfile.value = patchPacsProfile(draftPacsProfile.value, patch)
 }
 
 function startCreatePacsProfile(): void {
+  if (pacsPreference.value.profiles.length >= PACS_PROFILE_LIMIT) return
   draftPacsProfile.value = createPacsProfile('custom', isZh.value)
   editingPacsProfileId.value = null
 }
@@ -595,6 +599,7 @@ function deletePacsProfile(profileId: string): void {
   if (pacsPreference.value.profiles.length <= 1) {
     return
   }
+  if (!window.confirm(isZh.value ? '删除此 PACS 配置？' : 'Delete this PACS profile?')) return
   const nextProfiles = pacsPreference.value.profiles.filter((profile) => profile.id !== profileId)
   setPacsPreference({
     ...pacsPreference.value,
@@ -633,31 +638,14 @@ function isTestingPacsProfile(profileId: string): boolean {
 }
 
 async function testPacsProfile(profile: PacsDicomwebProfile): Promise<void> {
-  testingPacsProfileIds.value = [...new Set([...testingPacsProfileIds.value, profile.id])]
+  if (testingPacsProfileIds.value.includes(profile.id)) return
+  const isCurrent = () => draftPacsProfile.value === profile || pacsPreference.value.profiles.includes(profile)
+  testingPacsProfileIds.value = [...testingPacsProfileIds.value, profile.id]
   removePacsTestResults([profile.id])
   try {
-    const { postApi } = await loadTypedApi()
-    const response = profile.protocol === 'dimse'
-      ? await postApi('TestDimseConnectionApiV1PacsDimseTestPost', {
-          profile: toApiPacsDimseProfile(profile)
-        })
-      : await postApi('TestDicomwebConnectionApiV1PacsDicomwebTestPost', {
-          profile: toApiPacsDicomwebProfile(profile)
-        })
-    pacsTestResults.value = {
-      ...pacsTestResults.value,
-      [profile.id]: {
-        ok: response.ok,
-        message: response.message
-      }
-    }
-  } catch (error) {
-    pacsTestResults.value = {
-      ...pacsTestResults.value,
-      [profile.id]: {
-        ok: false,
-        message: error instanceof Error ? error.message : (isZh.value ? '连接测试失败' : 'Connection test failed')
-      }
+    const result = await testPacsConnection(profile, isZh.value, isCurrent)
+    if (result && isCurrent()) {
+      pacsTestResults.value = { ...pacsTestResults.value, [profile.id]: result }
     }
   } finally {
     testingPacsProfileIds.value = testingPacsProfileIds.value.filter((id) => id !== profile.id)
@@ -702,6 +690,11 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
         <button type="button" class="mobile-settings__icon-button" data-testid="mobile-settings-close" :aria-label="isZh ? '关闭设置' : 'Close settings'" :title="isZh ? '关闭设置' : 'Close settings'" @click="closeOverlay">
           <AppIcon name="close" :size="18" />
         </button>
+        <PreferencesStorageWarning
+          class="mobile-settings__warning"
+          :mobile-issue="mobileStorageIssue"
+          @retry-mobile="retryMobileSave"
+        />
       </header>
 
       <main class="mobile-settings__content" :class="{ 'mobile-settings__content--detail': activePanel }">
@@ -777,7 +770,7 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
               </span>
               <AppIcon name="chevron-right" :size="18" />
             </button>
-            <button type="button" class="mobile-settings__nav-row" data-testid="mobile-settings-nav-pacs" @click="openPanel('pacs')">
+            <button v-if="pacsAvailable" type="button" class="mobile-settings__nav-row" data-testid="mobile-settings-nav-pacs" @click="openPanel('pacs')">
               <AppIcon name="pacs" :size="20" />
               <span>
                 <strong>{{ isZh ? 'PACS 数据源' : 'PACS Source' }}</strong>
@@ -903,12 +896,14 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
               class="mobile-settings__row"
               :class="{ active: selectedWindowPresetId === preset.id }"
               data-testid="mobile-settings-window"
+              :disabled="!hasValidWindow(preset)"
               @click="selectedWindowPresetId = preset.id"
             >
               <span class="mobile-settings__swatch" :style="{ background: preset.accent }"></span>
               <span class="mobile-settings__row-text">
                 <strong>{{ getWindowPresetLabel(preset) }}</strong>
-                <small>WW {{ formatWindowNumber(preset.ww) }} / WL {{ formatWindowNumber(preset.wl) }}</small>
+                <small v-if="hasValidWindow(preset)">WW {{ formatWindowNumber(preset.ww) }} / WL {{ formatWindowNumber(preset.wl) }}</small>
+                <small v-else>{{ isZh ? '窗宽或窗位无效' : 'Invalid width or level' }}</small>
               </span>
             </button>
           </div>
@@ -1479,9 +1474,10 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
             </span>
           </div>
 
+          <p class="mobile-settings__pacs-note">{{ pacsSessionNote(isZh) }}</p>
           <div class="mobile-settings__pacs-toolbar">
-            <span>{{ isZh ? '配置' : 'Profiles' }} · {{ pacsPreference.profiles.length }}</span>
-            <button type="button" data-testid="mobile-settings-pacs-add" @click="startCreatePacsProfile">
+            <span>{{ isZh ? '配置' : 'Profiles' }} · {{ pacsPreference.profiles.length }}/{{ PACS_PROFILE_LIMIT }}</span>
+            <button type="button" data-testid="mobile-settings-pacs-add" :disabled="pacsPreference.profiles.length >= PACS_PROFILE_LIMIT" @click="startCreatePacsProfile">
               <AppIcon name="plus" :size="16" />
               {{ isZh ? '新增' : 'Add' }}
             </button>
@@ -1543,24 +1539,7 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
                   <input class="mobile-settings__input" :value="draftPacsProfile.wadoPath" @input="updateDraftPacsProfile({ wadoPath: eventValue($event) })" />
                 </label>
               </template>
-              <label class="mobile-settings__field">
-                <span>{{ isZh ? '认证' : 'Auth' }}</span>
-                <select class="mobile-settings__select" :value="draftPacsProfile.authType" @change="updateDraftPacsProfile({ authType: eventValue($event) as PacsAuthType })">
-                  <option v-for="auth in pacsAuthOptions" :key="auth" :value="auth">{{ pacsAuthLabel(auth, isZh) }}</option>
-                </select>
-              </label>
-              <label v-if="draftPacsProfile.authType === 'basic'" class="mobile-settings__field">
-                <span>{{ isZh ? '用户名' : 'Username' }}</span>
-                <input class="mobile-settings__input" :value="draftPacsProfile.username" @input="updateDraftPacsProfile({ username: eventValue($event) })" />
-              </label>
-              <label v-if="draftPacsProfile.authType === 'basic'" class="mobile-settings__field">
-                <span>{{ isZh ? '密码' : 'Password' }}</span>
-                <input class="mobile-settings__input" type="password" :value="draftPacsProfile.password" @input="updateDraftPacsProfile({ password: eventValue($event) })" />
-              </label>
-              <label v-if="draftPacsProfile.authType === 'bearer'" class="mobile-settings__field">
-                <span>Token</span>
-                <input class="mobile-settings__input" :value="draftPacsProfile.bearerToken" @input="updateDraftPacsProfile({ bearerToken: eventValue($event) })" />
-              </label>
+              <MobilePacsCredentials :profile="draftPacsProfile" :is-zh="isZh" @update="updateDraftPacsProfile" />
             </div>
             <div class="mobile-settings__pacs-actions">
               <button type="button" class="mobile-settings__pacs-action" data-testid="mobile-settings-pacs-draft-test" :disabled="isTestingPacsProfile(draftPacsProfile.id)" @click="testPacsProfile(draftPacsProfile)">
@@ -1672,12 +1651,7 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
                     <input class="mobile-settings__input" :value="profile.wadoPath" @input="updatePacsProfile(profile.id, { wadoPath: eventValue($event) })" />
                   </label>
                 </template>
-                <label class="mobile-settings__field">
-                  <span>{{ isZh ? '认证' : 'Auth' }}</span>
-                  <select class="mobile-settings__select" :value="profile.authType" @change="updatePacsProfile(profile.id, { authType: eventValue($event) as PacsAuthType })">
-                    <option v-for="auth in pacsAuthOptions" :key="auth" :value="auth">{{ pacsAuthLabel(auth, isZh) }}</option>
-                  </select>
-                </label>
+                <MobilePacsCredentials :profile="profile" :is-zh="isZh" @update="updatePacsProfile(profile.id, $event)" />
               </div>
             </article>
           </div>
@@ -1750,6 +1724,8 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
   background: color-mix(in srgb, var(--theme-surface-panel-solid) 90%, transparent);
   backdrop-filter: blur(18px);
 }
+
+.mobile-settings__warning { grid-column: 1 / -1; }
 
 .mobile-settings__header-title {
   min-width: 0;
@@ -2071,6 +2047,7 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
 }
 
 .mobile-settings__list--window {
+  grid-auto-rows: max-content;
   max-height: min(34dvh, 300px);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -2102,6 +2079,13 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
 .mobile-settings__row-text small {
   color: var(--theme-text-muted);
   font-size: 11px;
+}
+
+.mobile-settings__list--window .mobile-settings__row-text small {
+  line-height: 1.35;
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 .mobile-settings__swatch {
@@ -2714,12 +2698,21 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
   padding-top: 4px;
 }
 
+.mobile-settings__pacs-note {
+  margin: 0;
+  color: var(--theme-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mobile-settings__pacs-form :deep(.mobile-settings__field),
 .mobile-settings__field {
   display: grid;
   gap: 5px;
   min-width: 0;
 }
 
+.mobile-settings__pacs-form :deep(.mobile-settings__field span),
 .mobile-settings__field span {
   overflow: hidden;
   color: var(--theme-text-muted);
@@ -2729,6 +2722,8 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
   white-space: nowrap;
 }
 
+.mobile-settings__pacs-form :deep(.mobile-settings__input),
+.mobile-settings__pacs-form :deep(.mobile-settings__select),
 .mobile-settings__input,
 .mobile-settings__select {
   width: 100%;
@@ -2740,7 +2735,7 @@ function orientationLockIcon(lock: MobileOrientationLock): string {
   color: var(--theme-text-primary);
   padding: 7px 9px;
   font: inherit;
-  font-size: 12px;
+  font-size: 16px;
   font-weight: 800;
 }
 

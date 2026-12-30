@@ -1,3 +1,5 @@
+import { confirmWebUpload } from './web-upload'
+import { serverPython, serverRoot } from './support/checkoutPaths'
 import { fixturePath } from './support/fixturePath'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
@@ -61,6 +63,7 @@ for (const [sample, file, cx, cy] of [
     const chooser = page.waitForEvent('filechooser')
     await page.getByRole('button',{name:/^上传文件 /}).click()
     await (await chooser).setFiles(file!)
+    await confirmWebUpload(page)
     await page.locator('.series-list-card > button').first().dblclick()
     const image = page.locator(process.env.VITE_CLIENT_SLICE_RENDERING === '1'
       ? 'canvas.viewer-numeric-slice:visible' : 'img.viewer-image:visible').first()
@@ -83,11 +86,10 @@ for (const [sample, file, cx, cy] of [
     let comparisons:Record<string,Record<string,Record<string,number|null>>>|undefined
     let gaussianReference:{actual:string;metrics:Record<string,number>}|undefined
     if (process.env.VOXPLANE_SOURCE) {
-      const server = resolve('../DicomVisionServer')
-      const reference = JSON.parse(execFileSync(resolve(server,'.venv/bin/python'), [
+      const reference = JSON.parse(execFileSync(serverPython, [
         resolve('e2e/support/voxplane_qa_probe.py'), process.env.VOXPLANE_SOURCE,
         'bead', file!, JSON.stringify([first,last])
-      ], {cwd:server, env:{...process.env,PYTHONPATH:'.'}, encoding:'utf8'}))
+      ], {cwd:serverRoot, env:{...process.env,PYTHONPATH:'.'}, encoding:'utf8'}))
       expect(data.metrics.sampleCount).toBe(reference.sampleCount)
       weightedReference=reference.weighted
       comparisons=reference.sensitivity
@@ -186,6 +188,7 @@ test('point MTF on a CT bead preserves both source-axis frequencies', async ({pa
   const chooser = page.waitForEvent('filechooser')
   await page.getByRole('button',{name:/上传文件夹/}).click()
   await (await chooser).setFiles(fixturePath('e2e-mtf-series'))
+  await confirmWebUpload(page)
   await page.locator('.series-list-card > button').first().dblclick()
   const image = page.locator(process.env.VITE_CLIENT_SLICE_RENDERING === '1'
     ? 'canvas.viewer-numeric-slice:visible' : 'img.viewer-image:visible').first()
@@ -294,6 +297,7 @@ test('touch-created MTF is bound to the acquired source frame', async ({page, is
   const chooser = page.waitForEvent('filechooser')
   await page.getByTestId('mobile-load-local').tap()
   await (await chooser).setFiles(fixturePath('e2e-mtf-series'))
+  await confirmWebUpload(page)
   const image = page.locator(process.env.VITE_CLIENT_SLICE_RENDERING === '1'
     ? 'canvas.viewer-numeric-slice:visible' : 'img.viewer-image:visible').first()
   await expect(image).toBeVisible()
@@ -318,6 +322,12 @@ test('touch-created MTF is bound to the acquired source frame', async ({page, is
   expect(metrics.peakValue).toBe(1200)
   const region = page.locator('polygon[data-mtf-region]:not([data-mtf-region="draft"])')
   await expect(region).toBeVisible()
+  const originalRegion = await region.getAttribute('data-mtf-region')
+  await page.getByRole('button', { name: /复制 MTF ROI|Copy MTF ROI/ }).tap()
+  await expect(region).toHaveCount(2)
+  await page.getByRole('button', { name: /删除 MTF ROI|Delete MTF ROI/ }).tap()
+  await expect(region).toHaveCount(1)
+  await expect(region).toHaveAttribute('data-mtf-region', originalRegion!)
   await page.getByTestId('mobile-more-button').tap()
   await page.getByTestId('mobile-sheet-tab-qa').tap()
   await page.getByRole('button',{name:/查看 MTF 曲线|View MTF curve/}).tap()

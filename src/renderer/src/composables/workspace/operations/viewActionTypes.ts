@@ -28,6 +28,7 @@ export type ViewerToolbarAction =
   | 'fusionManualRegistration'
   | 'fusionRegistrationReset'
   | 'fusionRegistrationSave'
+  | 'fusionRegistrationExported'
   | 'fusionRegistrationLoad'
   | 'fusionPseudocolor'
   | 'fusionPetPanePseudocolor'

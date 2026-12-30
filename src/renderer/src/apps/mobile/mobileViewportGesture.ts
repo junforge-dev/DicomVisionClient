@@ -1,4 +1,5 @@
-import type { ViewOperationType } from '@shared/viewerConstants'
+import { ZOOM_DRAG_LOG_SENSITIVITY, type ViewOperationType } from '@shared/viewerConstants'
+import { drawingRect, remoteBuffer, visibleRaster } from '../../rendering/bitmapCoordinates'
 
 export interface MobileGesturePoint {
   x: number
@@ -6,6 +7,63 @@ export interface MobileGesturePoint {
 }
 
 export type MobileTwoFingerGestureMode = 'pending' | 'scroll' | 'zoom'
+
+export interface MobilePinchCanvas {
+  canvasWidth: number
+  canvasHeight: number
+  anchorX: number
+  anchorY: number
+}
+
+// Track the first contact even when a drawing tool owns it. A second
+// contact takes over before a pane switch or a second tool action.
+export function trackMobileContact<Point extends MobileGesturePoint>(
+  contacts: Map<number, Point>,
+  event: PointerEvent,
+  point: Point,
+  beginPinch: () => void
+): boolean {
+  contacts.set(event.pointerId, point)
+  if (contacts.size < 2) return false
+  event.preventDefault()
+  if (event.currentTarget instanceof HTMLElement) {
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+  }
+  if (contacts.size === 2) beginPinch()
+  return true
+}
+
+export function getMobilePinchCanvas(
+  element: HTMLElement | null,
+  center: MobileGesturePoint | null,
+  kind: 'slice' | 'volume' = 'slice'
+): MobilePinchCanvas | null {
+  if (!element || !center) return null
+  const rect = element.getBoundingClientRect()
+  if (!(rect.width > 0 && rect.height > 0)) return null
+  // Server image coordinates start at the first sample center. Keep the
+  // gesture sensitivity tied to the host size, even for a letterboxed frame.
+  const surface = kind === 'slice' ? visibleRaster(element) : null
+  const area = remoteBuffer(surface) ? drawingRect(surface) : rect
+  if (!(area.width > 0 && area.height > 0)) return null
+  const anchorX = (center.x - area.left) * (rect.width / area.width)
+  const anchorY = (center.y - area.top) * (rect.height / area.height)
+  if (![rect.width, rect.height, anchorX, anchorY].every(Number.isFinite)) return null
+  return { canvasWidth: rect.width, canvasHeight: rect.height, anchorX, anchorY }
+}
+
+// Local slices and the image server both apply exp(-sensitivity * dy / height)
+// to the zoom captured at drag start. Invert that mapping once per sample, so
+// pinching by the same ratio works in tall, short and split viewports alike.
+export function mobilePinchDeltaY(
+  initial: number,
+  distance: number,
+  canvas: MobilePinchCanvas | null
+): number {
+  if (!Number.isFinite(initial) || !Number.isFinite(distance) || initial < 1 || distance < 0) return 0
+  if (!canvas) return initial - distance
+  return -Math.log(Math.max(1, distance) / initial) * canvas.canvasHeight / ZOOM_DRAG_LOG_SENSITIVITY
+}
 
 export interface MobileTwoFingerGestureSample {
   initialCenter: MobileGesturePoint
@@ -38,18 +96,19 @@ export function classifyMobileTwoFingerGesture(sample: MobileTwoFingerGestureSam
   return 'pending'
 }
 
-export interface MobileViewportDragMove<ViewportKey extends string = string> {
+export interface MobileViewportDrag<ViewportKey extends string = string> extends Partial<MobilePinchCanvas> {
   deltaX: number
   deltaY: number
   opType: ViewOperationType
+  phase: 'start' | 'move' | 'end'
   viewportKey: ViewportKey
   canvasX?: number
   canvasY?: number
-  canvasWidth?: number
-  canvasHeight?: number
   interactionId?: string
-  force?: boolean
 }
+
+export type MobileViewportDragMove<ViewportKey extends string = string> =
+  Omit<MobileViewportDrag<ViewportKey>, 'phase'> & { force?: boolean }
 
 export const MOBILE_VIEWPORT_DRAG_MOVE_THRESHOLD = 1.25
 

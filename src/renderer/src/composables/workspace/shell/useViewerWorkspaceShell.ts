@@ -1,5 +1,6 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { offMeasurementDraft, onMeasurementDraft } from '../../../services/socket'
+import { resolveViewIdForTabViewport } from '../views/viewerViewportTargets'
 import type { MeasurementDraftPayload, MeasurementToolType, ViewerTabItem, WorkspaceReadyPayload } from '../../../types/viewer'
 
 interface ViewerWorkspaceShellOptions {
@@ -141,12 +142,7 @@ export function useViewerWorkspaceShell(options: ViewerWorkspaceShellOptions) {
 
   function handleDocumentPointerDown(event: PointerEvent): void {
     const target = event.target
-    if (!(target instanceof HTMLElement)) {
-      options.closeMenus()
-      return
-    }
-
-    if (target.closest('[data-tool-menu-root]')) {
+    if (target instanceof Element && target.closest('[data-tool-menu-root]')) {
       return
     }
 
@@ -154,7 +150,9 @@ export function useViewerWorkspaceShell(options: ViewerWorkspaceShellOptions) {
   }
 
   function handleMeasurementDraftUpdate(payload: MeasurementDraftPayload | undefined): void {
-    if (!payload?.viewportKey) {
+    const tab = options.activeTab.value
+    if (!tab || !payload?.viewportKey || !payload.viewId ||
+        resolveViewIdForTabViewport(tab, payload.viewportKey) !== payload.viewId) {
       return
     }
     options.updateDraftMeasurementLabelLines(payload.viewportKey, payload.labelLines ?? [], payload.toolType)

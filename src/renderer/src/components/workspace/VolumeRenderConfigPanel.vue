@@ -8,16 +8,20 @@ type PanelTabKey = 'tissue' | 'lighting'
 
 const props = defineProps<{
   config: VolumeRenderConfig
+  sourceViewId?: string | null
+  volumeValueUnit?: 'HU' | null
   embedded?: boolean
 }>()
 
 const emit = defineEmits<{
   close: []
-  configChange: [config: VolumeRenderConfig]
+  configChange: [config: VolumeRenderConfig, sourceViewId: string | null]
 }>()
 
 const activeTab = ref<PanelTabKey>('tissue')
 const { locale, volumeCopy } = useUiLocale()
+const windowWidthLabel = computed(() => volumeCopy.value.windowWidth + (props.volumeValueUnit === 'HU' ? ' (HU)' : ''))
+const windowLevelLabel = computed(() => volumeCopy.value.windowLevel + (props.volumeValueUnit === 'HU' ? ' (HU)' : ''))
 const closePanelLabel = computed(() => (locale.value === 'zh-CN' ? '关闭 3D 参数' : 'Close 3D parameters'))
 
 const interpolationOptions = computed<Array<{ value: VolumeInterpolationMode; label: string }>>(() => [
@@ -26,8 +30,45 @@ const interpolationOptions = computed<Array<{ value: VolumeInterpolationMode; la
   { value: 'cubic', label: volumeCopy.value.cubic }
 ])
 
-const WINDOW_WIDTH_SLIDER_FACTOR = 2
-const WINDOW_LEVEL_SLIDER_FACTOR = 2
+const CT_SLIDER_FACTOR = 2
+
+interface MrWindowRange {
+  preset: string
+  widthMin: number
+  widthMax: number
+  levelMin: number
+  levelMax: number
+  step: number
+}
+
+// MR presets are calibrated to each volume. Keep the scale fixed during a drag
+// and while processing its echo, so that moving the thumb does not move the track.
+const mrRanges = computed<Record<string, MrWindowRange>>((previous) => {
+  const { preset, layers } = props.config
+  const ranges: Record<string, MrWindowRange> = {}
+  if (!preset.startsWith('mr')) return ranges
+
+  for (const { key, ww, wl } of layers) {
+    const prior = previous?.[key]
+    if (prior?.preset === preset && ww >= prior.widthMin && ww <= prior.widthMax &&
+        wl >= prior.levelMin && wl <= prior.levelMax) {
+      ranges[key] = prior
+      continue
+    }
+
+    const span = Math.abs(ww) || Math.abs(wl) || 1
+    const step = span / 1024
+    ranges[key] = {
+      preset,
+      widthMin: ww > 0 ? step : ww - 2 * span,
+      widthMax: ww + 3 * span,
+      levelMin: wl - 2 * span,
+      levelMax: wl + 2 * span,
+      step
+    }
+  }
+  return ranges
+})
 
 function getLayerLabel(layer: VolumeLayerConfig): string {
   const copy = volumeCopy.value
@@ -43,20 +84,20 @@ function getLayerLabel(layer: VolumeLayerConfig): string {
   return labels[layer.key] ?? layer.label
 }
 
-function toWidthSliderValue(value: number): number {
-  return Math.round(value * WINDOW_WIDTH_SLIDER_FACTOR)
+function windowText(layer: VolumeLayerConfig, field: 'ww' | 'wl'): string {
+  const value = layer[field]
+  return String(mrRanges.value[layer.key] ? Number(value.toPrecision(10)) : Math.round(value))
 }
 
-function fromWidthSliderValue(value: string): number {
-  return Math.round(Number(value) / WINDOW_WIDTH_SLIDER_FACTOR)
+function sliderValue(layer: VolumeLayerConfig, field: 'ww' | 'wl'): number {
+  return mrRanges.value[layer.key] ? layer[field] : Math.round(layer[field] * CT_SLIDER_FACTOR)
 }
 
-function toLevelSliderValue(value: number): number {
-  return Math.round(value * WINDOW_LEVEL_SLIDER_FACTOR)
-}
-
-function fromLevelSliderValue(value: string): number {
-  return Math.round(Number(value) / WINDOW_LEVEL_SLIDER_FACTOR)
+function updateWindow(key: string, field: 'ww' | 'wl', event: Event): void {
+  const value = (event.target as HTMLInputElement).valueAsNumber
+  if (Number.isFinite(value)) {
+    updateLayer(key, { [field]: mrRanges.value[key] ? value : Math.round(value / CT_SLIDER_FACTOR) })
+  }
 }
 
 function updateLayer(layerKey: string, patch: Partial<VolumeLayerConfig>): void {
@@ -70,7 +111,7 @@ function updateLayer(layerKey: string, patch: Partial<VolumeLayerConfig>): void 
           }
         : layer
     )
-  })
+  }, props.sourceViewId ?? null)
 }
 
 function updateLighting(patch: Partial<VolumeLightingConfig>): void {
@@ -80,7 +121,7 @@ function updateLighting(patch: Partial<VolumeLightingConfig>): void {
       ...props.config.lighting,
       ...patch
     }
-  })
+  }, props.sourceViewId ?? null)
 }
 </script>
 
@@ -180,33 +221,37 @@ function updateLighting(patch: Partial<VolumeLightingConfig>): void {
         <div class="mt-2 space-y-2">
           <div class="space-y-1">
             <div class="flex items-center justify-between text-[10px] uppercase tracking-[0.14em] text-[var(--theme-text-muted)]">
-              <span>{{ volumeCopy.windowWidth }}</span>
-              <span>{{ Math.round(layer.ww) }}</span>
+              <span>{{ windowWidthLabel }}</span>
+              <span>{{ windowText(layer, 'ww') }}</span>
             </div>
             <input
               class="w-full accent-[var(--theme-accent)]"
               type="range"
-              min="-4000"
-              max="6000"
-              step="1"
-              :value="toWidthSliderValue(layer.ww)"
-              @input="updateLayer(layer.key, { ww: fromWidthSliderValue(($event.target as HTMLInputElement).value) })"
+              :aria-label="getLayerLabel(layer) + ' ' + windowWidthLabel"
+              :aria-valuetext="windowText(layer, 'ww')"
+              :min="mrRanges[layer.key]?.widthMin ?? -4000"
+              :max="mrRanges[layer.key]?.widthMax ?? 6000"
+              :step="mrRanges[layer.key]?.step ?? 1"
+              :value="sliderValue(layer, 'ww')"
+              @input="updateWindow(layer.key, 'ww', $event)"
             />
           </div>
 
           <div class="space-y-1">
             <div class="flex items-center justify-between text-[10px] uppercase tracking-[0.14em] text-[var(--theme-text-muted)]">
-              <span>{{ volumeCopy.windowLevel }}</span>
-              <span>{{ Math.round(layer.wl) }}</span>
+              <span>{{ windowLevelLabel }}</span>
+              <span>{{ windowText(layer, 'wl') }}</span>
             </div>
             <input
               class="w-full accent-[var(--theme-accent)]"
               type="range"
-              min="-2000"
-              max="6000"
-              step="1"
-              :value="toLevelSliderValue(layer.wl)"
-              @input="updateLayer(layer.key, { wl: fromLevelSliderValue(($event.target as HTMLInputElement).value) })"
+              :aria-label="getLayerLabel(layer) + ' ' + windowLevelLabel"
+              :aria-valuetext="windowText(layer, 'wl')"
+              :min="mrRanges[layer.key]?.levelMin ?? -2000"
+              :max="mrRanges[layer.key]?.levelMax ?? 6000"
+              :step="mrRanges[layer.key]?.step ?? 1"
+              :value="sliderValue(layer, 'wl')"
+              @input="updateWindow(layer.key, 'wl', $event)"
             />
           </div>
 

@@ -80,6 +80,8 @@ const DEFERRED_PRELOAD_PATTERNS = [
   /exporting/i
 ]
 
-export function resolveRendererModulePreloadDependencies(_filename: string, deps: string[]): string[] {
-  return deps.filter((dep) => !DEFERRED_PRELOAD_PATTERNS.some((pattern) => pattern.test(dep)))
+export function resolveRendererModulePreloadDependencies(filename: string, deps: string[]): string[] {
+  // Once a dynamic import has been requested its own module can travel
+  // alongside its styles. Still defer other views until they are opened.
+  return deps.filter((dep) => dep === filename || !DEFERRED_PRELOAD_PATTERNS.some((pattern) => pattern.test(dep)))
 }

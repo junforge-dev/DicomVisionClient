@@ -1,21 +1,27 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
+import { needsSourceThresholdInput, validSurfaceThreshold } from '../../composables/workspace/volume/surfaceRenderConfig'
 import type { SurfaceRenderConfig } from '../../types/viewer'
 import AppIcon from '../AppIcon.vue'
 
 const props = defineProps<{
   config: SurfaceRenderConfig
+  sourceViewId?: string | null
+  volumeValueUnit?: 'HU' | null
   embedded?: boolean
 }>()
 
 const emit = defineEmits<{
   close: []
-  configChange: [config: SurfaceRenderConfig]
+  configChange: [config: SurfaceRenderConfig, sourceViewId: string | null]
 }>()
 
 const { locale } = useUiLocale()
 const isZh = computed(() => locale.value === 'zh-CN')
+const inputInvalid = ref(false)
+const thresholdText = computed(() => String(Number(props.config.isoValue.toPrecision(10))))
+const useSourceThreshold = computed(() => props.volumeValueUnit !== 'HU' || needsSourceThresholdInput(props.config.isoValue))
 const closePanelLabel = computed(() => (isZh.value ? '关闭 Surface 参数' : 'Close Surface parameters'))
 type SurfaceMaterialKey = 'ambient' | 'diffuse' | 'specular' | 'roughness'
 
@@ -23,7 +29,8 @@ const copy = computed(() => ({
   title: isZh.value ? 'Surface 参数' : 'Surface Parameters',
   extraction: isZh.value ? '网格提取' : 'Extraction',
   material: isZh.value ? '材质' : 'Material',
-  isoValue: isZh.value ? '等值阈值' : 'Iso Value',
+  isoValue: (isZh.value ? '等值阈值' : 'Iso Value') + (props.volumeValueUnit === 'HU' ? ' (HU)' : ''),
+  invalidThreshold: isZh.value ? '请输入有效的强度值。' : 'Enter a valid intensity.',
   smoothing: isZh.value ? '平滑' : 'Smoothing',
   decimation: isZh.value ? '抽稀' : 'Decimation',
   color: isZh.value ? '颜色' : 'Color',
@@ -44,12 +51,54 @@ function updateConfig(patch: Partial<SurfaceRenderConfig>): void {
   emit('configChange', {
     ...props.config,
     ...patch
-  })
+  }, props.sourceViewId ?? null)
 }
 
 function updateMaterial(key: SurfaceMaterialKey, value: number): void {
   updateConfig({ [key]: value })
 }
+
+const editedThreshold = ref<string | null>(null)
+function clearThresholdDraft(): void {
+  editedThreshold.value = null
+  inputInvalid.value = false
+}
+
+watch([() => props.sourceViewId, () => props.volumeValueUnit, () => props.config.preset, () => props.config.isoValue],
+  clearThresholdDraft, { flush: 'sync' })
+onBeforeUnmount(clearThresholdDraft)
+
+function editThreshold(event: Event): void {
+  editedThreshold.value = (event.currentTarget as HTMLInputElement).value
+  inputInvalid.value = false
+}
+
+function submitThreshold(event: Event): void {
+  if (editedThreshold.value === null) return
+  const input = event.currentTarget as HTMLInputElement
+  const next = input.valueAsNumber
+  // Only the service knows the valid source interval. Keep the confirmed
+  // value until an updated frame arrives, also on rejection or disconnection.
+  input.value = String(props.config.isoValue)
+  editedThreshold.value = null
+  inputInvalid.value = !validSurfaceThreshold(next)
+  if (!inputInvalid.value && next !== props.config.isoValue) updateConfig({ isoValue: next })
+}
+
+function discardThreshold(event: KeyboardEvent): void {
+  const input = event.currentTarget as HTMLInputElement
+  clearThresholdDraft()
+  input.value = String(props.config.isoValue)
+  input.blur()
+}
+
+function finishThreshold(event: KeyboardEvent): void {
+  if (event.isComposing) return
+  const input = event.currentTarget as HTMLInputElement
+  submitThreshold(event)
+  input.blur()
+}
+
 </script>
 
 <template>
@@ -80,17 +129,37 @@ function updateMaterial(key: SurfaceMaterialKey, value: number): void {
           <div class="space-y-1">
             <div class="flex items-center justify-between text-[10px] uppercase tracking-[0.14em] text-[var(--theme-text-muted)]">
               <span>{{ copy.isoValue }}</span>
-              <span>{{ Math.round(props.config.isoValue) }}</span>
+              <span>{{ thresholdText }}</span>
             </div>
             <input
+              v-if="useSourceThreshold"
+              type="number"
+              step="any"
+              inputmode="decimal"
+              enterkeyhint="done"
+              class="w-full min-w-0 rounded-md border border-[var(--theme-border-soft)] bg-transparent px-2 py-1 text-[var(--theme-text-primary)]"
+              :aria-label="copy.isoValue"
+              :aria-invalid="inputInvalid"
+              :value="editedThreshold ?? props.config.isoValue"
+              @keydown.enter.prevent="finishThreshold"
+              @keydown.esc.prevent.stop="discardThreshold"
+              @input="editThreshold"
+              @change="submitThreshold"
+              @blur="submitThreshold"
+            />
+            <input
+              v-else
               class="w-full accent-[var(--theme-accent)]"
               type="range"
+              :aria-label="copy.isoValue"
+              :aria-valuetext="thresholdText"
               min="-2000"
               max="4000"
               step="1"
               :value="props.config.isoValue"
               @input="updateConfig({ isoValue: Number(($event.target as HTMLInputElement).value) })"
             />
+            <div v-if="inputInvalid" role="alert" class="text-[11px]">{{ copy.invalidThreshold }}</div>
           </div>
           <div class="grid grid-cols-2 gap-3">
             <div class="space-y-1">

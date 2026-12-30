@@ -75,7 +75,12 @@ function makeWhitelistedCtDicom(overrides: {
   rows?: number
   cols?: number
   invalidWindow?: boolean
-  derivedCt?: boolean
+  imageType?: string
+  energy?: string
+  modality?: string
+  slope?: string | null
+  intercept?: string | null
+  rescaleType?: string
   signedMr?: boolean
 } = {}): ArrayBuffer {
   const rows = overrides.rows ?? 4
@@ -84,9 +89,14 @@ function makeWhitelistedCtDicom(overrides: {
   const elements: ExplicitElement[] = [
     { group: 0x0002, element: 0x0010, vr: 'UI', value: asciiBytes(overrides.transferSyntaxUid ?? '1.2.840.10008.1.2.1', '\0') },
     { group: 0x0008, element: 0x0016, vr: 'UI', value: asciiBytes('1.2.840.10008.5.1.4.1.1.2', '\0') },
-    ...(overrides.derivedCt ? [{ group:0x0008,element:0x0008,vr:'CS',value:asciiBytes('DERIVED\\SECONDARY\\AXIAL') }] : []),
+    ...(overrides.imageType !== undefined
+      ? [{ group: 0x0008, element: 0x0008, vr: 'CS', value: asciiBytes(overrides.imageType) }]
+      : []),
     { group: 0x0008, element: 0x0018, vr: 'UI', value: asciiBytes('2.25.901', '\0') },
-    { group: 0x0008, element: 0x0060, vr: 'CS', value: asciiBytes(overrides.signedMr ? 'MR' : 'CT') },
+    { group: 0x0008, element: 0x0060, vr: 'CS', value: asciiBytes(overrides.modality ?? (overrides.signedMr ? 'MR' : 'CT')) },
+    ...(overrides.energy !== undefined
+      ? [{ group: 0x0018, element: 0x9361, vr: 'CS', value: asciiBytes(overrides.energy) }]
+      : []),
     { group: 0x0020, element: 0x000e, vr: 'UI', value: asciiBytes('2.25.900', '\0') },
     ...(overrides.includeIpp !== false
       ? [
@@ -107,8 +117,12 @@ function makeWhitelistedCtDicom(overrides: {
     { group: 0x0028, element: 0x0103, vr: 'US', value: uint16Bytes(1) },
     { group: 0x0028, element: 0x1050, vr: 'DS', value: asciiBytes('40') },
     { group: 0x0028, element: 0x1051, vr: 'DS', value: asciiBytes('400') },
-    { group: 0x0028, element: 0x1052, vr: 'DS', value: asciiBytes('-1024') },
-    { group: 0x0028, element: 0x1053, vr: 'DS', value: asciiBytes('2') },
+    ...(overrides.intercept === null
+      ? [] : [{ group: 0x0028, element: 0x1052, vr: 'DS', value: asciiBytes(overrides.intercept ?? '-1024') }]),
+    ...(overrides.slope === null
+      ? [] : [{ group: 0x0028, element: 0x1053, vr: 'DS', value: asciiBytes(overrides.slope ?? '2') }]),
+    ...(overrides.rescaleType === undefined
+      ? [] : [{ group: 0x0028, element: 0x1054, vr: 'LO', value: asciiBytes(overrides.rescaleType) }]),
     { group: 0x7fe0, element: 0x0010, vr: 'OW', value: int16ArrayBytes(pixels) }
   ]
   if (overrides.signedMr) {
@@ -154,8 +168,42 @@ describe('Pure Client Part-10 DICOM parser and zero-network provider', () => {
     expect(doc.frame.header.metadata.window_info?.wl).toBeCloseTo(0)
   })
 
+  const original = 'ORIGINAL\\PRIMARY\\AXIAL'
+  it.each([
+    [{}, 'a.u.'],
+    [{ imageType: 'ORIGINAL\\PRIMARY' }, 'a.u.'],
+    [{ imageType: 'ORIGINAL\\PRIMARY\\SCOUT' }, 'a.u.'],
+    [{ imageType: 'ORIGINAL\\PRIMARY\\LOCALIZER' }, 'a.u.'],
+    [{ imageType: original, energy: 'YES' }, 'a.u.'],
+    [{ imageType: original, energy: '' }, 'a.u.'],
+    [{ imageType: original }, 'HU'],
+    [{ imageType: original, energy: 'NO' }, 'HU'],
+    [{ rescaleType: 'HU' }, 'HU'],
+    [{ rescaleType: 'PCT', imageType: original }, '%'],
+    [{ rescaleType: 'MGML' }, 'mg/mL'],
+    [{ rescaleType: 'US' }, 'a.u.'],
+    [{ rescaleType: 'US', modality: '' }, null],
+    [{ rescaleType: 'HU', modality: '' }, null]
+  ] as const)('requires an identifiable source for the unit of %j', (overrides, expected) => {
+    const { frame } = parsePureClientDicom(makeWhitelistedCtDicom(overrides))
+    expect(frame.layers[0].descriptor.unit).toBe(expected)
+    expect(frame.layers[0].values[0]).toBe(-824)
+  })
+
+  it.each([
+    { slope: null }, { intercept: null }, { slope: null, intercept: null }, { slope: '0' },
+    { slope: '2\\1' }, { intercept: '\\3' }, { intercept: 'NaN' }, { slope: '0x10' }
+  ])('keeps stored CT values without a valid transform %j even with explicit HU', (transform) => {
+    const { frame } = parsePureClientDicom(makeWhitelistedCtDicom({
+      imageType: original, rescaleType: 'HU', ...transform
+    }))
+    expect(frame.layers[0].descriptor.unit).toBe('a.u.')
+    expect(frame.layers[0].values[0]).toBe(100)
+    expect(frame.layers[0].values[1]).toBe(101)
+  })
+
   it('uses arbitrary units for derived CT without an explicit HU rescale type', () => {
-    expect(parsePureClientDicom(makeWhitelistedCtDicom({derivedCt:true})).frame.layers[0].descriptor.unit).toBe('a.u.')
+    expect(parsePureClientDicom(makeWhitelistedCtDicom({ imageType: 'DERIVED\\SECONDARY\\AXIAL' })).frame.layers[0].descriptor.unit).toBe('a.u.')
   })
 
   it('produces UnreferencedGeometry when IPP/IOP is missing and preserves MONOCHROME1 flag', () => {

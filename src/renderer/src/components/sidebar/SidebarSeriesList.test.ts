@@ -3,7 +3,9 @@ import { nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SidebarSeriesList from './SidebarSeriesList.vue'
 import type { FolderSeriesItem } from '../../types/viewer'
-import { postDicomDeidentifyJob, getDicomDeidentifyJobArtifact } from '../../services/typedApi'
+import { getApiBaseURL, setApiBaseURL } from '../../services/apiBase'
+import { getWorkspaceId, WORKSPACE_HEADER } from '../../services/workspaceIdentity'
+import { postDicomDeidentifyJob, getDicomDeidentifyJobArtifact, getDicomDeidentifyJob, type DicomTagModifyJob } from '../../services/typedApi'
 import { getDicomJobProgress, waitForDicomJob } from '../../composables/workspace/tasks/dicomJobTask'
 import { saveBinaryFile } from '../../platform/exporting'
 
@@ -12,9 +14,9 @@ const copySettings = vi.hoisted(() => ({ locale: 'en-US', fields: [] as string[]
 const dispatchWorkspaceStatusToastMock = vi.hoisted(() => vi.fn())
 const resolveBackendErrorDetailMock = vi.hoisted(() => vi.fn())
 const clearSeriesStarsMock = vi.hoisted(() => vi.fn())
-const getStarredSlicesMock = vi.hoisted(() => vi.fn<(seriesId?: string) => Array<{ sliceIndex: number; label?: string }>>(() => []))
-const getStarredSliceIndexesMock = vi.hoisted(() => vi.fn<(seriesId?: string) => number[]>(() => []))
-const getStarredSliceCountMock = vi.hoisted(() => vi.fn<(seriesId?: string) => number>(() => 0))
+const getStarredSlicesMock = vi.hoisted(() => vi.fn<(series?: FolderSeriesItem | null) => Array<{ sliceIndex: number; label?: string }>>(() => []))
+const getStarredSliceIndexesMock = vi.hoisted(() => vi.fn<(series?: FolderSeriesItem | null) => number[]>(() => []))
+const getStarredSliceCountMock = vi.hoisted(() => vi.fn<(series?: FolderSeriesItem | null) => number>(() => 0))
 const updateSliceStarLabelMock = vi.hoisted(() => vi.fn())
 
 vi.mock('vuetify/components', async () => {
@@ -90,8 +92,10 @@ vi.mock('../../platform/exporting', () => ({
   saveBinaryFile: vi.fn()
 }))
 
-vi.mock('../../composables/workspace/slices/useKeySliceStars', () => ({
-  useKeySliceStars: () => ({
+vi.mock('../../composables/workspace/slices/useKeySliceStars', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../composables/workspace/slices/useKeySliceStars')>(),
+  useViewerKeySliceStars: () => ({
+    hasUnverifiedStars: () => false,
     clearSeriesStars: clearSeriesStarsMock,
     getStarredSlices: getStarredSlicesMock,
     getStarredSliceIndexes: getStarredSliceIndexesMock,
@@ -149,11 +153,11 @@ const globalStubs = {
     template: '<span class="app-icon-stub">{{ name }}</span>'
   },
   SeriesListCard: {
-    props: ['series', 'selected', 'keySliceCount'],
+    props: ['series', 'selected', 'keySliceCount', 'displayTitle'],
     emits: ['seriesContextMenu'],
     template: `
       <button class="series-card-stub" type="button" @contextmenu.prevent="$emit('seriesContextMenu', $event, series)">
-        {{ series.seriesDescription }}
+        {{ displayTitle || series.seriesDescription }}
       </button>
     `
   },
@@ -256,10 +260,109 @@ afterEach(() => {
   resolveBackendErrorDetailMock.mockReset()
 })
 
+const rotations = vi.hoisted(() => new Set<() => void>())
+vi.mock('../../services/workspaceIdentity', async importOriginal => ({
+  ...await importOriginal<typeof import('../../services/workspaceIdentity')>(),
+  onWorkspaceIdRotation: (listener: () => void) => {
+    rotations.add(listener)
+    return () => rotations.delete(listener)
+  }
+}))
+
+function switchOwnerAndBack(change: string) {
+  if (change.includes('server')) {
+    const previous = getApiBaseURL()
+    setApiBaseURL('http://127.0.0.1:29999/api/v1')
+    setApiBaseURL(previous)
+  } else {
+    // Same ID again by the time the delayed response arrives.
+    rotations.forEach(rotate => rotate())
+    rotations.forEach(rotate => rotate())
+  }
+}
+
+const version = 'volume::' + '1'.repeat(64)
+const otherVersion = 'volume::' + '2'.repeat(64)
+
 describe('DICOM metadata copy action', () => {
+  const retainedCode = 'A retained DICOM code may contain selected identifying information'
+  const secret = '/synthetic/private-source.dcm'
+  const problem = { detail: retainedCode, extra: secret }
+  const job = { jobId: 'copy', status: 'pending' as const, dataVersion: version, createdAt: '', statusUrl: '' }
+
+  async function copyFailure(locale: string, row = createSeries({ dataVersion: version })) {
+    Object.assign(copySettings, { locale, fields: ['patientIdentity'] })
+    const wrapper = mountSidebar([row])
+    try {
+      await wrapper.get('.series-card-stub').trigger('contextmenu')
+      await wrapper.get('[data-testid=series-context-deidentify]').trigger('click')
+      await flushPromises()
+      expect(getDicomDeidentifyJobArtifact).not.toHaveBeenCalled()
+      expect(saveBinaryFile).not.toHaveBeenCalled()
+      const [message, tone, options] = dispatchWorkspaceStatusToastMock.mock.calls.at(-1)!
+      expect(tone).toBe('error')
+      expect(options.busy).toBe(false)
+      const emitted = JSON.stringify(dispatchWorkspaceStatusToastMock.mock.calls)
+      expect(emitted).not.toContain(retainedCode)
+      expect(emitted).not.toContain(secret)
+      return { message, detail: options.detail }
+    } finally { wrapper.unmount() }
+  }
+
+  describe.each(['zh-CN', 'en-US'])('retained code refusal (%s)', locale => {
+    it.each(['job', 'immediate', 'binary'])('uses a safe explanation for %s', async kind => {
+      if (kind === 'job') {
+        vi.mocked(postDicomDeidentifyJob).mockResolvedValueOnce(job)
+        const failed: DicomTagModifyJob = { ...job, status: 'failed', error: retainedCode, fileName: secret }
+        vi.mocked(waitForDicomJob).mockResolvedValueOnce(failed)
+      } else {
+        const data = kind === 'binary' ? new TextEncoder().encode(JSON.stringify(problem)).buffer : problem
+        vi.mocked(postDicomDeidentifyJob).mockRejectedValueOnce({ response: { status: 422, data } })
+      }
+      const { message } = await copyFailure(locale)
+      expect(message).toMatch(locale === 'zh-CN'
+        ? /未生成.*技术编码.*身份信息.*核对/
+        : /Metadata copy blocked.*DICOM code.*identifying information.*Check/)
+    })
+  })
+
+  it('reports a source change instead of attributing a late refusal to a replacement series', async () => {
+    const row = createSeries({ dataVersion: version })
+    vi.mocked(postDicomDeidentifyJob).mockImplementationOnce(async () => {
+      row.dataVersion = otherVersion
+      throw { response: { status: 422, data: problem } }
+    })
+    expect(await copyFailure('en-US', row)).toEqual({
+      message: 'Could not export the DICOM metadata copy.', detail: expect.stringContaining('Reload')
+    })
+  })
+
+  it.each(['partial', 'malformed', 'raw', '409', 'cancelled', 'unknown job', 'stale job'])(
+    'keeps %s distinct from a retained code refusal', async kind => {
+      const submit = vi.mocked(postDicomDeidentifyJob)
+      if (kind === 'raw') submit.mockRejectedValueOnce(new Error(retainedCode))
+      else if (kind.endsWith('job') || kind === 'cancelled') {
+        submit.mockResolvedValueOnce(job)
+        const result: DicomTagModifyJob = {
+          ...job, status: kind === 'cancelled' ? 'cancelled' : 'failed',
+          dataVersion: kind === 'stale job' ? otherVersion : version,
+          error: kind === 'unknown job' ? retainedCode + secret : retainedCode
+        }
+        vi.mocked(waitForDicomJob).mockResolvedValueOnce(result)
+      } else {
+        const data = kind === 'malformed' ? Uint8Array.of(0, 1) : { detail: kind === 'partial' ? retainedCode + secret : retainedCode }
+        submit.mockRejectedValueOnce({ response: { status: kind === '409' ? 409 : 422, data } })
+      }
+      expect(await copyFailure('en-US')).toEqual({
+        message: 'Could not export the DICOM metadata copy.',
+        detail: kind === '409' || kind === 'stale job' ? expect.stringContaining('Reload') : undefined
+      })
+    }
+  )
+
   it.each(['zh-CN', 'en-US'])('shows the pixel and sharing limitations before a one-field export (%s)', async locale => {
     Object.assign(copySettings, { locale, fields: ['datesAndTimes'] })
-    const wrapper = mountSidebar()
+    const wrapper = mountSidebar([createSeries({ dataVersion: version })])
     try {
       await wrapper.get('.series-card-stub').trigger('contextmenu')
       const action = wrapper.get('[data-testid=series-context-deidentify]')
@@ -275,29 +378,258 @@ describe('DICOM metadata copy action', () => {
     Object.assign(copySettings, { fields: ['datesAndTimes'], directory: mode === 'custom' ? base : '' })
     if (mode !== 'download') Object.defineProperty(window, 'viewerApi', { configurable: true,
       value: { saveExportFile: vi.fn(), getDefaultExportDirectory: async () => base } })
-    const job = { jobId: 'job', status: 'succeeded' as const, createdAt: '', statusUrl: '' }
+    const job = { jobId: 'job', dataVersion: version, status: 'succeeded' as const, createdAt: '', statusUrl: '' }
     vi.mocked(postDicomDeidentifyJob).mockResolvedValue(job)
     vi.mocked(waitForDicomJob).mockResolvedValue(job)
     vi.mocked(getDicomJobProgress).mockReturnValue({ label: '1/1', processed: 1, total: 1, percent: 100, isPackaging: false })
     const fileName = 'instance-00001.dcm'
     vi.mocked(getDicomDeidentifyJobArtifact).mockResolvedValue({ artifactKind: 'dicom', data: Uint8Array.of(42),
-      fileName, mediaType: 'application/dicom', modifiedCount: 1, seriesFolder: '' })
+      fileName, mediaType: 'application/dicom', modifiedCount: 1, seriesFolder: '', dataVersion: version })
     vi.mocked(saveBinaryFile).mockResolvedValue({ mode: 'download', locationDescription: null })
-    const wrapper = mountSidebar([createSeries({ seriesId: 'identifying-series-id' })])
+    const wrapper = mountSidebar([createSeries({ seriesId: 'identifying-series-id', dataVersion: version })])
     try {
       await wrapper.get('.series-card-stub').trigger('contextmenu')
       await wrapper.get('[data-testid=series-context-deidentify]').trigger('click')
       await flushPromises()
-      expect(postDicomDeidentifyJob).toHaveBeenCalledWith({ seriesId: 'identifying-series-id', replacementPrefix: 'anon', fieldKeys: ['datesAndTimes'] })
+      expect(postDicomDeidentifyJob).toHaveBeenCalledWith({ seriesId: 'identifying-series-id', expectedDataVersion: version, replacementPrefix: 'anon', fieldKeys: ['datesAndTimes'] },
+        expect.objectContaining({ baseURL: getApiBaseURL(), headers: { [WORKSPACE_HEADER]: getWorkspaceId() }, signal: expect.any(AbortSignal) }))
       expect(saveBinaryFile).toHaveBeenCalledWith(expect.objectContaining({ fileName, data: Uint8Array.of(42),
         preference: expect.objectContaining(mode === 'download' ? { locationMode: 'default' } : { desktopDirectory: base + '/dicom-metadata-copy' }) }))
       expect(dispatchWorkspaceStatusToastMock).toHaveBeenCalledWith(expect.stringContaining('DICOM'), 'success',
         expect.objectContaining({ detail: 'Browser download started: ' + fileName }))
     } finally { wrapper.unmount() }
   })
+
+  it.each([undefined, '', 'volume::' + 'z'.repeat(64), 'volume::' + 'f'.repeat(63)])(
+    'requires a complete source version before offering a file (%s)', async dataVersion => {
+      Object.assign(copySettings, { fields: ['datesAndTimes'] })
+      const wrapper = mountSidebar([createSeries({ dataVersion })])
+      try {
+        await wrapper.get('.series-card-stub').trigger('contextmenu')
+        const action = wrapper.get('[data-testid=series-context-deidentify]')
+        expect(action.attributes('disabled')).toBeDefined()
+        expect(action.text()).toContain('source version')
+        await action.trigger('click')
+        expect(postDicomDeidentifyJob).not.toHaveBeenCalled()
+      } finally { wrapper.unmount() }
+    }
+  )
+
+  it.each(['replaced row', 'changed id', 'changed version', 'changed revision', 'other server', 'other workspace'])(
+    'rejects a stale open menu after a rescan (%s)', async change => {
+      Object.assign(copySettings, { fields: ['datesAndTimes'] })
+      const row = createSeries({ dataVersion: version, sourceRevision: 'batch-1' })
+      const wrapper = mountSidebar([row])
+      try {
+        await wrapper.get('.series-card-stub').trigger('contextmenu')
+        if (change === 'other server' || change === 'other workspace') switchOwnerAndBack(change)
+        if (change === 'changed id') row.seriesId = 'changed'
+        if (change === 'changed revision') row.sourceRevision = 'batch-2'
+        if (change === 'changed version') row.dataVersion = otherVersion
+        if (change === 'replaced row') await wrapper.setProps({ seriesList: [{ ...row }] })
+        await wrapper.get('[data-testid=series-context-deidentify]').trigger('click')
+        await flushPromises()
+        expect(postDicomDeidentifyJob).not.toHaveBeenCalled()
+        expect(saveBinaryFile).not.toHaveBeenCalled()
+      } finally { wrapper.unmount() }
+    }
+  )
+
+  it.each([
+    'stale server', 'missing receipt', 'empty job id', 'wrong receipt', 'changed job', 'changed progress',
+    'missing completion', 'wrong completion', 'cancelled', 'failed', 'missing artifact version',
+    'wrong artifact version', 'source replaced during download',
+    'server during poll', 'workspace during poll', 'server during download', 'workspace during download'
+  ])('discards a mismatched copy before saving and allows a fresh request (%s)', async change => {
+    Object.assign(copySettings, { fields: ['datesAndTimes'] })
+    const row = createSeries({ dataVersion: version })
+    const wrapper = mountSidebar([row])
+    const receipt = { jobId: 'selected', status: 'pending' as const, dataVersion: version, createdAt: '', statusUrl: '' }
+    const complete = { ...receipt, status: 'succeeded' as const }
+    const file = { artifactKind: 'dicom' as const, data: Uint8Array.of(42), fileName: 'copy.dcm',
+      mediaType: 'application/dicom', modifiedCount: 1, seriesFolder: '', dataVersion: version }
+    const secret = '/patient-folder/name.dcm'
+    const submit = vi.mocked(postDicomDeidentifyJob).mockResolvedValue(receipt)
+    if (change === 'stale server') {
+      resolveBackendErrorDetailMock.mockReturnValue(secret)
+      submit.mockRejectedValueOnce({ response: { status: 409, data: { detail: secret } } })
+    } else if (change === 'empty job id') submit.mockResolvedValueOnce({ ...receipt, jobId: '' })
+    else if (change.endsWith('receipt')) {
+      submit.mockResolvedValueOnce({ ...receipt, dataVersion: change === 'missing receipt' ? undefined : otherVersion })
+    }
+    vi.mocked(waitForDicomJob).mockResolvedValue(complete).mockImplementationOnce(async (_, poll, options) => {
+      if (change.endsWith('during poll')) {
+        switchOwnerAndBack(change)
+        await poll(receipt.jobId, { timeout: 800 })
+      }
+      if (change === 'changed progress') {
+        const otherJob = { ...receipt, dataVersion: otherVersion }
+        options.onProgress?.(otherJob)
+      }
+      if (change === 'changed job') return { ...complete, jobId: 'unrelated' }
+      if (change === 'cancelled' || change === 'failed') return { ...complete, status: change, error: secret }
+      if (change.endsWith('completion')) {
+        return { ...complete, dataVersion: change === 'missing completion' ? undefined : otherVersion }
+      }
+      return complete
+    })
+    vi.mocked(getDicomJobProgress).mockReturnValue({ label: '1/1', processed: 1, total: 1, percent: 100, isPackaging: false })
+    vi.mocked(getDicomDeidentifyJobArtifact).mockImplementation(async () => {
+      if (change === 'server during download' || change === 'workspace during download') switchOwnerAndBack(change)
+      if (change === 'source replaced during download') await wrapper.setProps({ seriesList: [{ ...row, dataVersion: otherVersion }] })
+      if (change.endsWith('artifact version')) return { ...file, dataVersion: change === 'missing artifact version' ? undefined : otherVersion }
+      return file
+    })
+    const click = async () => {
+      await wrapper.get('.series-card-stub').trigger('contextmenu')
+      await wrapper.get('[data-testid=series-context-deidentify]').trigger('click')
+      await flushPromises()
+    }
+    try {
+      await click()
+      expect(saveBinaryFile).not.toHaveBeenCalled()
+      expect(dispatchWorkspaceStatusToastMock).toHaveBeenCalledWith(expect.stringContaining('DICOM'), 'error',
+        expect.objectContaining({ busy: false }))
+      expect(getDicomDeidentifyJob).not.toHaveBeenCalled()
+      expect(JSON.stringify(dispatchWorkspaceStatusToastMock.mock.calls)).not.toContain(secret)
+      if (change === 'stale server') expect(JSON.stringify(dispatchWorkspaceStatusToastMock.mock.calls)).toContain('Reload')
+      await wrapper.setProps({ seriesList: [{ ...row }] })
+      vi.mocked(waitForDicomJob).mockReset().mockResolvedValue(complete)
+      vi.mocked(getDicomDeidentifyJobArtifact).mockResolvedValue(file)
+      vi.mocked(saveBinaryFile).mockResolvedValue({ mode: 'download', locationDescription: null })
+      await click()
+      expect(submit).toHaveBeenCalledTimes(2)
+      expect(saveBinaryFile).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
 })
 
 describe('SidebarSeriesList compatibility check', () => {
+  it('warns about a phase conflict on the right-clicked source only', async () => {
+    const wrapper = mountSidebar([createSeries(), createSeries({
+      seriesId: 'second', viewCapabilities: { '4d': {
+        supported: false, blockedCode: 'phase-source-conflict', blockedReason: 'private stamp'
+      } }
+    })])
+    try {
+      await wrapper.findAll('.series-card-stub')[1].trigger('contextmenu')
+      const item = () => wrapper.get('[data-testid="series-context-4d"]')
+      expect(item().text()).toContain('source conflict')
+      expect(item().text()).not.toContain('private')
+      await item().trigger('click')
+      expect(wrapper.emitted('openSeriesView')).toEqual([['second', '4D']])
+      await wrapper.findAll('.series-card-stub')[0].trigger('contextmenu')
+      expect(item().text()).toContain('Respiratory phase playback')
+    } finally { wrapper.unmount() }
+  })
+
+  it('uses the same source positions in the tree and picker without printing private identifiers', async () => {
+    const rows = ['alpha', 'beta', 'gamma'].map(key => createSeries({
+      seriesId: 'private-' + key, seriesDescription: 'Equal', patientGroupId: 'shared',
+      studyInstanceUid: '1.2.3', seriesInstanceUid: '1.2.3.8888', instanceCount: 3
+    }))
+    const wrapper = mountSidebar(rows)
+    try {
+      await wrapper.findAll('.series-card-stub')[1].trigger('contextmenu')
+      await wrapper.get('[data-testid="series-context-compare"]').trigger('click')
+      const popup = wrapper.get('.v-dialog-stub')
+      expect(popup.text()).toContain('[2] Equal')
+      expect(popup.html()).not.toMatch(/private-|8888/)
+      const choices = popup.findAll('.series-compare-dialog__candidate')
+      expect(choices[0].text()).toContain('[1] Equal')
+      expect(choices[1].text()).toContain('[3] Equal')
+      await choices[1].trigger('click')
+      expect(wrapper.emitted('compareSeries')).toEqual([['private-beta', 'private-gamma']])
+    } finally { wrapper.unmount() }
+  })
+
+  it('disambiguates identical headers without changing their identity on search, rename or insertion', async () => {
+    const a = createSeries({ seriesId: 'a', studyInstanceUid: '1.2.3', patientGroupId: null, seriesDescription: 'Alpha' })
+    const b = createSeries({ ...a, seriesId: 'b', studyInstanceUid: '1.2.4', seriesDescription: 'Beta' })
+    const wrapper = mountSidebar([a, b])
+    const headers = () => wrapper.findAll('.series-tree-group-header')
+    try {
+      await wrapper.setProps({ selectedSeriesId: 'b' })
+      expect(headers()[0].text()).toContain('Group 1 · Patient')
+      expect(headers()[1].text()).toContain('Group 2 · Patient')
+      await headers()[0].trigger('click')
+      const search = wrapper.get('.series-list-search input')
+      await search.setValue('Beta')
+      expect(headers()).toHaveLength(1)
+      expect(headers()[0].text()).toContain('Group 2 · Patient')
+      await search.setValue('')
+      await wrapper.setProps({ seriesList: [{ ...a, seriesId: 'c' }, b, a] })
+      expect(headers()[2].attributes('aria-expanded')).toBe('false')
+      expect(wrapper.get('.series-tree-patient--active').text()).toContain('Beta')
+      await wrapper.setProps({ seriesList: [{ ...b, patientName: 'Renamed' }, a] })
+      expect(headers()[0].text()).toContain('Renamed')
+      expect(headers()[0].text()).not.toContain('Group')
+      expect(headers()[1].attributes('aria-expanded')).toBe('false')
+    } finally { wrapper.unmount() }
+  })
+
+  it('numbers only identical studies and series inside their own parent', async () => {
+    const a = createSeries({ seriesId: 'a', studyInstanceUid: '1.2.3', patientGroupId: 'local', seriesDescription: 'Scan' })
+    const b = { ...a, seriesId: 'b' }
+    const c = { ...a, seriesId: 'c', studyInstanceUid: '1.2.4' }
+    const d = { ...c, seriesId: 'd', modality: 'MR' }
+    const wrapper = mountSidebar([a, b, c, d])
+    try {
+      const studies = wrapper.findAll('.series-tree-study-header')
+      expect(studies[0].text()).toContain('Study 1 ·')
+      expect(studies[1].text()).toContain('Study 2 ·')
+      expect(wrapper.findAll('.series-card-stub').map(card => card.text())).toEqual(['[1] Scan', '[2] Scan', 'Scan', 'Scan'])
+      await studies[0].trigger('click')
+      expect(wrapper.findAll('.series-card-stub').map(card => card.text())).toEqual(['Scan', 'Scan'])
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps active series and collapsed groups bound to each study across search and reload', async () => {
+    const a = createSeries({ seriesId: 'a', studyInstanceUid: '1.2.3', patientId: 'UNKNOWN', patientName: 'One', seriesDescription: 'Alpha' })
+    const b = createSeries({ ...a, seriesId: 'b', studyInstanceUid: '1.2.4', patientName: 'Two', seriesDescription: 'Beta' })
+    const wrapper = mountSidebar([a, b])
+    const rows = () => wrapper.findAll('.series-tree-patient')
+    try {
+      await wrapper.setProps({ selectedSeriesId: 'b' })
+      expect(rows()).toHaveLength(2)
+      await rows()[0].get('.series-tree-group-header').trigger('click')
+      expect(rows()[0].find('.series-card-stub').exists()).toBe(false)
+      expect(wrapper.get('.series-tree-patient--active').text()).toContain('Beta')
+      await wrapper.get('.series-list-search input').setValue('Alpha')
+      expect(wrapper.get('.series-card-stub').text()).toBe('Alpha')
+      await wrapper.get('.series-list-search input').setValue('')
+      await wrapper.setProps({ seriesList: [{ ...b }, { ...a }] })
+      expect(rows()[1].find('.series-card-stub').exists()).toBe(false)
+      await rows()[1].get('.series-tree-group-header').trigger('click')
+      await rows()[0].get('.series-tree-study-header').trigger('click')
+      expect(wrapper.get('.series-card-stub').text()).toBe('Alpha')
+      await rows()[0].get('.series-tree-study-header').trigger('click')
+      expect(wrapper.get('.series-tree-study--active').text()).toContain('Beta')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('does not suggest fusion after an issuer update or an unverified source reload', async () => {
+    const ct = createSeries({ seriesId: 'ct', studyInstanceUid: '1.2.3', patientGroupId: 'group-a' })
+    const pt = createSeries({ ...ct, seriesId: 'pt', modality: 'PT' })
+    const wrapper = mountSidebar([ct, pt])
+    const action = '[data-testid="series-context-petctfusion"]'
+    try {
+      await wrapper.findAll('.series-card-stub')[0].trigger('contextmenu')
+      expect(wrapper.find(action).exists()).toBe(true)
+      for (const update of [{ patientGroupId: null }, { patientGroupId: 'group-b' }, { studyInstanceUid: '' }]) {
+        await wrapper.setProps({ seriesList: [{ ...ct, ...update }, pt] })
+        expect(wrapper.find(action).exists()).toBe(false)
+        await wrapper.findAll('.series-card-stub')[0].trigger('contextmenu')
+        expect(wrapper.find(action).exists()).toBe(false)
+      }
+      expect(wrapper.emitted('openPetCtFusion')).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('opens compatibility check from the series context menu and renders returned details', async () => {
     const deferred = createDeferred<{
       seriesId: string
@@ -521,23 +853,41 @@ describe('SidebarSeriesList compatibility check', () => {
     wrapper.unmount()
   })
 
-  it('shows loaded key slices and opens the selected series slice', async () => {
-    getStarredSliceIndexesMock.mockImplementation((seriesId?: string) =>
-      seriesId === 'series-1' ? [1] : seriesId === 'series-2' ? [3] : []
+  it('cancels an unfinished label edit if the same registration changes version', async () => {
+    getStarredSlicesMock.mockImplementation(series =>
+      series?.dataVersion === version ? [{ sliceIndex: 0, label: 'Original' }] : [{ sliceIndex: 0, label: 'New' }]
     )
-    getStarredSlicesMock.mockImplementation((seriesId?: string) =>
-      seriesId === 'series-1'
+    const wrapper = mountSidebar([createSeries({ dataVersion: version })])
+    await wrapper.find('[data-testid="series-list-open-all-key-slices"]').trigger('click')
+    await wrapper.find('.key-slice-dialog__edit-action').trigger('click')
+    const draft = wrapper.find('.key-slice-dialog__label-input')
+    await draft.setValue('Uncommitted')
+    await wrapper.setProps({ seriesList: [createSeries({ dataVersion: otherVersion })] })
+    await draft.trigger('blur')
+    expect(updateSliceStarLabelMock).not.toHaveBeenCalled()
+    expect(wrapper.find('.key-slice-dialog__label-input').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Original')
+    expect(wrapper.text()).toContain('New')
+    wrapper.unmount()
+  })
+
+  it('shows loaded key slices and opens the selected series slice', async () => {
+    getStarredSliceIndexesMock.mockImplementation((series) =>
+      series?.seriesId === 'series-1' ? [1] : series?.seriesId === 'series-2' ? [3] : []
+    )
+    getStarredSlicesMock.mockImplementation((series) =>
+      series?.seriesId === 'series-1'
         ? [{ sliceIndex: 1, label: 'Baseline' }]
-        : seriesId === 'series-2'
+        : series?.seriesId === 'series-2'
           ? [{ sliceIndex: 3 }]
           : []
     )
-    getStarredSliceCountMock.mockImplementation((seriesId?: string) =>
-      seriesId === 'series-1' || seriesId === 'series-2' ? 1 : 0
+    getStarredSliceCountMock.mockImplementation((series) =>
+      series?.seriesId === 'series-1' || series?.seriesId === 'series-2' ? 1 : 0
     )
     const wrapper = mountSidebar([
-      createSeries({ seriesId: 'series-1', patientName: 'ZHANG^SAN', seriesDescription: 'CT A' }),
-      createSeries({ seriesId: 'series-2', patientName: 'LI^SI', seriesDescription: 'CT B' })
+      createSeries({ seriesId: 'series-1', patientName: 'ZHANG^SAN', seriesDescription: 'CT A', dataVersion: version, instanceCount: 16 }),
+      createSeries({ seriesId: 'series-2', patientName: 'LI^SI', seriesDescription: 'CT B', dataVersion: version, instanceCount: 16 })
     ])
 
     const action = wrapper.find('[data-testid="series-list-open-all-key-slices"]')
@@ -559,17 +909,17 @@ describe('SidebarSeriesList compatibility check', () => {
     expect(input.exists()).toBe(true)
     await input.setValue('Follow up')
     await input.trigger('keydown.enter')
-    expect(updateSliceStarLabelMock).toHaveBeenCalledWith('series-1', 1, 'Follow up')
+    expect(updateSliceStarLabelMock).toHaveBeenCalledWith(expect.objectContaining({ seriesId: 'series-1', dataVersion: version }), 1, 'Follow up')
 
     const clearButton = wrapper.findAll('.v-btn-stub').find((button) => button.text().includes('Clear key slices'))
     expect(clearButton).toBeTruthy()
     await clearButton!.trigger('click')
-    expect(clearSeriesStarsMock).toHaveBeenCalledWith('series-1')
-    expect(clearSeriesStarsMock).toHaveBeenCalledWith('series-2')
+    expect(clearSeriesStarsMock).toHaveBeenCalledWith(expect.objectContaining({ seriesId: 'series-1', dataVersion: version }))
+    expect(clearSeriesStarsMock).toHaveBeenCalledWith(expect.objectContaining({ seriesId: 'series-2', dataVersion: version }))
 
     await wrapper.findAll('.key-slice-dialog__action')[1]!.trigger('click')
 
-    expect(wrapper.emitted('openKeySlice')).toEqual([['series-2', 3]])
+    expect(wrapper.emitted('openKeySlice')).toEqual([['series-2', 3, version]])
     wrapper.unmount()
   })
 })

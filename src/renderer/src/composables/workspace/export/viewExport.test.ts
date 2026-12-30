@@ -1,22 +1,23 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import { exportCurrentView, exportCurrentViewFromBackend, prepareCurrentView } from './viewExport'
 import type { ViewerTabItem } from '../../../types/viewer'
-import type { ExportPreference } from '../../ui/useUiPreferences'
+import { useUiPreferences, type ExportPreference } from '../../ui/useUiPreferences'
 
-const { post, capture, csv, save, presented, numericCorners, directory, reveal, runtime } = vi.hoisted(() => ({
-  post: vi.fn(), capture: vi.fn(), csv: vi.fn(), save: vi.fn(), presented: vi.fn(), numericCorners: vi.fn(), directory: vi.fn(),
+const { post, capture, csv, save, presented, identity, numericCorners, directory, reveal, runtime } = vi.hoisted(() => ({
+  post: vi.fn(), capture: vi.fn(), csv: vi.fn(), save: vi.fn(), presented: vi.fn(), identity: vi.fn(), numericCorners: vi.fn(), directory: vi.fn(),
   reveal: vi.fn(), runtime: { platform: 'desktop' }
 }))
 vi.mock('../../../platform/runtime', () => ({ viewerRuntime: runtime }))
 vi.mock('../../../services/api', () => ({ api: { post } }))
 vi.mock('../../../rendering/slice/export', () => ({ captureNumericExport: capture, captureMeasurementCsv: csv }))
 vi.mock('../../../platform/exporting', () => ({ saveFilePayload: save, captureExportDirectory: directory, openExportLocation: reveal }))
-vi.mock('../../../rendering/presentedExportFrame', () => ({ getPresentedExportFrame: presented, getPresentedNumericCorners: numericCorners }))
+vi.mock('../../../rendering/presentedExportFrame', () => ({ getPresentedFrameIdentity: identity, getPresentedExportFrame: presented, getPresentedNumericCorners: numericCorners }))
 const preference = (): ExportPreference => ({
   locationMode: 'custom', desktopDirectory: '/first', webDirectoryName: null, useDefaultFileName: true,
   includePngAnnotations: true, includePngCornerInfo: true, includePngMeasurements: true,
   includeDicomAnnotations: true, includeDicomMeasurements: true
 })
+const confirmed = { 'x-dicomvision-export-frame-id': 'shown' }
 const tab = () => ({ viewId: 'v', viewType: 'Stack', seriesTitle: 'Original' } as ViewerTabItem)
 
 const savedPng = { mode: 'filesystem', filePath: '/exports/report-2.png', directoryPath: '/exports', locationDescription: '/exports/report-2.png' }
@@ -125,7 +126,7 @@ it.each([pngHeader(720,400),pngHeader(0,1920),new ArrayBuffer(0)])('does not sav
 })
 
 it.each(['dicom','dicom-sr','dicom-gsps'] as const)('does not apply a PNG output size to %s',async format=>{
-  post.mockResolvedValue({data:new ArrayBuffer(1)})
+  post.mockResolvedValue({data:new ArrayBuffer(1),headers:confirmed})
   await prepareCurrentView({activeTab:tab(),activeViewportKey:'single',exportFormat:format,
     exportPreference:{...preference(),pngSizePreset:'4k'}})
   expect(post.mock.calls[0][1]).not.toHaveProperty('pngLongEdge')
@@ -134,6 +135,7 @@ beforeEach(() => {
   vi.resetAllMocks()
   save.mockResolvedValue({ mode: 'download' })
   directory.mockResolvedValue(null)
+  identity.mockReturnValue({ mode: 'remote', frameId: 'shown', dataVersion: 'volume::one', supportsSourceGeometryExport: true })
   presented.mockReturnValue({ exportFrameToken: 'shown', annotations: [], measurements: [], cornerInfo: null })
 })
 
@@ -148,7 +150,7 @@ it('starts preparation at click and saves frozen bytes, labels, default name and
   numericCorners.mockReturnValue({ cornerInfo: corner })
   const pending = prepareCurrentView({ activeTab, activeViewportKey:'single', exportFormat:'png', exportPreference,
     overlays:{ annotations:[], measurements:[], cornerInfo:{...corner,topLeft:['raw tab text']} } })
-  expect(capture).toHaveBeenCalledWith('v','png',[])
+  expect(capture).toHaveBeenCalledWith('v','png')
   expect(post).toHaveBeenCalledOnce()
   activeTab.seriesTitle='Later'; activeTab.viewId='v2'; exportPreference.desktopDirectory='/later'
   corner.topLeft[0]='later'; imported.labelLines[0]='later'; imported.pixelPoints[0][0]=99
@@ -185,7 +187,7 @@ it('omits displayed numeric corners when the PNG corner option is off', async ()
 
 it.each(['png','dicom','dicom-sr','dicom-gsps','measurement-csv'] as const)('keeps direct %s saving compatible',async format=>{
   const bytes=new Uint8Array([7,8])
-  csv.mockReturnValue(bytes);post.mockResolvedValue({data:bytes.buffer})
+  csv.mockReturnValue(bytes);post.mockResolvedValue({data:bytes.buffer,headers:confirmed})
   const result=await exportCurrentViewFromBackend({activeTab:tab(),activeViewportKey:'single',exportFormat:format,exportPreference:preference()})
   expect(result).toEqual({mode:'download'})
   expect(save).toHaveBeenCalledWith(expect.objectContaining({data:bytes,fileName:format==='measurement-csv'?'slice-measurements.csv':
@@ -218,7 +220,7 @@ it.each([true, false])('uses only the presented volume and its enabled overlays 
     exportPreference: { ...preference(), includePngAnnotations: include, includePngMeasurements: include, includePngCornerInfo: include },
     overlays: { annotations: [], measurements: [], cornerInfo: null } })
   expect(presented).toHaveBeenCalledWith('volume-id', 'volume', { directions: true, scale: true })
-  expect(capture).toHaveBeenCalledWith('volume-id', 'png', [])
+  expect(capture).toHaveBeenCalledWith('volume-id', 'png')
   const body = post.mock.calls[0][1]
   if (include) expect(body.overlays.cornerInfoFrameToken).toBe(shown.cornerInfoFrameToken)
   else expect(body.overlays).not.toHaveProperty('cornerInfoFrameToken')
@@ -271,7 +273,7 @@ it('does not substitute an axial slice when a stale volume selection reaches a 4
 it('binds the directory at click without delaying pixel capture or consulting it again on save', async () => {
   let finish!: (value: FileSystemDirectoryHandle) => void
   directory.mockReturnValue(new Promise(resolve => { finish = resolve }))
-  post.mockResolvedValue({ data: new ArrayBuffer(1) })
+  post.mockResolvedValue({ data: new ArrayBuffer(1), headers: confirmed })
   const prefs = preference()
   const pending = prepareCurrentView({ activeTab: tab(), activeViewportKey: 'single', exportFormat: 'dicom', exportPreference: prefs })
   expect(directory).toHaveBeenCalledExactlyOnceWith(prefs)
@@ -283,4 +285,161 @@ it('binds the directory at click without delaying pixel capture or consulting it
   await prepared!.save()
   expect(directory).toHaveBeenCalledTimes(1)
   expect(save.mock.calls[0][0].directory).toBe(selected)
+})
+
+it.each(['dicom', 'dicom-sr', 'dicom-gsps'] as const)('binds live %s to the loaded plane and requires the same receipt', async exportFormat => {
+  const original = exportFormat === 'dicom-gsps'
+  const activeTab = original ? tab() : { ...tab(), viewType: 'MPR', viewportViewIds: { 'mpr-cor': 'cor' },
+    viewportMeasurements: { 'mpr-cor': [{ measurementId: 'f', toolType: 'freeform', points: [], labelLines: [],
+      outlinePoints: [{x:.2,y:.3}, {x:.4,y:.4}, {x:.3,y:.6}] }] } } as ViewerTabItem
+  const activeViewportKey = original ? 'single' : 'mpr-cor'
+  const viewId = original ? 'v' : 'cor'
+  const request = () => exportCurrentView({ activeTab, activeViewportKey, exportFormat, exportPreference: preference() })
+  for (const headers of [undefined, { 'x-dicomvision-export-frame-id': 'later' }]) {
+    post.mockResolvedValue({ data: new ArrayBuffer(1), headers })
+    await expect(request()).rejects.toThrow('export-frame-unconfirmed')
+    expect(identity).toHaveBeenCalledWith(viewId, activeViewportKey)
+    const body = post.mock.lastCall![1]
+    expect(body).toMatchObject({viewId, expectedFrameId:'shown'})
+    expect(body.exportFrameToken).toBeUndefined()
+    expect(body.clientSnapshot).toBeUndefined()
+    expect(save).not.toHaveBeenCalled()
+  }
+  post.mockResolvedValue({ data: new ArrayBuffer(1), headers: confirmed })
+  await request()
+  expect(save).toHaveBeenCalledOnce()
+})
+
+it('does not send a live DICOM request when no settled frame is presented', async () => {
+  const request = () => exportCurrentView({ activeTab: tab(), activeViewportKey: 'single', exportFormat: 'dicom', exportPreference: preference() })
+  for (const shown of [null, { mode:'numeric',frameId:'f',dataVersion:'v' }]) {
+    identity.mockReturnValue(shown)
+    await expect(request()).rejects.toThrow('export-frame-unavailable')
+    expect(post).not.toHaveBeenCalled()
+    expect(save).not.toHaveBeenCalled()
+  }
+})
+
+it('checks the presented numeric frame before DICOM export and keeps its snapshot separate', async () => {
+  const request = () => exportCurrentView({ activeTab: tab(), activeViewportKey: 'single', exportFormat: 'dicom-sr', exportPreference: preference() })
+  capture.mockReturnValue({ frameId:'f', dataVersion:'v', measurements:[] })
+  identity.mockReturnValue({ mode:'numeric', frameId:'old', dataVersion:'v' })
+  await expect(request()).rejects.toThrow('export-frame-unavailable')
+  expect(post).not.toHaveBeenCalled()
+  identity.mockReturnValue({ mode:'numeric', frameId:'f', dataVersion:'v', supportsSourceGeometryExport:true })
+  post.mockResolvedValue({ data: new ArrayBuffer(1) })
+  await request()
+  const body=post.mock.lastCall![1]
+  expect(body.clientSnapshot).toMatchObject({ frameId:'f', dataVersion:'v' })
+  expect(body.expectedFrameId).toBeUndefined()
+  expect(save).toHaveBeenCalledOnce()
+})
+
+it.each([false, true])('exports only visible corner rows and preserves actual readings (numeric=%s)', async numeric => {
+  const cornerInfo = {
+    topLeft: ['Im: 2/24'], topRight: ['Synthetic'],
+    bottomLeft: ['X: 23   Y: 41   15 HU'], bottomRight: ['Zoom:2x', 'X:     Y:', 'Rot:0°']
+  }
+  if (numeric) {
+    capture.mockReturnValue({frameId:'f1',dataVersion:'v1',imagePng:'pixels',measurements:[]})
+    numericCorners.mockReturnValue({ cornerInfo })
+  } else {
+    capture.mockReturnValue(null)
+    presented.mockReturnValue({cornerInfo, cornerInfoFrameToken:'opaque', exportFrameToken:'opaque', annotations:[], measurements:[]})
+  }
+  post.mockResolvedValue({ data: new ArrayBuffer(1) })
+  await prepareCurrentView({ activeTab: tab(), activeViewportKey: 'stack', exportFormat: 'png',
+    exportPreference: { ...preference(), includePngCornerInfo: true } })
+  expect(post.mock.calls[0][1].overlays.cornerInfo).toEqual({ ...cornerInfo, bottomRight: ['Zoom:2x', 'Rot:0°'] })
+  expect(cornerInfo.bottomRight).toHaveLength(3)
+})
+
+it.each(['png', 'dicom'] as const)('keeps disabled text and measurements out of the complete numeric %s request', async format => {
+  capture.mockReturnValue({ frameId: 'f1', dataVersion: 'v1', imagePng: 'pixels',
+    annotations: [{ annotationId: 'arrow-private', text: 'omitted label', pixelPoints: [[1,2],[2,3]] }],
+    measurements: [{ toolType: 'line', pixelPoints: [[1,2],[3,4]], labelLines: ['omitted value'] }] })
+  identity.mockReturnValue({ mode: 'numeric', frameId: 'f1', dataVersion: 'v1' })
+  numericCorners.mockReturnValue({ cornerInfo: null })
+  post.mockResolvedValue({ data: new ArrayBuffer(1) })
+  await prepareCurrentView({ activeTab: tab(), activeViewportKey: 'single', exportFormat: format,
+    exportPreference: { ...preference(), includePngAnnotations: false, includePngMeasurements: false,
+      includeDicomAnnotations: false, includeDicomMeasurements: false },
+    overlays: { annotations: [{ annotationId: 'arrow-private', toolType: 'arrow', size: 'md', text: 'omitted label',
+      color: '#ffffff', points: [{ x: .1, y: .2 }, { x: .2, y: .3 }] }], measurements: [], cornerInfo: null } })
+  const request = post.mock.calls[0][1]
+  expect(JSON.stringify(request)).not.toMatch(/omitted|arrow-private/)
+  expect(request.clientSnapshot.imagePng).toBe('pixels')
+})
+
+it.each(['remote', 'numeric'] as const)('refuses unchecked %s structural writes even when invoked outside the toolbar', async mode => {
+  identity.mockReturnValue({ mode, frameId: 'shown', dataVersion: 'v' })
+  if (mode === 'numeric') capture.mockReturnValue({ frameId: 'shown', dataVersion: 'v', measurements: [] })
+  post.mockResolvedValue({ data: new ArrayBuffer(3), headers: confirmed })
+  for (const format of ['dicom-sr','dicom-gsps'] as const) {
+    await expect(prepareCurrentView({ activeTab: tab(), activeViewportKey: 'single', exportFormat: format,
+      exportPreference: preference() })).rejects.toThrow('export-source-unverified')
+  }
+  expect(post).not.toHaveBeenCalled()
+  expect(save).not.toHaveBeenCalled()
+})
+
+it('rejects a misleading geometry flag for a combined PET/CT viewport', async () => {
+  const activeTab = { ...tab(), viewType: 'PETCTFusion', fusionViewIds: { 'fusion-overlay-ax': 'f' } } as ViewerTabItem
+  identity.mockReturnValue({ mode: 'numeric', frameId: 'shown', dataVersion: 'v', supportsSourceGeometryExport: true })
+  capture.mockReturnValue({ frameId: 'shown', dataVersion: 'v', measurements: [] })
+  post.mockResolvedValue({ data: new ArrayBuffer(3), headers: confirmed })
+  for (const format of ['dicom-sr','dicom-gsps'] as const) {
+    await expect(prepareCurrentView({ activeTab, activeViewportKey: 'fusion-overlay-ax', exportFormat: format,
+      exportPreference: preference() })).rejects.toThrow('export-source-unverified')
+  }
+  expect(post).not.toHaveBeenCalled()
+})
+
+function exportNumericRoi(displayed: string[], lines: string[], {
+  tool = 'rect', id = 'on-screen', include = true
+}: {tool?: 'rect' | 'ellipse' | 'freeform'; id?: string; include?: boolean} = {}) {
+  const roi = { measurementId: 'on-screen', toolType: tool, points: [{x: .25, y: .3}, {x: .5, y: .6}], labelLines: displayed }
+  capture.mockReturnValue({ frameId: 'f1', dataVersion: 'v1', imagePng: 'pixels', measurements: [
+    { measurementId: id, toolType: tool, pixelPoints: [[0, 0], [4, 4]], labelLines: lines }
+  ] })
+  numericCorners.mockReturnValue({ cornerInfo: null })
+  post.mockResolvedValue({ data: new ArrayBuffer(1) })
+  return exportCurrentView({
+    activeTab: tab(), activeViewportKey: 'single', exportFormat: 'png',
+    exportPreference: { ...preference(), includePngMeasurements: include },
+    overlays: { annotations: [], measurements: include ? [roi] : [], cornerInfo: null }
+  })
+}
+
+it.each(['rect', 'ellipse', 'freeform'] as const)('requires current visible %s values before sending the numeric PNG', async tool => {
+  const lines = ['Size 1 * 2 mm', 'CT Mean 40 HU', 'PET Mean 7.5e-7 g/ml', 'PET N 2']
+  const visible = ['Width 1 mm', 'Height 2 mm', 'CT Mean 40 HU', 'PET Mean 7.5e-7 g/ml']
+  await expect(exportNumericRoi([], lines, { tool })).rejects.toThrow('export-roi-pending')
+  await expect(exportNumericRoi(visible, lines, { tool, id: 'previous-plane' })).rejects.toThrow('export-frame-unavailable')
+  await expect(exportNumericRoi(['PET Mean 7 g/ml'], lines, { tool })).rejects.toThrow('export-frame-unavailable')
+  expect(post).not.toHaveBeenCalled()
+  expect(save).not.toHaveBeenCalled()
+  await exportNumericRoi(visible, lines, { tool })
+  expect(post).toHaveBeenCalledOnce()
+  expect(post.mock.calls[0][1].overlays.measurements[0].labelLines).toEqual(visible)
+  expect(save).toHaveBeenCalledOnce()
+})
+
+it('does not require hidden, disabled or unavailable numeric ROI statistics for a PNG', async () => {
+  const { roiStatOptions, setRoiStatOptions } = useUiPreferences()
+  const original = roiStatOptions.value
+  try {
+    const lines = ['Mean 7 g/ml', 'Min 1 g/ml', 'N 2']
+    await exportNumericRoi([], lines, { include: false })
+    expect(post.mock.lastCall![1].overlays.measurements).toEqual([])
+    await exportNumericRoi([], [])
+    await exportNumericRoi(['Mean -'], ['Mean -', 'N 0'])
+    setRoiStatOptions(original.map(item => ({ ...item, enabled: item.key === 'min' })))
+    await exportNumericRoi(['Min 1 g/ml'], lines)
+    expect(post.mock.lastCall![1].overlays.measurements[0].labelLines).toEqual(['Min 1 g/ml'])
+    setRoiStatOptions(original.map(item => ({ ...item, enabled: false })))
+    await exportNumericRoi([], lines)
+    expect(post.mock.lastCall![1].overlays.measurements[0].labelLines).toEqual([])
+    expect(save).toHaveBeenCalledTimes(5)
+  } finally { setRoiStatOptions(original) }
 })

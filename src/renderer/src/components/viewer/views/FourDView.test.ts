@@ -1,3 +1,4 @@
+import ViewportVoiOverlay from '../overlays/ViewportVoiOverlay.vue'
 import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import FourDView from './FourDView.vue'
@@ -108,7 +109,8 @@ const globalStubs = {
     template: '<span />'
   },
   ViewerCanvasStage: {
-    props: ['viewportKey', 'imageSrc', 'placeholder'],
+    name: 'ViewerCanvasStage',
+    props: ['voiOverlay', 'viewportKey', 'imageSrc', 'placeholder'],
     template: '<div class="viewer-stage-stub" :data-viewport-key="viewportKey">{{ imageSrc || placeholder }}</div>'
   }
 }
@@ -157,6 +159,54 @@ function createFourDProps(overrides: Partial<InstanceType<typeof FourDView>['$pr
 describe('FourDView', () => {
   const idsA = { 'mpr-ax': 'a1', 'mpr-cor': 'a2', 'mpr-sag': 'a3' }
   const idsB = { 'mpr-ax': 'b1', 'mpr-cor': 'b2', 'mpr-sag': 'b3' }
+
+  it.each(['phase', 'source', 'binding'] as const)('retires a pending thickness draft on a cached %s change', async (change) => {
+    vi.useFakeTimers()
+    const a = createFourDTab({
+      sourceRevision: 'original',
+      viewportViewIds: idsA, viewportImages: phaseItems[0]!.viewportImages,
+      fourDPhaseViewIds: { 0: idsA, 1: idsB },
+      fourDPhaseCache: { 0: { status: 'ready' }, 1: { status: 'ready' } }
+    })
+    const config = { ...createDefaultMprMipConfig(), enabled: true }
+    const wrapper = mount(FourDView, {
+      props: createFourDProps({ activeTab: a, activeMprMipConfig: config, isMprMipPanelOpen: true }),
+      global: { stubs: globalStubs }
+    })
+    try {
+      const range = () => wrapper.get<HTMLInputElement>('input[type=range]')
+      const old = range()
+      await old.trigger('pointerdown')
+      old.element.value = '28'
+      await old.trigger('input')
+      const b = change === 'phase'
+        ? { ...a, fourDPhaseIndex: 1, viewportViewIds: idsB, viewportImages: phaseItems[1]!.viewportImages }
+        : change === 'source'
+          ? { ...a, sourceRevision: 'new registration' }
+          : { ...a, viewportViewIds: idsB, fourDPhaseViewIds: { 0: idsB } }
+      await wrapper.setProps({ activeTab: b })
+      vi.advanceTimersByTime(500)
+      expect(wrapper.emitted('mprMipConfigChange')).toBeUndefined()
+      expect(range().element.value).toBe('10')
+      expect(range().element).not.toBe(old.element)
+      await wrapper.setProps({ activeTab: a })
+      await old.trigger('change')
+      expect(wrapper.emitted('mprMipConfigChange')).toBeUndefined()
+      const current = range()
+      await current.trigger('pointerdown')
+      current.element.value = '17'
+      await current.trigger('input')
+      await wrapper.setProps({ activeTab: { ...a, viewportImages: { ...a.viewportImages, 'mpr-ax': 'new-draw' } } })
+      expect(range().element).toBe(current.element)
+      await current.trigger('change')
+      expect(wrapper.emitted('mprMipConfigChange')?.at(-1)).toEqual([
+        expect.objectContaining({ viewports: expect.objectContaining({ 'mpr-ax': { thickness: 17 } }) }), 'end'
+      ])
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
 
   it('distinguishes source phase values from frame order and does not invent percentages', async () => {
     const tab = createFourDTab({
@@ -520,4 +570,16 @@ describe('FourDView', () => {
     expect(wrapper.text()).not.toContain('Pending')
     wrapper.unmount()
   })
+})
+
+it('passes a synchronous VOI entry to the three FourDView planes', () => {
+  const wrapper = mount(FourDView, { props: createFourDProps(), global: { stubs: globalStubs } })
+  try {
+    const stages = wrapper.findAllComponents({ name: 'ViewerCanvasStage' })
+    for (const key of ['mpr-ax', 'mpr-cor', 'mpr-sag']) {
+      expect(stages.find(stage => stage.props('viewportKey') === key)?.props('voiOverlay')).toBe(ViewportVoiOverlay)
+    }
+  } finally {
+    wrapper.unmount()
+  }
 })

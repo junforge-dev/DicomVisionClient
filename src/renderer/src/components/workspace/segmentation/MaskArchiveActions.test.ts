@@ -30,8 +30,7 @@ function setup(closable = false) {
     stubs: { NoduleReviewPanel: true }
   } })
   const get = (id: string) => w.get(`[data-testid="mask-archive-${id}"]`)
-  const choose = async () => {
-    const file = new File(['test'], 'masks.dvmask')
+  const choose = async (file = new File(['test'], 'masks.dvmask')) => {
     Object.defineProperty(get('input').element, 'files', { configurable: true, value: [file] })
     await get('input').trigger('change')
     await flushPromises()
@@ -70,6 +69,39 @@ it('binds before choosing and reports appended masks in either language', async 
     locale.value = 'zh-CN'; await nextTick()
     expect(w.get('[role=status]').text()).toMatch(/追加.*2/)
     expect(w.get('[role=status]').text()).toContain('未覆盖')
+  } finally { w.unmount() }
+})
+
+it('confirms legacy ownership before appending and never reuses a stale file selection', async () => {
+  const {w, get, apply, choose, target} = setup()
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  function archive(signature:string, afterRead = () => {}) {
+    const file = new File([signature, new Uint8Array(64)], 'old.dvmask')
+    // jsdom does not implement Blob.text().
+    vi.spyOn(file, 'slice').mockImplementation((start, end) => ({
+      text: async () => { afterRead(); return signature.slice(start, end) }
+    } as Blob))
+    return file
+  }
+  try {
+    await get('open').trigger('click')
+    await choose(archive('DVMSK001'))
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(apply).not.toHaveBeenCalled()
+    expect(get('open').attributes('disabled')).toBeUndefined()
+    await get('open').trigger('click')
+    await choose(archive('DVMSK002'))
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(apply).toHaveBeenCalledOnce()
+    confirm.mockReturnValue(true)
+    await get('open').trigger('click')
+    await choose(archive('DVMSK001'))
+    expect(confirm).toHaveBeenCalledTimes(2)
+    expect(apply).toHaveBeenCalledTimes(2)
+    await get('open').trigger('click')
+    await choose(archive('DVMSK001', () => { target.value.phaseId = 'second' }))
+    expect(confirm).toHaveBeenCalledTimes(2)
+    expect(apply).toHaveBeenCalledTimes(2)
   } finally { w.unmount() }
 })
 

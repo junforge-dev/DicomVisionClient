@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createTab } from '../views/viewerWorkspaceTabs'
 import type { FolderSeriesItem, ViewerTabItem } from '../../../types/viewer'
 import { useWorkspaceDocumentAccess } from './workspaceDocumentAccess'
+import { getWorkspaceId, resetWorkspaceIdentityForTest, usesSessionWorkspace } from '../../../services/workspaceIdentity'
 import type { StackWorkspaceEntry } from '../../../rendering/workspace/workspaceDocument'
 
 const stackState = () => ({
@@ -43,6 +44,29 @@ function openMixed(f:ReturnType<typeof fixture>) {
 }
 
 describe('mixed Stack and TAG workspace',()=>{
+  it('retains the workspace before saving or restoring any source identities', async () => {
+    const f = fixture()
+    const key = 'dicomVision.workspaceId'
+    const fresh = () => {
+      resetWorkspaceIdentityForTest()
+      sessionStorage.removeItem(key)
+      expect(usesSessionWorkspace(getWorkspaceId(), location.origin)).toBe(true)
+    }
+    try {
+      f.open()
+      fresh()
+      const saved = await f.access.save()
+      expect(usesSessionWorkspace(getWorkspaceId(), location.origin)).toBe(false)
+      f.tabs.value = []
+      fresh()
+      await f.access.restore(saved)
+      expect(usesSessionWorkspace(getWorkspaceId(), location.origin)).toBe(false)
+    } finally {
+      f.scope.stop()
+      resetWorkspaceIdentityForTest()
+      sessionStorage.removeItem(key)
+    }
+  })
   it('does not inspect the persistent records of every Stack to update the save button',async()=>{
     const f=fixture()
     try {
@@ -197,6 +221,32 @@ describe('workspace measurement publication',()=>{
 })
 
 describe('TAG workspace snapshots',()=>{
+  it.each(['different', 'absent', 'invalid', 'matching'])('checks %s version during TAG restore', async kind => {
+    const f = fixture()
+    try {
+      f.open()
+      const file = await f.access.save()
+      f.tabs.value = []
+      f.active.value = ''
+      const version = 'volume::' + 'c'.repeat(64)
+      f.lists.value[0].dataVersion = version
+      f.tags.mockImplementation(async (seriesId,index) => ({
+        seriesId,index,total:3,items:[],instanceNumber:3,
+        dataVersion: kind === 'absent' ? undefined : kind === 'different' ? 'volume::' + 'd'.repeat(64)
+          : kind === 'invalid' ? '' : version
+      }))
+      if (kind === 'matching') {
+        await f.access.restore(file)
+        expect(f.tabs.value[0]).toMatchObject({tagSourceStatus:'verified',tagDataVersion:version,tagSelectedIndex:2})
+        f.lists.value[0].dataVersion = 'volume::'+'d'.repeat(64)
+        expect(f.access.canSave.value).toBe(false)
+      } else {
+        await expect(f.access.restore(file)).rejects.toThrow('workspace-changed')
+        expect(f.tabs.value).toEqual([])
+      }
+      expect(f.tags).toHaveBeenCalledWith('alpha',2,expect.any(AbortSignal),version)
+    } finally { f.scope.stop() }
+  })
   it('reports a dismissed originals picker without claiming to have located files',async()=>{
     const f=fixture()
     try {

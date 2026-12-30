@@ -1,3 +1,4 @@
+import ViewportVoiOverlay from '../overlays/ViewportVoiOverlay.vue'
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 import MprView from './MprView.vue'
@@ -49,7 +50,7 @@ function createMprTab(overrides: Partial<ViewerTabItem> = {}): ViewerTabItem {
 const globalStubs = {
   ViewerCanvasStage: {
     name: 'ViewerCanvasStage',
-    props: ['viewportKey', 'viewportClass', 'isActive', 'isLoading', 'loadingLabel', 'mprCrosshair', 'mprCrosshairPreview', 'cornerInfo', 'showVolumeOrientationCube', 'organMaskBase', 'organSeriesId', 'organViewId', 'organMasksEnabled'],
+    props: ['voiOverlay', 'viewportKey', 'viewportClass', 'isActive', 'isLoading', 'loadingLabel', 'mprCrosshair', 'mprCrosshairPreview', 'cornerInfo', 'showVolumeOrientationCube', 'organMaskBase', 'organSeriesId', 'organViewId', 'organMasksEnabled'],
     emits: ['clickViewport', 'doubleClickViewport', 'volumeOrientationSelect', 'wheelViewport'],
     template: `
       <button
@@ -425,4 +426,16 @@ describe('MprView', () => {
     expect(wrapper.find('[data-viewport-key="mpr-cor"]').attributes('data-loading')).toBe('false')
     wrapper.unmount()
   })
+})
+
+it('passes a synchronous VOI entry to the three MprView planes', () => {
+  const wrapper = mount(MprView, { props: createMprProps(), global: { stubs: globalStubs } })
+  try {
+    const stages = wrapper.findAllComponents({ name: 'ViewerCanvasStage' })
+    for (const key of ['mpr-ax', 'mpr-cor', 'mpr-sag']) {
+      expect(stages.find(stage => stage.props('viewportKey') === key)?.props('voiOverlay')).toBe(ViewportVoiOverlay)
+    }
+  } finally {
+    wrapper.unmount()
+  }
 })

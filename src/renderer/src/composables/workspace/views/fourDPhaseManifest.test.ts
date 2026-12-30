@@ -34,6 +34,16 @@ function createManifest(overrides: Partial<FourDPhasesResponse> = {}): FourDPhas
 }
 
 describe('fourDPhaseManifest', () => {
+  it('does not reconstruct cached phases after an explicit conflict unless the live manifest clears it', () => {
+    const conflict = createSeries('root', {
+      isFourDSeries: true,
+      fourDPhases: createManifest().fourDPhases,
+      viewCapabilities: { '4d': { supported: false, blockedCode: 'phase-source-conflict' } }
+    })
+    expect(resolveFourDPhasePlan(conflict, null)).toMatchObject({ phaseCount: 0, phaseItems: [] })
+    expect(resolveFourDPhasePlan(conflict, createManifest({ viewCapability: { supported: true } })).phaseCount).toBe(2)
+  })
+
   it('normalizes backend manifest responses with contiguous phases', () => {
     expect(
       normalizeFourDManifestResponse(
@@ -94,6 +104,45 @@ describe('fourDPhaseManifest', () => {
     )
 
     expect(merged[0]?.viewCapabilities?.['4d']).toEqual(blockedCapability)
+    expect(merged[0]).toMatchObject({ isFourDSeries: false, fourDPhases: null, fourDPhaseCount: null })
+  })
+
+  it('retires the withdrawn group without reviving cached or synthetic phases', () => {
+    const previous = createManifest()
+    const unrelated = createSeries('other', { isFourDSeries: true, fourDPhaseCount: 10 })
+    const original = ['phase-0', 'phase-1'].map(id =>
+      createSeries(id, { ...previous, seriesId: id, viewCapabilities: { '4d': { supported: true } } })
+    )
+    const withdrawn = createManifest({
+      seriesId: 'phase-0', isFourDSeries: false, fourDPhaseCount: 0, fourDPhases: []
+    })
+    const merged = mergeFourDManifestIntoSeriesList([...original, unrelated], 'phase-0', withdrawn)
+    for (const item of merged.slice(0, 2)) {
+      expect(item).toMatchObject({ isFourDSeries: false, fourDPhases: null, fourDPhaseCount: null })
+      expect(item.viewCapabilities?.['4d']?.supported).not.toBe(true)
+    }
+    expect(merged[2]).toBe(unrelated)
+    for (const series of [original[0], merged[0]]) {
+      expect(resolveFourDPhasePlan(series, withdrawn)).toMatchObject({ phaseItems: [], phaseCount: 0 })
+    }
+  })
+
+  it('accepts legacy responses omitting the flag when the phases are unambiguous', () => {
+    expect(normalizeFourDManifestResponse({ fourDPhases: createManifest().fourDPhases }, 'root'))
+      .toMatchObject({ isFourDSeries: true, fourDPhaseCount: 2 })
+  })
+
+  it('does not prefer stale cross-series mapping over current stable keys', () => {
+    const old = createSeries('root', { fourDPhases: createManifest().fourDPhases })
+    const live = createManifest({
+      fourDPhases: [
+        { phaseIndex: 0, label: 'A', seriesId: 'root', stablePhaseKey: 'a'.repeat(64) },
+        { phaseIndex: 1, label: 'B', seriesId: 'root', stablePhaseKey: 'b'.repeat(64) }
+      ]
+    })
+    const updated = mergeFourDManifestIntoSeriesList([old], 'root', live)
+    expect(updated[0].fourDPhases?.[1].stablePhaseKey).toBe('b'.repeat(64))
+    expect(resolveFourDPhasePlan(old, live).phaseItems[1].seriesId).toBe('root')
   })
 
   it('keeps richer existing phase metadata when backend manifest is less specific', () => {

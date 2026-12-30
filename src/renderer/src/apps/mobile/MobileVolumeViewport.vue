@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES, type ViewOperationType } from '@shared/viewerConstants'
+import { checkedClipToken, clipOrigin, type ClipOrigin, type ClipStroke } from '../../composables/workspace/volume/volumeClipFrame'
 import VolumeView from '../../components/viewer/views/VolumeView.vue'
 import type { MeasurementDraft, MeasurementDraftPoint, ViewerTabItem, VolumeClipMode, WorkspaceReadyPayload } from '../../types/viewer'
 import type { VolumeOrientationFace } from '../../composables/workspace/volume/volumeOrientation'
 import {
+  classifyMobileTwoFingerGesture,
   createMobileViewportDragMoveQueue,
   getMobileGestureCenter,
   getMobileGestureDistance,
+  getMobilePinchCanvas,
+  mobilePinchDeltaY,
+  type MobilePinchCanvas,
+  type MobileViewportDrag,
   type MobileViewportDragMove
 } from './mobileViewportGesture'
 
@@ -28,24 +34,14 @@ type ViewportCanvasPoint = {
 const props = defineProps<{
   activeOperation: string
   activeTab: ViewerTabItem | null
+  canStartGesture: () => boolean
 }>()
 
 const emit = defineEmits<{
   activeViewportChange: [viewportKey: string]
-  viewportDrag: [payload: {
-    deltaX: number
-    deltaY: number
-    opType: ViewOperationType
-    phase: 'start' | 'move' | 'end'
-    viewportKey: string
-    canvasX?: number
-    canvasY?: number
-    canvasWidth?: number
-    canvasHeight?: number
-    interactionId?: string
-  }]
+  viewportDrag: [payload: MobileViewportDrag]
   volumeOrientationSelect: [face: VolumeOrientationFace]
-  volumeClip: [payload: { viewportKey: string; mode: VolumeClipMode; points: MeasurementDraftPoint[] }]
+  volumeClip: [payload: ClipStroke]
   workspaceReady: [payload: WorkspaceReadyPayload]
 }>()
 
@@ -55,17 +51,19 @@ const clipDraft = ref<MeasurementDraft | null>(null)
 const activePointers = new Map<number, PointerPoint>()
 
 let lastPrimaryPoint: PointerPoint | null = null
+let pendingDragOperation: ViewOperationType | null = null
 let activeDragOperation: ViewOperationType | null = null
-let lastPinchDistance = 0
-let lastPinchCenter: PointerPoint | null = null
+let initialPinchDistance = 0
+let pinchCanvas: MobilePinchCanvas | null = null
+let initialPinchCenter: PointerPoint | null = null
+const pinchPointerMoveCounts = new Map<number, number>()
 let isPinching = false
 let totalDragDeltaX = 0
 let totalDragDeltaY = 0
-let totalPinchPanDeltaX = 0
-let totalPinchPanDeltaY = 0
-let totalPinchZoomDeltaY = 0
 let activeRotate3dInteractionId: string | null = null
+let lastRotationMove: MobileViewportDragMove<'volume'> | null = null
 let activeClipMode: VolumeClipMode | null = null
+let clipStart: ClipOrigin | null = null
 
 const VOLUME_CLIP_MIN_POLYGON_AREA = 0.0008
 const VOLUME_CLIP_MAX_POINTS = 240
@@ -172,23 +170,23 @@ function finalizeClipPoints(points: MeasurementDraftPoint[]): MeasurementDraftPo
 }
 
 const dragMoveQueue = createMobileViewportDragMoveQueue<'volume'>((move: MobileViewportDragMove<'volume'>) => {
-  const payload: {
-    deltaX: number
-    deltaY: number
-    opType: ViewOperationType
-    phase: 'move'
-    viewportKey: 'volume'
-    canvasX?: number
-    canvasY?: number
-    canvasWidth?: number
-    canvasHeight?: number
-    interactionId?: string
-  } = {
+  // A pointerup can repeat a position that the previous animation frame
+  // already sent. Suppress that preview only after coalescing, never the end.
+  if (move.opType === VIEW_OPERATION_TYPES.rotate3d && move.interactionId && move.canvasX != null) {
+    if (
+      lastRotationMove?.interactionId === move.interactionId &&
+      lastRotationMove.canvasX === move.canvasX && lastRotationMove.canvasY === move.canvasY &&
+      lastRotationMove.canvasWidth === move.canvasWidth && lastRotationMove.canvasHeight === move.canvasHeight
+    ) return
+    lastRotationMove = move
+  }
+  const payload: MobileViewportDrag<'volume'> = {
     deltaX: move.deltaX,
     deltaY: move.deltaY,
     opType: move.opType,
     phase: 'move',
-    viewportKey: move.viewportKey
+    viewportKey: move.viewportKey,
+    ...(move.opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   }
   if (
     move.canvasX != null &&
@@ -292,6 +290,7 @@ function getNormalizedClipPoint(point: PointerPoint): MeasurementDraftPoint | nu
 function clearClipDraft(): void {
   clipDraft.value = null
   activeClipMode = null
+  clipStart = null
 }
 
 function appendClipPoint(point: PointerPoint): MeasurementDraftPoint[] {
@@ -318,6 +317,7 @@ function beginClip(point: PointerPoint): boolean {
     return false
   }
   activeClipMode = mode
+  clipStart = clipOrigin(volumeTab.value, 'volume')
   const normalizedPoint = getNormalizedClipPoint(point)
   clipDraft.value = normalizedPoint
     ? {
@@ -337,6 +337,7 @@ function finishClip(point: PointerPoint): boolean {
   const finalizedPoints = finalizeClipPoints(points)
   if (finalizedPoints.length >= 3) {
     emit('volumeClip', {
+      origin: clipStart,
       viewportKey: 'volume',
       mode,
       points: finalizedPoints
@@ -358,46 +359,15 @@ function getPinchCenter(): PointerPoint | null {
   return getMobileGestureCenter(Array.from(activePointers.values()))
 }
 
-function refreshPinchBaseline(): void {
-  lastPinchDistance = getPinchDistance()
-  lastPinchCenter = getPinchCenter()
-}
-
-function getSingleActivePointerPoint(): PointerPoint | null {
-  if (activePointers.size !== 1) {
-    return null
-  }
-  return Array.from(activePointers.values())[0] ?? null
-}
-
-function resumeSinglePointerDrag(): boolean {
-  const point = getSingleActivePointerPoint()
-  if (!point) {
-    return false
-  }
-  beginDrag(resolveDragOperation(), point)
-  return true
-}
-
 function emitViewportDragStart(opType: ViewOperationType, point?: PointerPoint | null): void {
   const canvasPoint = opType === VIEW_OPERATION_TYPES.rotate3d && point ? getCanvasPoint(point) : null
-  const payload: {
-    deltaX: number
-    deltaY: number
-    opType: ViewOperationType
-    phase: 'start'
-    viewportKey: 'volume'
-    canvasX?: number
-    canvasY?: number
-    canvasWidth?: number
-    canvasHeight?: number
-    interactionId?: string
-  } = {
+  const payload: MobileViewportDrag<'volume'> = {
     deltaX: canvasPoint?.x ?? 0,
     deltaY: canvasPoint?.y ?? 0,
     opType,
     phase: 'start',
-    viewportKey: 'volume'
+    viewportKey: 'volume',
+    ...(opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   }
   if (canvasPoint) {
     payload.canvasX = canvasPoint.canvasX
@@ -413,23 +383,13 @@ function emitViewportDragStart(opType: ViewOperationType, point?: PointerPoint |
 
 function emitViewportDragEnd(opType: ViewOperationType, point?: PointerPoint | null): void {
   const canvasPoint = opType === VIEW_OPERATION_TYPES.rotate3d && point ? getCanvasPoint(point) : null
-  const payload: {
-    deltaX: number
-    deltaY: number
-    opType: ViewOperationType
-    phase: 'end'
-    viewportKey: 'volume'
-    canvasX?: number
-    canvasY?: number
-    canvasWidth?: number
-    canvasHeight?: number
-    interactionId?: string
-  } = {
-    deltaX: canvasPoint?.x ?? 0,
-    deltaY: canvasPoint?.y ?? 0,
+  const payload: MobileViewportDrag<'volume'> = {
+    deltaX: canvasPoint?.x ?? totalDragDeltaX,
+    deltaY: canvasPoint?.y ?? totalDragDeltaY,
     opType,
     phase: 'end',
-    viewportKey: 'volume'
+    viewportKey: 'volume',
+    ...(opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   }
   if (canvasPoint) {
     payload.canvasX = canvasPoint.canvasX
@@ -475,6 +435,7 @@ function cancelPendingDragMoves(): void {
 }
 
 function beginDrag(operation: ViewOperationType, point: PointerPoint): void {
+  pendingDragOperation = null
   activeDragOperation = operation
   activeRotate3dInteractionId = operation === VIEW_OPERATION_TYPES.rotate3d ? createRotate3dInteractionId() : null
   lastPrimaryPoint = point
@@ -484,12 +445,14 @@ function beginDrag(operation: ViewOperationType, point: PointerPoint): void {
 }
 
 function endDrag(): void {
+  pendingDragOperation = null
   flushPendingDragMoves()
   if (activeDragOperation) {
     emitViewportDragEnd(activeDragOperation, lastPrimaryPoint)
   }
   activeDragOperation = null
   activeRotate3dInteractionId = null
+  lastRotationMove = null
   lastPrimaryPoint = null
   totalDragDeltaX = 0
   totalDragDeltaY = 0
@@ -498,27 +461,49 @@ function endDrag(): void {
 function beginPinch(): void {
   endDrag()
   isPinching = true
-  refreshPinchBaseline()
-  totalPinchPanDeltaX = 0
-  totalPinchPanDeltaY = 0
-  totalPinchZoomDeltaY = 0
-  emitViewportDragStart(VIEW_OPERATION_TYPES.zoom)
-  emitViewportDragStart(VIEW_OPERATION_TYPES.pan)
+  initialPinchDistance = getPinchDistance()
+  initialPinchCenter = getPinchCenter()
+  pinchCanvas = getMobilePinchCanvas(getVolumeViewportElement(), initialPinchCenter, 'volume')
+  pinchPointerMoveCounts.clear()
 }
 
-function endPinch(): void {
-  if (!isPinching) {
-    return
+function updatePinch(pointerId: number, releasing = false): void {
+  const center = getPinchCenter()
+  if (!center || !initialPinchCenter) return
+  const distance = getPinchDistance()
+  const dx = center.x - initialPinchCenter.x
+  const dy = center.y - initialPinchCenter.y
+  if (!activeDragOperation) {
+    // Touch events for both fingers arrive separately. Wait for a pair or a moving finger.
+    const count = (pinchPointerMoveCounts.get(pointerId) ?? 0) + 1
+    pinchPointerMoveCounts.set(pointerId, count)
+    if (!releasing && pinchPointerMoveCounts.size < 2 && count < 2) return
+    // A below-threshold step still consumes both pointer events. Comparing
+    // only one half of the next pan step would look like a pinch.
+    pinchPointerMoveCounts.clear()
+    const mode = classifyMobileTwoFingerGesture({
+      initialCenter: initialPinchCenter,
+      initialDistance: initialPinchDistance,
+      currentCenter: center,
+      currentDistance: distance
+    })
+    if (mode === 'pending' && Math.hypot(dx, dy) < 8) return
+    // A 3D view accepts only one interaction at a time, including the final displacement.
+    activeDragOperation = mode === 'zoom' ? VIEW_OPERATION_TYPES.zoom : VIEW_OPERATION_TYPES.pan
+    emitViewportDragStart(activeDragOperation)
   }
-  flushPendingDragMoves()
-  emitViewportDragEnd(VIEW_OPERATION_TYPES.zoom)
-  emitViewportDragEnd(VIEW_OPERATION_TYPES.pan)
+  const zoom = activeDragOperation === VIEW_OPERATION_TYPES.zoom
+  totalDragDeltaX = zoom ? 0 : dx
+  totalDragDeltaY = zoom ? mobilePinchDeltaY(initialPinchDistance, distance, pinchCanvas) : dy
+  if (!releasing) emitViewportDragMove(totalDragDeltaX, totalDragDeltaY, activeDragOperation)
+}
+
+function clearPinch(): void {
   isPinching = false
-  lastPinchDistance = 0
-  lastPinchCenter = null
-  totalPinchPanDeltaX = 0
-  totalPinchPanDeltaY = 0
-  totalPinchZoomDeltaY = 0
+  initialPinchDistance = 0
+  initialPinchCenter = null
+  pinchCanvas = null
+  pinchPointerMoveCounts.clear()
 }
 
 function handleViewportClick(viewportKey: string): void {
@@ -527,27 +512,25 @@ function handleViewportClick(viewportKey: string): void {
 
 function handlePointerDown(event: PointerEvent): void {
   event.preventDefault()
+  if (!props.canStartGesture() || activePointers.size >= 2) return
   emit('activeViewportChange', 'volume')
   const point = getPoint(event)
   activePointers.set(event.pointerId, point)
   if (activeClipMode) {
-    if (activePointers.size >= 2) {
-      clearClipDraft()
-    }
+    clearClipDraft()
+    activePointers.clear()
     return
   }
   if (activePointers.size === 1 && beginClip(point)) {
     return
   }
-  if (activePointers.size >= 2) {
-    if (!isPinching) {
-      beginPinch()
-    } else {
-      refreshPinchBaseline()
-    }
+  if (activePointers.size === 2) {
+    beginPinch()
     return
   }
-  beginDrag(resolveDragOperation(), point)
+  // A stationary contact may just be the first half of a pinch. Even an
+  // empty start/end pair asks the server to render a full-resolution image.
+  pendingDragOperation = resolveDragOperation()
 }
 
 function handlePointerMove(event: PointerEvent): void {
@@ -560,36 +543,20 @@ function handlePointerMove(event: PointerEvent): void {
   activePointers.set(event.pointerId, nextPoint)
 
   if (activeClipMode) {
-    if (activePointers.size >= 2) {
-      clearClipDraft()
-      return
+    if (clipStart?.token && !checkedClipToken(clipStart, clipOrigin(volumeTab.value, 'volume'))) {
+      clipStart = null
     }
     appendClipPoint(nextPoint)
     return
   }
 
-  if (activePointers.size >= 2) {
-    if (!isPinching) {
-      beginPinch()
-      return
-    }
-    const nextDistance = getPinchDistance()
-    const deltaDistance = nextDistance - lastPinchDistance
-    lastPinchDistance = nextDistance
-    const nextCenter = getPinchCenter()
-    if (nextCenter && lastPinchCenter) {
-      totalPinchPanDeltaX += nextCenter.x - lastPinchCenter.x
-      totalPinchPanDeltaY += nextCenter.y - lastPinchCenter.y
-      emitViewportDragMove(totalPinchPanDeltaX, totalPinchPanDeltaY, VIEW_OPERATION_TYPES.pan)
-    }
-    lastPinchCenter = nextCenter
-    if (deltaDistance) {
-      totalPinchZoomDeltaY += -deltaDistance
-      emitViewportDragMove(0, totalPinchZoomDeltaY, VIEW_OPERATION_TYPES.zoom)
-    }
+  if (isPinching) {
+    updatePinch(event.pointerId)
     return
   }
 
+  if (nextPoint.x === previousPoint.x && nextPoint.y === previousPoint.y) return
+  if (!activeDragOperation) beginDrag(pendingDragOperation ?? resolveDragOperation(), previousPoint)
   const lastPoint = lastPrimaryPoint ?? previousPoint
   const deltaX = nextPoint.x - lastPoint.x
   const deltaY = nextPoint.y - lastPoint.y
@@ -602,8 +569,14 @@ function handlePointerMove(event: PointerEvent): void {
 }
 
 function handlePointerUp(event: PointerEvent): void {
+  const previousPoint = activePointers.get(event.pointerId)
+  if (!previousPoint) return
   event.preventDefault()
   const releasePoint = getPoint(event)
+  if (isPinching) {
+    activePointers.set(event.pointerId, releasePoint)
+    updatePinch(event.pointerId, true)
+  }
   activePointers.delete(event.pointerId)
   if (activeClipMode) {
     if (activePointers.size === 0) {
@@ -611,26 +584,20 @@ function handlePointerUp(event: PointerEvent): void {
     }
     return
   }
-  if (activePointers.size >= 2) {
-    refreshPinchBaseline()
-    return
-  }
   if (isPinching) {
-    endPinch()
-    if (resumeSinglePointerDrag()) {
-      return
-    }
-  }
-  if (activePointers.size === 1) {
-    const point = getSingleActivePointerPoint()
-    if (point && !activeDragOperation) {
-      beginDrag(resolveDragOperation(), point)
-    } else {
-      lastPrimaryPoint = point
-    }
+    endDrag()
+    clearPinch()
     return
+  }
+  // A release can carry the only displacement of a short single-finger drag.
+  if (pendingDragOperation && (releasePoint.x !== previousPoint.x || releasePoint.y !== previousPoint.y)) {
+    beginDrag(pendingDragOperation, previousPoint)
   }
   if (activeDragOperation) {
+    if (lastPrimaryPoint) {
+      totalDragDeltaX += releasePoint.x - lastPrimaryPoint.x
+      totalDragDeltaY += releasePoint.y - lastPrimaryPoint.y
+    }
     lastPrimaryPoint = releasePoint
     if (activeDragOperation === VIEW_OPERATION_TYPES.rotate3d) {
       emitViewportDragMove(0, 0, activeDragOperation, releasePoint)
@@ -640,57 +607,57 @@ function handlePointerUp(event: PointerEvent): void {
 }
 
 function handlePointerCancel(event: PointerEvent): void {
-  activePointers.delete(event.pointerId)
+  if (!activePointers.has(event.pointerId)) return
+  activePointers.clear()
   if (activeClipMode) {
     clearClipDraft()
     return
   }
-  if (activePointers.size >= 2) {
-    refreshPinchBaseline()
-    return
-  }
-  if (isPinching) {
-    endPinch()
-    if (resumeSinglePointerDrag()) {
-      return
-    }
-  }
-  if (activePointers.size === 1) {
-    const point = getSingleActivePointerPoint()
-    if (point && !activeDragOperation) {
-      beginDrag(resolveDragOperation(), point)
-    } else {
-      lastPrimaryPoint = point
-    }
-    return
-  }
-  if (activePointers.size === 0) {
-    endDrag()
-  }
+  endDrag()
+  clearPinch()
 }
 
-onMounted(() => {
-  void nextTick(emitWorkspaceReady)
-})
-
-onBeforeUnmount(() => {
+function discardGestures(): void {
   activePointers.clear()
+  pendingDragOperation = null
+  activeDragOperation = null
+  activeRotate3dInteractionId = null
+  lastRotationMove = null
+  lastPrimaryPoint = null
   totalDragDeltaX = 0
   totalDragDeltaY = 0
-  totalPinchPanDeltaX = 0
-  totalPinchPanDeltaY = 0
-  totalPinchZoomDeltaY = 0
   cancelPendingDragMoves()
   clearClipDraft()
-  endPinch()
-  endDrag()
+  clearPinch()
+}
+
+// The workspace interrupts drags it already owns. Also drop contacts that
+// have not sent a start yet, even if a reconnect finishes in this tick.
+watch(() => props.canStartGesture(), discardGestures, { flush: 'sync' })
+const portrait = window.matchMedia?.('(orientation: portrait)')
+function discardHiddenGestures(): void {
+  if (document.hidden) discardGestures()
+}
+onMounted(() => {
+  document.addEventListener('visibilitychange', discardHiddenGestures)
+  window.addEventListener('pagehide', discardGestures)
+  portrait?.addEventListener?.('change', discardGestures)
+  void nextTick(emitWorkspaceReady)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', discardHiddenGestures)
+  window.removeEventListener('pagehide', discardGestures)
+  portrait?.removeEventListener?.('change', discardGestures)
+  discardGestures()
 })
 
 watch(
-  () => volumeTab.value?.key,
+  [() => volumeTab.value?.key, () => volumeTab.value?.viewId, () => volumeTab.value?.seriesId],
   () => {
+    discardGestures()
     void nextTick(emitWorkspaceReady)
-  }
+  },
+  { flush: 'sync' }
 )
 </script>
 

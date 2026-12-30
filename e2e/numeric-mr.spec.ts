@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
 
@@ -22,6 +23,7 @@ test('classic MR fractional window is local and MPR uses a shared volume window'
   if (isMobile) await page.getByTestId('mobile-load-local').click()
   else await page.getByRole('button', { name: /上传文件夹/ }).click()
   await (await chooser).setFiles(fixturePath('e2e-mr-series'))
+  await confirmWebUpload(page)
   if (!isMobile) await page.getByText('DicomVision MR intensity truth', { exact: true }).dblclick()
   const canvases = page.locator('canvas.viewer-numeric-slice')
   await expect(canvases).toHaveCount(1)

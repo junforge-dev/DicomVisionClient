@@ -1,0 +1,19 @@
+import { expect, it } from 'vitest'
+import { webUploadError } from './webUploadError'
+
+it('asks for renewed confirmation when the reviewed series list changed', () => {
+  const error = new Error('Upload selection changed')
+  expect(webUploadError(error, true)).toContain('重新选择')
+  expect(webUploadError(error, false)).toContain('confirm')
+})
+
+it.each([
+  [400, '无法读取', 'Could not read'], [422, '无法读取', 'Could not read'],
+  [401, '权限', 'access'], [403, '权限', 'access'], [409, '工作区', 'workspace'],
+  [413, '限制', 'limits'], [502, '连接', 'connection']
+] as const)('offers safe local recovery guidance for upload status %i', (status, zh, en) => {
+  const error = { message: 'private-url', response: { status, data: { detail: 'private-name.dcm' } } }
+  expect(webUploadError(error, true)).toContain(zh)
+  expect(webUploadError(error, false)).toContain(en)
+  expect(webUploadError(error, true) + webUploadError(error, false)).not.toContain('private-')
+})

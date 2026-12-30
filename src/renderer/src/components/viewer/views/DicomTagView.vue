@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { beginTagCopy, type TagCopy } from './dicomTagCopy'
+import { protectBackendWork } from '../../../composables/workspace/core/backendRestart'
 import { VBtn, VCard, VChip, VDialog, VDivider, VList, VListItem, VLocaleProvider, VMenu, VTextarea, VTextField } from 'vuetify/components'
 import { VDateInput } from 'vuetify/labs/VDateInput'
 import { zhHans } from 'vuetify/locale'
@@ -21,10 +23,7 @@ import {
   waitForDicomJob,
   type DicomJobToastCopy
 } from '../../../composables/workspace/tasks/dicomJobTask'
-import {
-  dispatchWorkspaceStatusToast,
-  resolveBackendErrorDetail
-} from '../../../composables/workspace/tasks/workspaceStatus'
+import { dispatchWorkspaceStatusToast } from '../../../composables/workspace/tasks/workspaceStatus'
 import {
   createDicomTagEditInputValue,
   getDicomTagVrEditSpec,
@@ -83,6 +82,9 @@ const { locale, tagViewCopy: copy } = useUiLocale()
 const { dicomTagDisplayMode, dicomTagEditSavePreference } = useUiPreferences()
 const isZh = computed(() => locale.value === 'zh-CN')
 const currentDisplayIndex = computed(() => (props.activeTab.tagIndex ?? 0) + 1)
+const tagNavigationDisabled = computed(() => props.activeTab.tagIsLoading ||
+  props.activeTab.tagSourceStatus === 'unverified' ||
+  (props.activeTab.tagSourceStatus === 'changed' && !props.activeTab.tagDataVersion))
 const totalDisplayCount = computed(() => Math.max(1, props.activeTab.tagTotal ?? 1))
 const isTreeTagDisplayMode = computed(() => dicomTagDisplayMode.value === 'tree')
 const searchQuery = ref('')
@@ -102,6 +104,9 @@ const tagEditItem = ref<DicomTagItem | null>(null)
 const tagEditScope = ref<TagEditScope>('current')
 const tagEditValue = ref('')
 const isSavingTagEdit = ref(false)
+protectBackendWork(() => isTagEditDialogOpen.value || isSavingTagEdit.value)
+let pendingCopy: TagCopy | null = null
+onBeforeUnmount(() => pendingCopy?.cancel())
 const isOpeningTagEditLocation = ref(false)
 const tagEditDialogError = ref('')
 const tagEditNotice = ref<{ tone: 'success' | 'error'; message: string; detail?: string; directoryPath?: string; filePath?: string } | null>(null)
@@ -287,24 +292,37 @@ const tagEditVuetifyLocaleMessages = { zhHans }
 const tagEditValidationError = computed(() =>
   tagEditItem.value ? validateDicomTagEditValue(tagEditItem.value, tagEditValue.value, isZh.value) : ''
 )
-const canSubmitTagEdit = computed(() => !isSavingTagEdit.value && !tagEditValidationError.value)
+// A page turn keeps the previous table visible. Only the last confirmed
+// instance owns these rows, including any context menu or open editor.
+function isCurrentTagItem(item: DicomTagItem | null): item is DicomTagItem {
+  const tab = props.activeTab
+  return !!item && !tab.tagIsLoading && !tab.tagLoadError && tab.tagSourceStatus === 'verified' &&
+    !!tab.tagDataVersion && !!tab.tagItems?.includes(item)
+}
 
-watch(
-  () => [props.activeTab.key, props.activeTab.tagIndex, props.activeTab.tagTotal] as const,
-  () => {
-    pageInput.value = String(currentDisplayIndex.value)
-  },
-  { immediate: true }
+const canSubmitTagEdit = computed(() =>
+  isCurrentTagItem(tagEditItem.value) && !isSavingTagEdit.value && !tagEditValidationError.value
 )
 
 watch(
-  () => props.activeTab.key,
+  [
+    () => props.activeTab.key, () => props.activeTab.seriesId,
+    () => props.activeTab.tagIndex, () => props.activeTab.tagTotal,
+    () => props.activeTab.tagDataVersion, () => props.activeTab.tagSourceStatus,
+    () => props.activeTab.tagSopInstanceUid, () => props.activeTab.tagItems,
+    () => props.activeTab.tagIsLoading, () => props.activeTab.tagLoadError
+  ],
   () => {
+    pageInput.value = String(currentDisplayIndex.value)
+    pendingCopy?.cancel()
+    tagEditNotice.value = null
     closeContextMenu()
     contextMenuItem.value = null
     isTagEditDialogOpen.value = false
     tagEditItem.value = null
-  }
+    tagEditValue.value = ''
+  },
+  { immediate: true }
 )
 
 watch(
@@ -383,9 +401,9 @@ function showTagEditJobProgress(job: DicomTagModifyJob, message = tagEditCopy.va
   showDicomJobProgressToast(job, getTagEditJobToastCopy(), message)
 }
 
-async function waitForDicomTagModifyJob(initialJob: DicomTagModifyJob): Promise<DicomTagModifyJob> {
-  return waitForDicomJob(initialJob, getDicomTagModifyJob, {
-    onProgress: showTagEditJobProgress,
+async function waitForDicomTagModifyJob(initialJob: DicomTagModifyJob, copy: TagCopy): Promise<DicomTagModifyJob> {
+  return waitForDicomJob(initialJob, (id, config) => getDicomTagModifyJob(id, { ...config, ...copy.request }), {
+    onProgress: job => { copy.checkJob(job); showTagEditJobProgress(job) },
     timeoutMessage: tagEditCopy.value.seriesJobTimeout
   })
 }
@@ -486,7 +504,7 @@ async function resolveTagEditSavePreference(seriesFolder: string): Promise<SaveF
 
   return {
     locationMode: 'custom',
-    desktopDirectory: appendDesktopPath(configuredDirectory, TAG_EDIT_EXPORT_ROOT, getSafeTagEditFolderName(seriesFolder || props.activeTab.seriesId))
+    desktopDirectory: appendDesktopPath(configuredDirectory, TAG_EDIT_EXPORT_ROOT, getSafeTagEditFolderName(seriesFolder))
   }
 }
 
@@ -518,7 +536,8 @@ async function openTagEditNoticeLocation(): Promise<void> {
 
 async function submitTagEdit(): Promise<void> {
   const item = tagEditItem.value
-  if (!item?.tagPath?.length || !isEditableTagItem(item)) {
+  if (isSavingTagEdit.value || !isTagEditDialogOpen.value || !isCurrentTagItem(item)) return
+  if (!item.tagPath?.length || !isEditableTagItem(item)) {
     tagEditDialogError.value = tagEditCopy.value.editableDisabled
     return
   }
@@ -531,44 +550,50 @@ async function submitTagEdit(): Promise<void> {
   }
 
   const serializedTagEditValue = serializeDicomTagEditValue(item.vr, tagEditValue.value)
+  const copy = beginTagCopy(props.activeTab)
+  if (!copy) {
+    isSavingTagEdit.value = false
+    tagEditDialogError.value = tagEditCopy.value.saveFailed
+    return
+  }
+  pendingCopy = copy
+  const payload = { ...copy.source, tagPath: item.tagPath, value: serializedTagEditValue, scope: tagEditScope.value }
 
   if (tagEditScope.value === 'series') {
     tagEditNotice.value = null
     try {
-      const job = await postDicomTagModifyJob({
-        seriesId: props.activeTab.seriesId,
-        index: props.activeTab.tagIndex ?? 0,
-        tagPath: item.tagPath,
-        value: serializedTagEditValue,
-        scope: 'series'
-      })
-      showTagEditJobProgress(job)
+      const job = await postDicomTagModifyJob(payload, copy.request)
+      copy.checkJob(job)
+      pendingCopy = null
       isTagEditDialogOpen.value = false
-      void finishSeriesTagEditJob(job)
-    } catch (error) {
-      const message = resolveBackendErrorDetail(error) || tagEditCopy.value.saveFailed
+      void finishSeriesTagEditJob(job, copy)
+    } catch {
+      if (!copy.active()) return
+      const message = tagEditCopy.value.saveFailed
       tagEditDialogError.value = message
       dispatchWorkspaceStatusToast(message, 'error')
     } finally {
+      if (pendingCopy === copy) {
+        pendingCopy = null
+        copy.release()
+      }
       isSavingTagEdit.value = false
     }
     return
   }
 
   try {
-    const artifact = await postDicomTagModifyArtifact({
-      seriesId: props.activeTab.seriesId,
-      index: props.activeTab.tagIndex ?? 0,
-      tagPath: item.tagPath,
-      value: serializedTagEditValue,
-      scope: tagEditScope.value
-    })
+    const artifact = await postDicomTagModifyArtifact(payload, copy.request)
+    copy.checkArtifact(artifact)
+    const preference = await resolveTagEditSavePreference(artifact.seriesFolder || copy.source.seriesId)
+    copy.checkArtifact(artifact)
     const savedFile = await saveBinaryFile({
       data: artifact.data,
       fileName: artifact.fileName,
       mimeType: artifact.mediaType,
-      preference: await resolveTagEditSavePreference(artifact.seriesFolder)
+      preference
     })
+    if (!copy.active()) return
     tagEditNotice.value = {
       tone: 'success',
       message: tagEditCopy.value.saved(artifact.modifiedCount),
@@ -579,25 +604,22 @@ async function submitTagEdit(): Promise<void> {
       filePath: savedFile.filePath ?? undefined
     }
     isTagEditDialogOpen.value = false
-  } catch (error) {
-    const message = resolveBackendErrorDetail(error) || tagEditCopy.value.saveFailed
-    tagEditDialogError.value = message
-    tagEditNotice.value = {
-      tone: 'error',
-      message: tagEditCopy.value.saveFailed,
-      detail: message
-    }
+  } catch {
+    if (!copy.active()) return
+    tagEditDialogError.value = tagEditCopy.value.saveFailed
+    tagEditNotice.value = { tone: 'error', message: tagEditCopy.value.saveFailed }
   } finally {
+    pendingCopy = null
+    copy.release()
     isSavingTagEdit.value = false
   }
 }
 
-async function finishSeriesTagEditJob(initialJob: DicomTagModifyJob): Promise<void> {
+async function finishSeriesTagEditJob(initialJob: DicomTagModifyJob, copy: TagCopy): Promise<void> {
   try {
-    const completedJob = await waitForDicomTagModifyJob(initialJob)
-    if (completedJob.status === 'failed') {
-      throw new Error(completedJob.error || tagEditCopy.value.seriesJobFailed)
-    }
+    const completedJob = await waitForDicomTagModifyJob(initialJob, copy)
+    copy.checkJob(completedJob)
+    if (completedJob.status !== 'succeeded') throw new Error('tag-job-failed')
 
     const progress = getDicomJobProgress(completedJob, getTagEditJobToastCopy())
     dispatchWorkspaceStatusToast(tagEditCopy.value.seriesJobSaving, 'info', {
@@ -606,16 +628,19 @@ async function finishSeriesTagEditJob(initialJob: DicomTagModifyJob): Promise<vo
       progressLabel: progress.label,
       progressPercent: 100
     })
-    const artifact = await getDicomTagModifyJobArtifact(completedJob.jobId)
+    const artifact = await getDicomTagModifyJobArtifact(completedJob.jobId, copy.request)
+    copy.checkArtifact(artifact)
+    const preference = await resolveTagEditSavePreference(artifact.seriesFolder || copy.source.seriesId)
+    copy.checkArtifact(artifact)
     const savedFile = await saveBinaryFile({
       data: artifact.data,
       fileName: artifact.fileName,
       mimeType: artifact.mediaType,
-      preference: await resolveTagEditSavePreference(artifact.seriesFolder)
+      preference
     })
+    if (!copy.active()) return
     const message = tagEditCopy.value.seriesJobCompleted(artifact.modifiedCount)
     const detail = savedFile.locationDescription ?? tagEditCopy.value.downloadStarted(artifact.fileName)
-    tagEditNotice.value = null
     dispatchWorkspaceStatusToast(message, 'success', {
       detail,
       directoryPath: savedFile.directoryPath ?? null,
@@ -624,14 +649,13 @@ async function finishSeriesTagEditJob(initialJob: DicomTagModifyJob): Promise<vo
       busy: false,
       durationMs: 10000
     })
-  } catch (error) {
-    const detail = resolveBackendErrorDetail(error) || (error instanceof Error ? error.message : '') || tagEditCopy.value.seriesJobFailed
-    tagEditNotice.value = null
+  } catch {
     dispatchWorkspaceStatusToast(tagEditCopy.value.seriesJobFailed, 'error', {
-      detail,
       busy: false,
       durationMs: 8000
     })
+  } finally {
+    copy.release()
   }
 }
 
@@ -779,10 +803,11 @@ function getTreeBranchStyle(item: VisibleDicomTagTreeRow): Record<string, string
 }
 
 function goToPage(page: number): void {
+  if (tagNavigationDisabled.value) return
   const nextPage = Math.max(1, Math.min(page, totalDisplayCount.value))
   pageInput.value = String(nextPage)
   const nextIndex = nextPage - 1
-  if (nextIndex === (props.activeTab.tagIndex ?? 0)) {
+  if (nextIndex === (props.activeTab.tagIndex ?? 0) && !props.activeTab.tagLoadError) {
     return
   }
 
@@ -808,6 +833,7 @@ function closeContextMenu(): void {
 
 function handleRowContextMenu(event: MouseEvent, item: DicomTagItem): void {
   event.preventDefault()
+  if (!isCurrentTagItem(item)) return
   contextMenuItem.value = item
   contextMenuPosition.value = {
     x: event.clientX,
@@ -843,7 +869,7 @@ async function writeClipboardText(text: string): Promise<void> {
 }
 
 async function handleContextAction(action: ContextAction): Promise<void> {
-  if (!contextMenuItem.value) {
+  if (!isCurrentTagItem(contextMenuItem.value)) {
     return
   }
 
@@ -880,6 +906,12 @@ async function handleContextAction(action: ContextAction): Promise<void> {
 
         <div class="tag-view-meta-list mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
           <span class="tag-view-meta rounded-full border px-2.5 py-1">{{ copy.instance }} {{ currentDisplayIndex }} / {{ totalDisplayCount }}</span>
+          <span v-if="activeTab.tagIsLoading || (activeTab.tagLoadError && activeTab.tagItems?.length)" role="status">
+            {{ activeTab.tagIsLoading ? copy.loading : activeTab.tagLoadError }}
+          </span>
+          <span v-else-if="activeTab.tagSourceStatus === 'unverified'" role="status">
+            {{ isZh ? '来源版本未核验，仅供查看。请升级服务。' : 'Source version unverified. Read only. Update the server.' }}
+          </span>
           <span v-if="activeTab.tagSopInstanceUid" class="tag-view-meta max-w-full truncate rounded-full border px-2.5 py-1">SOP {{ activeTab.tagSopInstanceUid }}</span>
           <span
             v-if="shouldShowTagFilePath"
@@ -906,8 +938,9 @@ async function handleContextAction(action: ContextAction): Promise<void> {
                   'tag-view-pagination-button--active': item.type === 'page' && item.page === currentDisplayIndex,
                   'tag-view-pagination-button--ellipsis': item.type === 'ellipsis'
                 }"
-                :disabled="item.type === 'ellipsis' || (item.type === 'page' && activeTab.tagIsLoading)"
+                :disabled="item.type === 'ellipsis' || tagNavigationDisabled"
                 :aria-current="item.type === 'page' && item.page === currentDisplayIndex ? 'page' : undefined"
+                :aria-label="item.type === 'page' ? `${copy.instance} ${item.page}` : undefined"
                 @click="item.type === 'page' ? goToPage(item.page) : undefined"
               >
                 {{ item.type === 'page' ? item.page : '...' }}
@@ -921,7 +954,7 @@ async function handleContextAction(action: ContextAction): Promise<void> {
                 hide-details
                 :label="copy.page"
                 variant="outlined"
-                :disabled="activeTab.tagIsLoading"
+                :disabled="tagNavigationDisabled"
                 @keydown.enter.prevent="submitPageInput"
                 @blur="submitPageInput"
               />
@@ -929,7 +962,7 @@ async function handleContextAction(action: ContextAction): Promise<void> {
                 variant="flat"
                 density="compact"
                 class="tag-view-go-button rounded-full! border! px-3! text-xs! font-semibold!"
-                :disabled="activeTab.tagIsLoading"
+                :disabled="tagNavigationDisabled"
                 @click="submitPageInput"
               >
                 {{ copy.goTo }}

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref } from 'vue'
+import { pacsAvailable } from '../platform/webPacs'
+import { computed, ref, watch } from 'vue'
 import type { ConnectionState, FolderSeriesItem, ViewType } from '../types/viewer'
 import type { LoadFolderResponse } from '../services/typedApi'
 import SidebarBrandPanel from './sidebar/SidebarBrandPanel.vue'
@@ -12,13 +13,15 @@ import { useUiPreferences } from '../composables/ui/useUiPreferences'
 import { useUiLocale } from '../composables/ui/useUiLocale'
 import { isDicomSegSeries, resolveInitialSeriesViewType } from '../composables/workspace/views/seriesViewSupport'
 import { getSeriesMetaLabel } from './sidebar/seriesMetadata'
+import { buildSeriesTreeGroups } from './sidebar/seriesGrouping'
+import { seriesPositions, sourceCaption } from './sidebar/seriesPositions'
 import { getSeriesFallbackLabel, getSeriesThumbnailSrc } from './sidebar/seriesThumbnail'
 import type { WebUploadPickMode } from '../platform/runtime'
-
-const SidebarSettingsDialog = defineAsyncComponent(() => import('./sidebar/SidebarSettingsDialog.vue'))
-const PacsBrowserDialog = defineAsyncComponent(() => import('./sidebar/PacsBrowserDialog.vue'))
+import { useViewerDialog } from '../useViewerDialog'
+import ViewerDialogWait from '../ViewerDialogWait.vue'
 
 const props = defineProps<{
+  workspaceEpoch?: number
   hasMacWindowControls: boolean
   viewerFolderSourceMode: 'desktop-picker' | 'web-upload' | 'server-sample'
   viewerPlatform: 'desktop' | 'web'
@@ -33,7 +36,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   compareSeries: [sourceSeriesId: string, targetSeriesId: string]
   chooseFolder: [mode?: WebUploadPickMode]
-  openKeySlice: [seriesId: string, sliceIndex: number]
+  openKeySlice: [seriesId: string, sliceIndex: number, dataVersion: string]
   openView: [viewType: ViewType]
   openPetCtFusion: [ctSeriesId: string, petSeriesId: string]
   openSeg: [seriesId: string]
@@ -44,16 +47,34 @@ const emit = defineEmits<{
   toggleSidebar: []
 }>()
 
-const isMenuOpen = ref(false)
+const settingsDialog = useViewerDialog('SidebarSettingsDialog', () => import('./sidebar/SidebarSettingsDialog.vue'))
+const pacsDialog = useViewerDialog('PacsBrowserDialog', () => import('./sidebar/PacsBrowserDialog.vue'))
+const { component: SidebarSettingsDialog, open: isMenuOpen } = settingsDialog
+const { component: PacsBrowserDialog, open: isPacsBrowserOpen } = pacsDialog
+const pendingDialog = computed(() => [settingsDialog, pacsDialog]
+  .find(dialog => dialog.open.value && !dialog.component.value))
+
+function cancelDialogLoad(): void {
+  if (pendingDialog.value) pendingDialog.value.open.value = false
+}
+
 const settingsInitialSection = ref<string | null>(null)
-const isPacsBrowserOpen = ref(false)
-const hoveredSeries = ref<(FolderSeriesItem & { index: number }) | null>(null)
+const hoveredSeriesId = ref('')
+watch(() => props.workspaceEpoch, () => {
+  isPacsBrowserOpen.value = false
+  hoveredSeriesId.value = ''
+}, { flush: 'sync' })
+const hoveredSeries = computed(() => props.seriesList.find(row => row.seriesId === hoveredSeriesId.value))
 const hoveredSeriesCardStyle = ref<Record<string, string>>({})
 const { pacsPreference } = useUiPreferences()
-const { t } = useUiLocale()
+const { t, locale } = useUiLocale()
+const railTitles = computed(() => {
+  const positions = seriesPositions(buildSeriesTreeGroups(props.seriesList, locale.value), t('unnamedSeries'))
+  return new Map([...positions].map(([id, position]) => [id, sourceCaption(position, locale.value === 'zh-CN')]))
+})
 
 const isPacsEntryVisible = computed(() => (
-  pacsPreference.value.enabled &&
+  pacsAvailable && pacsPreference.value.enabled &&
   pacsPreference.value.profiles.some((profile) => profile.enabled)
 ))
 const selectedSeries = computed(() =>
@@ -138,11 +159,11 @@ function closePacsBrowser(): void {
   isPacsBrowserOpen.value = false
 }
 
-function showSeriesHoverCard(event: MouseEvent | FocusEvent, series: FolderSeriesItem, index: number): void {
+function showSeriesHoverCard(event: MouseEvent | FocusEvent, series: FolderSeriesItem): void {
   const target = event.currentTarget
   if (!(target instanceof HTMLElement)) return
   const rect = target.getBoundingClientRect()
-  hoveredSeries.value = { ...series, index }
+  hoveredSeriesId.value = series.seriesId
   hoveredSeriesCardStyle.value = {
     left: `${rect.right + 14}px`,
     top: `${rect.top + rect.height / 2}px`
@@ -150,7 +171,7 @@ function showSeriesHoverCard(event: MouseEvent | FocusEvent, series: FolderSerie
 }
 
 function hideSeriesHoverCard(): void {
-  hoveredSeries.value = null
+  hoveredSeriesId.value = ''
 }
 </script>
 
@@ -167,12 +188,13 @@ function hideSeriesHoverCard(): void {
           <div v-if="isPacsEntryVisible" class="sidebar-source-divider"></div>
           <SidebarPacsEntry v-if="isPacsEntryVisible" :pacs-preference="pacsPreference" @open="openPacsBrowser" />
         </div>
-        <SidebarSeriesList :is-loading-folder="isLoadingFolder" :selected-series-id="selectedSeriesId" :series-list="seriesList" :viewer-platform="viewerPlatform" @compare-series="handleCompareSeries" @open-key-slice="(seriesId, sliceIndex) => emit('openKeySlice', seriesId, sliceIndex)" @open-pet-ct-fusion="handleOpenPetCtFusion" @open-seg="emit('openSeg', $event)" @open-series-view="handleOpenSeriesView" @remove-series="emit('removeSeries', $event)" @select-series="emit('selectSeries', $event)" />
+        <SidebarSeriesList :key="workspaceEpoch" :is-loading-folder="isLoadingFolder" :selected-series-id="selectedSeriesId" :series-list="seriesList" :viewer-platform="viewerPlatform" @compare-series="handleCompareSeries" @open-key-slice="(seriesId, sliceIndex, dataVersion) => emit('openKeySlice', seriesId, sliceIndex, dataVersion)" @open-pet-ct-fusion="handleOpenPetCtFusion" @open-seg="emit('openSeg', $event)" @open-series-view="handleOpenSeriesView" @remove-series="emit('removeSeries', $event)" @select-series="emit('selectSeries', $event)" />
         <SidebarStatusFooter :connection-dot-class="connectionDotClass" :connection-icon="connectionIcon" :connection-state="connectionState" :connection-tone-class="connectionToneClass" @open-menu="openMenu" @toggle-sidebar="emit('toggleSidebar')" />
       </template>
 
       <template v-else>
         <SidebarCollapsedRail
+          :source-titles="railTitles"
           :connection-dot-class="connectionDotClass"
           :connection-icon="connectionIcon"
           :connection-tone-class="connectionToneClass"
@@ -197,18 +219,21 @@ function hideSeriesHoverCard(): void {
           <img v-if="getSeriesThumbnailSrc(hoveredSeries)" :src="getSeriesThumbnailSrc(hoveredSeries)" :alt="hoveredSeries.seriesDescription || t('unnamedSeries')" loading="lazy" decoding="async" draggable="false" />
           <span v-else>{{ getSeriesFallbackLabel(hoveredSeries) }}</span>
         </div>
-        <span class="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--theme-text-primary)]">{{ hoveredSeries.seriesDescription || t('unnamedSeries') }}</span>
-        <span class="theme-card-soft shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold text-[var(--theme-text-secondary)]">#{{ hoveredSeries.index + 1 }}</span>
+        <span class="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--theme-text-primary)]">{{ railTitles.get(hoveredSeries.seriesId) }}</span>
       </div>
       <div class="text-[11px] leading-5 text-[var(--theme-text-secondary)]">
         <div>{{ getSeriesMetaLabel(hoveredSeries) }}</div>
-        <div class="mt-1 truncate text-[var(--theme-text-muted)]" :title="hoveredSeries.seriesId">{{ hoveredSeries.seriesId }}</div>
       </div>
     </div>
   </Teleport>
 
-  <SidebarSettingsDialog :is-open="isMenuOpen" :initial-section="settingsInitialSection" @close="closeMenu" />
-  <PacsBrowserDialog :is-open="isPacsBrowserOpen" :loaded-series-list="seriesList" @close="closePacsBrowser" @series-loaded="emit('pacsSeriesLoaded', $event)" />
+  <ViewerDialogWait v-if="pendingDialog" :state="pendingDialog.state.value"
+    :title="pendingDialog === pacsDialog ? 'PACS' : locale === 'zh-CN' ? '设置' : 'settings'"
+    @back="cancelDialogLoad" @retry="pendingDialog.load()" />
+  <component v-if="SidebarSettingsDialog" :is="SidebarSettingsDialog"
+    :is-open="isMenuOpen" :initial-section="settingsInitialSection" @close="closeMenu" />
+  <component v-if="PacsBrowserDialog" :is="PacsBrowserDialog" :key="workspaceEpoch"
+    :is-open="isPacsBrowserOpen" :loaded-series-list="seriesList" @close="closePacsBrowser" @series-loaded="emit('pacsSeriesLoaded', $event)" />
 </template>
 
 <style scoped>

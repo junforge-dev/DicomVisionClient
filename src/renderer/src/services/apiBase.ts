@@ -21,6 +21,12 @@ export function setApiBaseURL(baseURL: string): void {
   }
 
   apiBaseURL = normalizedBaseURL
+  invalidateApiSession()
+}
+
+// Native restarts can reuse the previous port. Retire outstanding request
+// owners and their registration cursors just as on a change of URL.
+export function invalidateApiSession(): void {
   apiBaseURLListeners.forEach((listener) => listener(apiBaseURL))
 }
 

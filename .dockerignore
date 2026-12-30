@@ -10,3 +10,6 @@ build/shell-extension
 *.tsbuildinfo
 npm-debug.log*
 *.local
+.env
+.npmrc
+deploy/.env

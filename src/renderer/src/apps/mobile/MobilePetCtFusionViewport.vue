@@ -32,9 +32,15 @@ import {
   createMobileViewportDragMoveQueue,
   getMobileGestureCenter,
   getMobileGestureDistance,
+  getMobilePinchCanvas,
+  mobilePinchDeltaY,
+  trackMobileContact,
+  type MobilePinchCanvas,
   type MobileTwoFingerGestureMode,
+  type MobileViewportDrag,
   type MobileViewportDragMove
 } from './mobileViewportGesture'
+import { provideDrawingHandoff } from '../../composables/workspace/slices/drawingHandoff'
 
 type RegistrationMode = 'none' | 'translate' | 'rotate'
 
@@ -92,7 +98,7 @@ const props = withDefaults(defineProps<{
   activeOperation: string
   activeTab: ViewerTabItem | null
   activeViewportKey: string
-  annotationPointerCancel?: (event: PointerEvent) => boolean
+  annotationPointerCancel?: (event?: PointerEvent) => boolean
   annotationPointerDown?: (event: PointerEvent, viewportKey: string) => boolean
   annotationPointerLeave?: (viewportKey: string) => void
   annotationPointerMove?: (event: PointerEvent) => boolean
@@ -122,6 +128,7 @@ const emit = defineEmits<{
   fusionRegistrationDrag: [payload: {
     viewportKey: string
     phase: 'start' | 'move' | 'end'
+    interrupted?: boolean
     subOpType: 'translate' | 'rotate'
     deltaX: number
     deltaY: number
@@ -138,7 +145,7 @@ const emit = defineEmits<{
   updateAnnotationColor: [payload: { viewportKey: string; annotationId: string; color: string }]
   updateAnnotationSize: [payload: { viewportKey: string; annotationId: string; size: AnnotationSize }]
   updateAnnotationText: [payload: { viewportKey: string; annotationId: string; text: string }]
-  viewportDrag: [payload: { deltaX: number; deltaY: number; opType: ViewOperationType; phase: 'start' | 'move' | 'end'; viewportKey: string }]
+  viewportDrag: [payload: MobileViewportDrag]
   viewportWheel: [payload: { viewportKey: string; deltaY: number; exact?: boolean }]
   workspaceReady: [payload: WorkspaceReadyPayload]
 }>()
@@ -148,6 +155,7 @@ const isZh = computed(() => locale.value === 'zh-CN')
 const viewportHostRef = ref<HTMLElement | null>(null)
 const paneElements = new Map<FusionPaneKey, HTMLElement>()
 const activePointers = new Map<number, PointerPoint>()
+const handoffDrawing = provideDrawingHandoff()
 const workspacePointerIds = new Set<number>()
 const registrationDrag = ref<RegistrationDragState | null>(null)
 
@@ -158,6 +166,7 @@ let isPinching = false
 let lastPinchDistance = 0
 let lastPinchCenter: PointerPoint | null = null
 let initialPinchDistance = 0
+let pinchCanvas: MobilePinchCanvas | null = null
 let initialPinchCenter: PointerPoint | null = null
 let pinchGestureMode: MobileTwoFingerGestureMode = 'pending'
 const pinchPointerMoveCounts = new Map<number, number>()
@@ -237,10 +246,10 @@ const {
 })
 
 const panes = computed<FusionPaneView[]>(() => [
-  { key: FUSION_CT_AXIAL_PANE_KEY, title: 'CT Axial' },
-  { key: FUSION_PET_AXIAL_PANE_KEY, title: 'PET Axial' },
-  { key: FUSION_OVERLAY_AXIAL_PANE_KEY, title: 'Fusion Axial' },
-  { key: FUSION_PET_CORONAL_MIP_PANE_KEY, title: 'PET Coronal MIP' }
+  { key: FUSION_CT_AXIAL_PANE_KEY, title: isZh.value ? 'CT 轴位' : 'CT Axial' },
+  { key: FUSION_PET_AXIAL_PANE_KEY, title: isZh.value ? 'PET 轴位' : 'PET Axial' },
+  { key: FUSION_OVERLAY_AXIAL_PANE_KEY, title: isZh.value ? '融合轴位' : 'Fusion Axial' },
+  { key: FUSION_PET_CORONAL_MIP_PANE_KEY, title: isZh.value ? 'PET 冠状 MIP' : 'PET Coronal MIP' }
 ])
 
 const fusionTab = computed(() => (props.activeTab?.viewType === 'PETCTFusion' ? props.activeTab : null))
@@ -255,6 +264,7 @@ const referenceTogglePosition = ref<FloatingTogglePosition | null>(null)
 const referenceToggleDrag = ref<FloatingToggleDragState | null>(null)
 const suppressReferenceToggleClick = ref(false)
 let referenceToggleClickResetTimer: number | null = null
+let hostResizeObserver: ResizeObserver | undefined
 
 const referenceToggleStyle = computed(() => {
   if (referenceThumbnailsVisible.value || !referenceTogglePosition.value) {
@@ -289,6 +299,30 @@ function clampReferenceTogglePosition(left: number, top: number): FloatingToggle
   return {
     left: Math.min(maxLeft, Math.max(REFERENCE_TOGGLE_MARGIN, left)),
     top: Math.min(maxTop, Math.max(REFERENCE_TOGGLE_MARGIN, top))
+  }
+}
+
+// Leave dragging continuous, then avoid covering a direction or a reading
+// when the button is released or the device rotates.
+function settleReferenceToggle(): void {
+  const host = viewportHostRef.value
+  const position = referenceTogglePosition.value
+  if (!host || !position || referenceToggleDrag.value) return
+  const { left, top } = clampReferenceTogglePosition(position.left, position.top)
+  const bounds = host.getBoundingClientRect()
+  const size = REFERENCE_TOGGLE_SIZE
+  const pane = host.querySelector('.mobile-petct-fusion-viewport__pane--primary')
+  const occupied = Array.from(pane?.querySelectorAll('.viewer-orientation-label, .viewer-corner-line, .viewport-pseudocolor-bar, [data-png-scale]') ?? [])
+    .map(el => el.getBoundingClientRect())
+    .filter(r => r.height && r.width && r.right > bounds.left + left - 4 && r.left < bounds.left + left + size + 4)
+    .map(r => ({ min: r.top - bounds.top - size - 4, max: r.bottom - bounds.top + 4 }))
+  const available = [top, ...occupied.flatMap(r => [r.min, r.max])]
+    .filter(y => y >= REFERENCE_TOGGLE_MARGIN && y + size <= bounds.height - REFERENCE_TOGGLE_MARGIN)
+    .filter(y => occupied.every(r => y <= r.min || y >= r.max))
+    .sort((a, b) => Math.abs(a - top) - Math.abs(b - top))
+  const next = available[0]
+  if (next !== position.top || left !== position.left) {
+    referenceTogglePosition.value = next === undefined ? null : { left, top: next }
   }
 }
 
@@ -355,6 +389,7 @@ function finishReferenceToggleDrag(event: PointerEvent): void {
   element?.releasePointerCapture?.(event.pointerId)
   referenceToggleDrag.value = null
   if (drag.moved) {
+    settleReferenceToggle()
     suppressReferenceToggleClick.value = true
     scheduleReferenceToggleClickReset()
     event.preventDefault()
@@ -381,7 +416,8 @@ const dragMoveQueue = createMobileViewportDragMoveQueue<FusionPaneKey>((move: Mo
     deltaY: move.deltaY,
     opType: move.opType,
     phase: 'move',
-    viewportKey: move.viewportKey
+    viewportKey: move.viewportKey,
+    ...(move.opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   })
 })
 
@@ -533,6 +569,13 @@ function getPaneSliceLabel(paneKey: FusionPaneKey): string {
 }
 
 function getReferenceSliceLabel(paneKey: FusionPaneKey): string {
+  if (paneKey === FUSION_PET_AXIAL_PANE_KEY) {
+    // Bitmap and numeric frames use different slice counters. Abbreviate
+    // the displayed PET reference only, never feed it back into scrolling.
+    const index = fusionTab.value?.fusionCornerInfos?.[paneKey]?.tags?.imageIndex?.[0]
+    const reference = index?.match(/^Im: PET (~\d+\/\d+)$/)
+    if (reference) return reference[1]
+  }
   const label = getPaneSliceLabel(paneKey).trim()
   return label || '--'
 }
@@ -549,7 +592,7 @@ function getReferenceSwitchLabel(pane: FusionPaneView): string {
 }
 
 function isCompactReferenceTitle(title: string): boolean {
-  return title.length > 10
+  return title.length > 10 || title.endsWith('MIP')
 }
 
 function getCornerInfo(paneKey: FusionPaneKey): CornerInfo {
@@ -619,6 +662,10 @@ function endDrag(): void {
       viewportKey: activeDragViewportKey
     })
   }
+  clearDrag()
+}
+
+function clearDrag(): void {
   activeDragOperation = null
   activeDragViewportKey = null
   lastPrimaryPoint = null
@@ -628,15 +675,18 @@ function endDrag(): void {
 }
 
 function beginPinch(): void {
+  props.annotationPointerCancel?.()
   cleanupPointerInteractions()
   workspacePointerIds.clear()
-  registrationDrag.value = null
+  handoffDrawing(activePointers)
+  finishRegistrationDrag(true)
   endDrag()
   isPinching = true
   lastPinchDistance = getPinchDistance()
   lastPinchCenter = getPinchCenter()
   initialPinchDistance = lastPinchDistance
   initialPinchCenter = lastPinchCenter
+  pinchCanvas = getMobilePinchCanvas(getPaneElement(activePaneKey.value), initialPinchCenter)
   pinchGestureMode = 'pending'
   pinchPointerMoveCounts.clear()
   totalPinchZoomDeltaY = 0
@@ -651,16 +701,22 @@ function endPinch(): void {
     emit('viewportDrag', {
       deltaX: 0,
       deltaY: totalPinchZoomDeltaY,
+      ...pinchCanvas,
       opType: VIEW_OPERATION_TYPES.zoom,
       phase: 'end',
       viewportKey: activePaneKey.value
     })
   }
+  clearPinch()
+}
+
+function clearPinch(): void {
   isPinching = false
   lastPinchDistance = 0
   lastPinchCenter = null
   initialPinchDistance = 0
   initialPinchCenter = null
+  pinchCanvas = null
   pinchGestureMode = 'pending'
   pinchPointerMoveCounts.clear()
   totalPinchZoomDeltaY = 0
@@ -686,17 +742,18 @@ function getAngleFromPivot(event: PointerEvent, state: RegistrationDragState): n
   return Math.atan2(dy, dx)
 }
 
-function emitRegistrationDrag(phase: 'start' | 'move' | 'end', state: RegistrationDragState, current?: CanvasPoint): void {
+function emitRegistrationDrag(phase: 'start' | 'move' | 'end', state: RegistrationDragState, interrupted = false): void {
   emit('fusionRegistrationDrag', {
     viewportKey: FUSION_OVERLAY_AXIAL_PANE_KEY,
     phase,
+    ...(interrupted ? { interrupted: true } : {}),
     subOpType: state.subOpType,
     deltaX: state.deltaX,
     deltaY: state.deltaY,
     anchorX: state.startCanvasX,
     anchorY: state.startCanvasY,
-    currentX: current?.canvasX ?? state.startCanvasX + state.deltaX,
-    currentY: current?.canvasY ?? state.startCanvasY + state.deltaY,
+    currentX: state.startCanvasX + state.deltaX,
+    currentY: state.startCanvasY + state.deltaY,
     pivotX: state.pivotCanvasX,
     pivotY: state.pivotCanvasY,
     rotationDeltaDegrees: state.rotationDeltaDegrees
@@ -730,9 +787,37 @@ function beginRegistrationDrag(event: PointerEvent): boolean {
     state.lastAngleRad = getAngleFromPivot(event, state)
   }
   registrationDrag.value = state
-  emitRegistrationDrag('start', state, current)
+  if (state.subOpType !== 'rotate' || state.lastAngleRad != null) emitRegistrationDrag('start', state)
   return true
 }
+
+// A pointer can outlive the tool or the fusion view it started on. Never
+// reinterpret the old anchor as a drag on a newly enabled pane.
+watch(
+  [
+    () => fusionTab.value?.key,
+    () => fusionTab.value?.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY],
+    manualRegistrationEnabled,
+    () => props.registrationMode,
+    () => activePaneKey.value === FUSION_OVERLAY_AXIAL_PANE_KEY
+  ],
+  ([key, view, enabled, mode, overlay], [oldKey, oldView, , oldMode]) => {
+    const drag = registrationDrag.value
+    if (!drag) return
+    activePointers.delete(drag.pointerId)
+    if (key === oldKey && view === oldView && enabled && overlay && mode !== oldMode) finishRegistrationDrag(true)
+    else registrationDrag.value = null
+  }
+)
+
+// The workspace can finish a gesture before pointer-up, for example on
+// orientation change, hiding a tab or an explicit reset.
+watch(() => fusionTab.value?.fusionRegistrationDragActive, (active) => {
+  const drag = registrationDrag.value
+  if (active || !drag) return
+  activePointers.delete(drag.pointerId)
+  registrationDrag.value = null
+})
 
 function updateRegistrationDrag(event: PointerEvent): boolean {
   const state = registrationDrag.value
@@ -745,29 +830,34 @@ function updateRegistrationDrag(event: PointerEvent): boolean {
   }
   if (state.subOpType === 'rotate') {
     const angle = getAngleFromPivot(event, state)
-    if (angle != null) {
-      if (state.lastAngleRad != null) {
-        state.rotationDeltaDegrees += normalizeAngleDelta(angle - state.lastAngleRad) * 180 / Math.PI
-      }
+    // The bitmap path uses the accumulated angle, while local rendering
+    // converts the current point to a patient vector. Both must ignore the
+    // same near-pivot samples, including an initial touch at the center.
+    if (angle == null) return true
+    if (state.lastAngleRad == null) {
+      state.startCanvasX = current.canvasX
+      state.startCanvasY = current.canvasY
       state.lastAngleRad = angle
+      emitRegistrationDrag('start', state)
+      return true
     }
-  } else {
-    state.deltaX = current.canvasX - state.startCanvasX
-    state.deltaY = current.canvasY - state.startCanvasY
+    state.rotationDeltaDegrees += normalizeAngleDelta(angle - state.lastAngleRad) * 180 / Math.PI
+    state.lastAngleRad = angle
   }
-  emitRegistrationDrag('move', state, current)
+  state.deltaX = current.canvasX - state.startCanvasX
+  state.deltaY = current.canvasY - state.startCanvasY
+  emitRegistrationDrag('move', state)
   return true
 }
 
-function endRegistrationDrag(event: PointerEvent): boolean {
+// Pointer cancellation can report (0,0), and the last finger-up can arrive
+// after a resize. Finalize the same sample in bitmap and patient coordinates.
+function finishRegistrationDrag(interrupted: boolean): void {
   const state = registrationDrag.value
-  if (!state || state.pointerId !== event.pointerId) {
-    return false
-  }
-  const current = eventToCanvasPoint(event, FUSION_OVERLAY_AXIAL_PANE_KEY) ?? undefined
-  emitRegistrationDrag('end', state, current)
+  if (!state) return
   registrationDrag.value = null
-  return true
+  if (state.subOpType === 'rotate' && state.lastAngleRad == null) return
+  emitRegistrationDrag('end', state, interrupted)
 }
 
 function handleScrollDrag(deltaY: number, viewportKey: FusionPaneKey): void {
@@ -790,6 +880,8 @@ function handlePointerDown(event: PointerEvent, viewportKey: string): void {
   }
   const paneKey = viewportKey as FusionPaneKey
   event.preventDefault()
+  const point = getPoint(event)
+  if (trackMobileContact(activePointers, event, point, beginPinch)) return
   emitActiveViewportChange(paneKey)
   if (props.annotationPointerDown?.(event, paneKey)) {
     return
@@ -802,18 +894,17 @@ function handlePointerDown(event: PointerEvent, viewportKey: string): void {
     handleViewportPointerDown(event, paneKey)
     return
   }
-  activePointers.set(event.pointerId, getPoint(event))
-  if (activePointers.size >= 2) {
-    beginPinch()
-    return
-  }
   if (paneKey === FUSION_OVERLAY_AXIAL_PANE_KEY && beginRegistrationDrag(event)) {
     return
   }
-  beginDrag(resolveDragOperation(), getPoint(event), paneKey)
+  beginDrag(resolveDragOperation(), point, paneKey)
 }
 
 function handlePointerMove(event: PointerEvent): void {
+  const previousPoint = activePointers.get(event.pointerId)
+  if (previousPoint) {
+    activePointers.set(event.pointerId, getPoint(event))
+  }
   if (props.annotationPointerMove?.(event)) {
     return
   }
@@ -821,11 +912,9 @@ function handlePointerMove(event: PointerEvent): void {
     handleViewportPointerMove(event)
     return
   }
-  const previousPoint = activePointers.get(event.pointerId)
-  if (previousPoint) {
-    activePointers.set(event.pointerId, getPoint(event))
-  }
+
   if (activePointers.size >= 2) {
+    if (!activePointers.has(event.pointerId)) return
     event.preventDefault()
     if (!isPinching) {
       beginPinch()
@@ -842,6 +931,7 @@ function handlePointerMove(event: PointerEvent): void {
       if (pinchPointerMoveCounts.size < 2 && pointerMoveCount < 2) {
         return
       }
+      pinchPointerMoveCounts.clear()
       pinchGestureMode = classifyMobileTwoFingerGesture({
         initialCenter: initialPinchCenter,
         initialDistance: initialPinchDistance,
@@ -852,6 +942,7 @@ function handlePointerMove(event: PointerEvent): void {
         emit('viewportDrag', {
           deltaX: 0,
           deltaY: 0,
+          ...pinchCanvas,
           opType: VIEW_OPERATION_TYPES.zoom,
           phase: 'start',
           viewportKey: activePaneKey.value
@@ -859,7 +950,7 @@ function handlePointerMove(event: PointerEvent): void {
       }
     }
     if (pinchGestureMode === 'zoom') {
-      totalPinchZoomDeltaY = -(nextDistance - initialPinchDistance)
+      totalPinchZoomDeltaY = mobilePinchDeltaY(initialPinchDistance, nextDistance, pinchCanvas)
       emitViewportDragMove(0, totalPinchZoomDeltaY, VIEW_OPERATION_TYPES.zoom, activePaneKey.value)
     } else if (pinchGestureMode === 'scroll' && lastPinchCenter) {
       handleScrollDrag(nextCenter.y - lastPinchCenter.y, activePaneKey.value)
@@ -895,12 +986,15 @@ function handlePointerMove(event: PointerEvent): void {
 function handlePointerUp(event: PointerEvent): void {
   event.preventDefault()
   if (props.annotationPointerUp?.(event)) {
+    activePointers.delete(event.pointerId)
     return
   }
   if (workspacePointerIds.delete(event.pointerId)) {
+    activePointers.delete(event.pointerId)
     handleViewportPointerUp(event)
     return
   }
+  if (!activePointers.has(event.pointerId) && !workspacePointerIds.has(event.pointerId)) return
   activePointers.delete(event.pointerId)
   if (activePointers.size >= 2) {
     lastPinchDistance = getPinchDistance()
@@ -910,7 +1004,8 @@ function handlePointerUp(event: PointerEvent): void {
   if (isPinching) {
     endPinch()
   }
-  if (endRegistrationDrag(event)) {
+  if (registrationDrag.value?.pointerId === event.pointerId) {
+    finishRegistrationDrag(false)
     return
   }
   if (activePointers.size === 1) {
@@ -924,14 +1019,21 @@ function handlePointerUp(event: PointerEvent): void {
 
 function handlePointerCancel(event: PointerEvent): void {
   event.preventDefault()
-  if (props.annotationPointerCancel?.(event)) {
+  if (registrationDrag.value?.pointerId === event.pointerId) {
+    activePointers.delete(event.pointerId)
+    finishRegistrationDrag(true)
     return
   }
+  if (props.annotationPointerCancel?.(event)) {
+    activePointers.delete(event.pointerId)
+    return
+  }
+  if (!activePointers.has(event.pointerId) && !workspacePointerIds.has(event.pointerId)) return
+  activePointers.delete(event.pointerId)
   if (workspacePointerIds.delete(event.pointerId)) {
     handleViewportPointerCancel(event)
     return
   }
-  activePointers.delete(event.pointerId)
   if (activePointers.size >= 2) {
     lastPinchDistance = getPinchDistance()
     lastPinchCenter = getPinchCenter()
@@ -942,10 +1044,6 @@ function handlePointerCancel(event: PointerEvent): void {
   }
   if (activePointers.size === 0) {
     endDrag()
-    return
-  }
-  if (endRegistrationDrag(event)) {
-    return
   }
 }
 
@@ -954,29 +1052,48 @@ function handlePointerLeave(viewportKey: string): void {
   handleViewportPointerLeave(viewportKey)
 }
 
-function handleReferenceSwitch(event: Event, paneKey: FusionPaneKey): void {
-  event.preventDefault()
-  event.stopPropagation()
-  emit('activeViewportChange', paneKey)
-}
-
 onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined' && viewportHostRef.value) {
+    hostResizeObserver = new ResizeObserver(settleReferenceToggle)
+    hostResizeObserver.observe(viewportHostRef.value)
+  }
   void nextTick(emitWorkspaceReady)
 })
 
-onBeforeUnmount(() => {
+function discardGestures(): void {
+  if (activePointers.size) props.annotationPointerCancel?.()
   activePointers.clear()
   workspacePointerIds.clear()
-  paneElements.clear()
   registrationDrag.value = null
+  referenceToggleDrag.value = null
+  cancelPendingDragMoves()
+  clearPinch()
+  clearDrag()
+  cleanupPointerInteractions()
+}
+
+onBeforeUnmount(() => {
+  hostResizeObserver?.disconnect()
+  paneElements.clear()
   if (referenceToggleClickResetTimer !== null) {
     window.clearTimeout(referenceToggleClickResetTimer)
   }
-  cancelPendingDragMoves()
-  endPinch()
-  endDrag()
-  cleanupPointerInteractions()
+  discardGestures()
 })
+
+watch(
+  [
+    () => fusionTab.value?.key,
+    () => fusionTab.value?.seriesId,
+    () => fusionTab.value?.viewId,
+    () => fusionTab.value?.fusionViewIds?.['fusion-ct-ax'],
+    () => fusionTab.value?.fusionViewIds?.['fusion-pet-ax'],
+    () => fusionTab.value?.fusionViewIds?.['fusion-overlay-ax'],
+    () => fusionTab.value?.fusionViewIds?.['fusion-pet-cor-mip']
+  ],
+  discardGestures,
+  { flush: 'sync' }
+)
 
 watch(
   () => [fusionTab.value?.key, props.activeViewportKey] as const,
@@ -1055,6 +1172,8 @@ watch(
         @wheel-viewport="emit('viewportWheel', $event)"
         @contextmenu.prevent
       />
+      <!-- Switching on pointerdown can move a different reference under the
+           same finger before the browser dispatches the click. -->
       <button
         v-if="!isPrimaryPane(pane.key) && referenceThumbnailsVisible"
         type="button"
@@ -1062,10 +1181,7 @@ watch(
         :aria-label="getReferenceSwitchLabel(pane)"
         :data-viewport-key="pane.key"
         data-testid="mobile-petct-fusion-reference-switch"
-        @click="handleReferenceSwitch($event, pane.key)"
-        @mousedown="handleReferenceSwitch($event, pane.key)"
-        @pointerdown="handleReferenceSwitch($event, pane.key)"
-        @touchstart="handleReferenceSwitch($event, pane.key)"
+        @click.stop="emit('activeViewportChange', pane.key)"
       >
         <span class="mobile-petct-fusion-viewport__reference-slice" aria-hidden="true">
           {{ getReferenceSliceLabel(pane.key) }}
@@ -1088,7 +1204,9 @@ watch(
         'mobile-petct-fusion-viewport__reference-toggle--dragging': referenceToggleDrag?.moved
       }"
       :style="referenceToggleStyle"
-      :aria-label="referenceThumbnailsVisible ? 'Hide reference images' : 'Show reference images'"
+      :aria-label="referenceThumbnailsVisible
+        ? (isZh ? '收起参考图' : 'Hide reference images')
+        : (isZh ? '展开参考图' : 'Show reference images')"
       :aria-pressed="referenceThumbnailsVisible"
       data-testid="mobile-petct-reference-toggle"
       @click="handleReferenceToggleClick"
@@ -1113,40 +1231,13 @@ watch(
   touch-action: none;
   box-sizing: border-box;
   contain: layout paint;
+  container: mobile-fusion / size;
   isolation: isolate;
-  --mobile-fusion-reference-width: clamp(96px, 28%, 132px);
-  --mobile-fusion-reference-height: clamp(74px, 17%, 104px);
-  --mobile-fusion-reference-gap: 8px;
-  --mobile-fusion-reference-offset: 10px;
-}
-
-.mobile-petct-fusion-viewport::after {
-  position: absolute;
-  top: calc(var(--mobile-fusion-reference-offset) - 5px);
-  right: calc(var(--mobile-fusion-reference-offset) - 5px);
-  z-index: 2;
-  width: calc(var(--mobile-fusion-reference-width) + 10px);
-  max-width: calc(100% - var(--mobile-fusion-reference-offset));
-  height: calc(var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-gap) + var(--mobile-fusion-reference-gap) + 10px);
-  max-height: calc(100% - var(--mobile-fusion-reference-offset));
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 10px;
-  background:
-    linear-gradient(90deg, rgba(3, 6, 11, 0), rgba(3, 6, 11, 0.78) 18%, rgba(3, 6, 11, 0.9)),
-    rgba(8, 13, 22, 0.72);
-  box-shadow:
-    -18px 0 34px rgba(0, 0, 0, 0.28),
-    0 16px 34px rgba(0, 0, 0, 0.42);
-  content: "";
-  pointer-events: none;
-  transition:
-    opacity 140ms ease,
-    visibility 140ms ease;
-}
-
-.mobile-petct-fusion-viewport--references-collapsed::after {
-  opacity: 0;
-  visibility: hidden;
+  --mobile-fusion-toggle-size: 36px;
+  --mobile-fusion-reference-offset: 8px;
+  --mobile-fusion-reference-gap: 6px;
+  --mobile-fusion-reference-width: min(22vw, 138px);
+  --mobile-fusion-reference-height: min(26%, 112px, calc((100% - 2 * var(--mobile-fusion-reference-offset) - 3 * var(--mobile-fusion-reference-gap) - var(--mobile-fusion-toggle-size)) / 3));
 }
 
 .mobile-petct-fusion-viewport__pane {
@@ -1172,6 +1263,7 @@ watch(
 }
 
 .mobile-petct-fusion-viewport__pane--reference {
+  top: calc(var(--mobile-fusion-reference-offset) + var(--reference-index) * (var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-gap)));
   right: var(--mobile-fusion-reference-offset);
   z-index: 4;
   width: var(--mobile-fusion-reference-width);
@@ -1182,7 +1274,7 @@ watch(
   border-radius: 8px;
   box-shadow:
     0 0 0 1px rgba(2, 6, 12, 0.86),
-    0 12px 28px rgba(0, 0, 0, 0.58);
+    0 2px 5px rgba(0, 0, 0, 0.58);
   opacity: 1;
   pointer-events: auto;
   transform: translateZ(0);
@@ -1211,17 +1303,9 @@ watch(
   pointer-events: none;
 }
 
-.mobile-petct-fusion-viewport__pane--reference-0 {
-  top: var(--mobile-fusion-reference-offset);
-}
-
-.mobile-petct-fusion-viewport__pane--reference-1 {
-  top: calc(var(--mobile-fusion-reference-offset) + var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-gap));
-}
-
-.mobile-petct-fusion-viewport__pane--reference-2 {
-  top: calc(var(--mobile-fusion-reference-offset) + var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-gap) + var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-gap));
-}
+.mobile-petct-fusion-viewport__pane--reference-0 { --reference-index: 0; }
+.mobile-petct-fusion-viewport__pane--reference-1 { --reference-index: 1; }
+.mobile-petct-fusion-viewport__pane--reference-2 { --reference-index: 2; }
 
 .mobile-petct-fusion-viewport__pane--active {
   border-color: color-mix(in srgb, var(--theme-accent) 82%, #ffffff);
@@ -1250,12 +1334,14 @@ watch(
 }
 
 .mobile-petct-fusion-viewport__pane--reference :deep(.viewer-orientation-label) {
-  font-size: 11px;
+  font-size: 10px;
   text-shadow:
     0 1px 1px rgba(255, 255, 255, 0.52),
     0 0 5px rgba(0, 0, 0, 0.64);
 }
-
+.mobile-petct-fusion-viewport__pane--reference :deep(.viewer-orientation-label--bottom) {
+  bottom: 20px;
+}
 
 .mobile-petct-fusion-viewport__pane--pet :deep(.viewer-orientation-label) {
   color: #b91c1c;
@@ -1295,13 +1381,13 @@ watch(
 
 .mobile-petct-fusion-viewport__reference-toggle {
   position: absolute;
-  top: calc(var(--mobile-fusion-reference-offset) + var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-gap) + var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-gap) + var(--mobile-fusion-reference-height) + 8px);
+  top: calc(var(--mobile-fusion-reference-offset) + 3 * (var(--mobile-fusion-reference-height) + var(--mobile-fusion-reference-gap)));
   right: var(--mobile-fusion-reference-offset);
   bottom: auto;
   z-index: 9;
   display: inline-flex;
-  width: 36px;
-  height: 36px;
+  width: var(--mobile-fusion-toggle-size);
+  height: var(--mobile-fusion-toggle-size);
   align-items: center;
   justify-content: center;
   border: 1px solid rgba(255, 255, 255, 0.24);
@@ -1309,7 +1395,7 @@ watch(
   background:
     linear-gradient(180deg, rgba(18, 27, 40, 0.96), rgba(8, 13, 22, 0.96));
   color: #f7fbff;
-  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.46);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.46);
   appearance: none;
   cursor: pointer;
   touch-action: none;
@@ -1321,6 +1407,7 @@ watch(
 }
 
 .mobile-petct-fusion-viewport__reference-toggle--collapsed {
+  top: max(6px, min(25%, calc(50% - var(--mobile-fusion-toggle-size) - 16px)));
   border-color: color-mix(in srgb, var(--theme-accent) 76%, rgba(255, 255, 255, 0.2));
   background:
     radial-gradient(circle at 28% 22%, rgba(255, 255, 255, 0.18), transparent 34%),
@@ -1381,26 +1468,85 @@ watch(
   white-space: nowrap;
 }
 
-@media (orientation: landscape) and (max-height: 520px) {
-  .mobile-petct-fusion-viewport {
-    --mobile-fusion-reference-width: clamp(88px, 22%, 124px);
-    --mobile-fusion-reference-height: clamp(58px, 27%, 88px);
-    --mobile-fusion-reference-offset: 8px;
+/* Reserve a strip for the secondary images. A floating rail can hide
+   anatomy, laterality or patient details on the primary image. */
+.mobile-petct-fusion-viewport:not(.mobile-petct-fusion-viewport--references-collapsed) .mobile-petct-fusion-viewport__pane--primary {
+  right: calc(var(--mobile-fusion-reference-width) + 2 * var(--mobile-fusion-reference-offset));
+}
+
+/* In landscape the tool palette can leave a portrait-shaped viewport. */
+@container mobile-fusion ((orientation: portrait) or (max-width: 390px)) and (min-height: 235px) {
+  .mobile-petct-fusion-viewport__pane,
+  .mobile-petct-fusion-viewport__reference-toggle {
+    --mobile-fusion-reference-offset: 6px;
+    --mobile-fusion-reference-gap: 6px;
+    --mobile-fusion-reference-width: calc((100% - 5 * var(--mobile-fusion-reference-gap) - var(--mobile-fusion-toggle-size)) / 3);
+    --mobile-fusion-reference-height: min(22%, 25cqw, 160px);
+  }
+
+  .mobile-petct-fusion-viewport:not(.mobile-petct-fusion-viewport--references-collapsed) .mobile-petct-fusion-viewport__pane--primary {
+    right: 0;
+    bottom: calc(var(--mobile-fusion-reference-height) + 2 * var(--mobile-fusion-reference-gap));
+  }
+
+  .mobile-petct-fusion-viewport__pane--reference {
+    top: auto;
+    right: auto;
+    bottom: var(--mobile-fusion-reference-offset);
+    left: calc(var(--mobile-fusion-reference-gap) + var(--reference-index) * (var(--mobile-fusion-reference-width) + var(--mobile-fusion-reference-gap)));
+  }
+
+  .mobile-petct-fusion-viewport__reference-toggle:not(.mobile-petct-fusion-viewport__reference-toggle--collapsed) :deep(svg) {
+    transform: rotate(90deg);
+  }
+
+  .mobile-petct-fusion-viewport__reference-toggle:not(.mobile-petct-fusion-viewport__reference-toggle--collapsed) {
+    top: auto;
+    bottom: max(6px, calc(var(--mobile-fusion-reference-offset) + (var(--mobile-fusion-reference-height) - var(--mobile-fusion-toggle-size)) / 2));
   }
 }
 
-@media (max-width: 430px) {
-  .mobile-petct-fusion-viewport {
-    --mobile-fusion-reference-width: clamp(86px, 31%, 112px);
-    --mobile-fusion-reference-height: clamp(64px, 16%, 92px);
-    --mobile-fusion-reference-gap: 6px;
+/* Browser chrome can leave too little height for three useful targets
+   in a column. Pair the last image with its collapse control. */
+@container mobile-fusion (height < 235px) {
+  .mobile-petct-fusion-viewport__pane,
+  .mobile-petct-fusion-viewport__reference-toggle {
     --mobile-fusion-reference-offset: 6px;
+    --mobile-fusion-reference-width: clamp(76px, 19cqw, 112px);
+    --mobile-fusion-reference-height: calc((100% - 3 * var(--mobile-fusion-reference-offset)) / 2);
+  }
+
+  .mobile-petct-fusion-viewport:not(.mobile-petct-fusion-viewport--references-collapsed) .mobile-petct-fusion-viewport__pane--primary {
+    right: calc(2 * var(--mobile-fusion-reference-width) + 3 * var(--mobile-fusion-reference-offset));
+  }
+
+  .mobile-petct-fusion-viewport__pane--reference-0,
+  .mobile-petct-fusion-viewport__pane--reference-2 {
+    right: calc(var(--mobile-fusion-reference-width) + 2 * var(--mobile-fusion-reference-offset));
+  }
+
+  .mobile-petct-fusion-viewport__pane--reference-1 { --reference-index: 0; }
+  .mobile-petct-fusion-viewport__pane--reference-2 { --reference-index: 1; }
+
+  .mobile-petct-fusion-viewport__reference-toggle:not(.mobile-petct-fusion-viewport__reference-toggle--collapsed) {
+    right: calc(var(--mobile-fusion-reference-offset) + (var(--mobile-fusion-reference-width) - var(--mobile-fusion-toggle-size)) / 2);
+    top: calc(50% + (var(--mobile-fusion-reference-height) - var(--mobile-fusion-toggle-size) + var(--mobile-fusion-reference-gap)) / 2);
+  }
+}
+
+@container mobile-fusion (max-width: 430px) or (height < 235px) {
+  .mobile-petct-fusion-viewport__pane--reference :deep(.viewer-orientation-label--top) {
+    top: 13px;
+  }
+
+  .mobile-petct-fusion-viewport__pane--reference :deep(.viewer-orientation-label--bottom) {
+    bottom: 17px;
   }
 
   .mobile-petct-fusion-viewport__reference-label {
     left: 5px;
     right: 5px;
-    bottom: 5px;
+    bottom: 3px;
     font-size: 9px;
   }
 

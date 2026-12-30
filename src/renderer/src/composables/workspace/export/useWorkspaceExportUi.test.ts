@@ -76,3 +76,83 @@ describe('export filename request ownership', () => {
     await expect(latest).resolves.toBe('new')
   })
 })
+
+it.each(['zh-CN','en-US'] as const)('only shows recognized export details in %s', locale => {
+  const copy = uiMessages[locale].workspaceExport
+  const ui = useWorkspaceExportUi(computed(() => copy), ref(null))
+  try {
+    for (const message of ['EACCES /SYNTHETIC/1.dcm', 'Export source file changed; reload the series. /SYNTHETIC/']) {
+      ui.showExportFailureNotice(new Error(message))
+      expect(ui.exportNotice.value?.message).toBe(copy.exportFailedMessage)
+    }
+    ui.showExportFailureNotice(new Error('Export source file changed; reload the series.'))
+    expect(ui.exportNotice.value?.message).toBe(locale === 'zh-CN'
+      ? '源影像文件已变更。请重新加载序列后再导出。'
+      : 'Export source file changed; reload the series.')
+    ui.showExportFailureNotice(new Error('No measurements on the current slice.'))
+    expect(ui.exportNotice.value?.message).toContain(locale === 'zh-CN' ? '当前图像没有可导出的测量' : 'No measurements on this image')
+    ui.showExportFailureNotice(new Error('Cannot confirm the projection of the current measurements.'))
+    expect(ui.exportNotice.value?.message).toContain(locale === 'zh-CN' ? '投影方式' : 'projection')
+    ui.showExportFailureNotice(new Error('Corner information does not fit this image.'))
+    expect(ui.exportNotice.value?.message).toBe(locale === 'zh-CN'
+      ? '图像放不下完整的角落信息。请扩大视窗或减少角落信息后重试。'
+      : 'The corner text does not fit. Enlarge the viewport or select fewer corner labels and retry.')
+    ui.showExportFailureNotice(new Error('Corner information does not fit this image. /SYNTHETIC/'))
+    expect(ui.exportNotice.value?.message).toBe(copy.exportFailedMessage)
+    ui.showExportFailureNotice(new Error('No measurements on the current slice. /SYNTHETIC/'))
+    expect(ui.exportNotice.value?.message).toBe(copy.exportFailedMessage)
+  } finally {
+    ui.cleanupExportUi()
+  }
+})
+
+it.each([
+  ['No measurements available for DICOM SR export', /先完成测量/],
+  ['No annotations or measurements available for DICOM GSPS export', /标注或测量/],
+  ['Cannot export GSPS with ambiguous patient ID qualifiers.', /患者 ID/],
+  ['MPR SR requires valid patient geometry and FrameOfReferenceUID.', /患者坐标/],
+  ['Quantitative DICOM export is currently limited to the original PET Source unit. Use a screenshot/Secondary Capture export or switch to Source before exporting.', /PET.*Source/]
+] as const)('explains a safe structured export failure without echoing any appended data (%s)', (detail, message) => {
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const copy = uiMessages[locale].workspaceExport
+    const ui = useWorkspaceExportUi(computed(() => copy), ref(null))
+    const reject = (reason: string) => {
+      const data = new Uint8Array(new TextEncoder().encode(JSON.stringify({ detail: reason }))).buffer
+      ui.showExportFailureNotice({ isAxiosError: true, response: { data } })
+      return ui.exportNotice.value?.message
+    }
+    try {
+      if (locale === 'en-US') expect(reject(detail)).toBe(detail)
+      else expect(reject(detail)).toMatch(message)
+      expect(reject(detail + ' SYNTHETIC')).toBe(copy.exportFailedMessage)
+    } finally {
+      ui.cleanupExportUi()
+    }
+  }
+})
+
+it.each(['fusion-sr-requires-derived-reference', 'sr-requires-derived-reference', 'gsps-requires-grayscale',
+  'drawing-outside-source', 'export-source-unverified'])('localizes a verified geometry error by code only (%s)', code => {
+  for (const language of ['zh-CN', 'en-US'] as const) {
+    const copy = uiMessages[language].workspaceExport
+    const ui = useWorkspaceExportUi(computed(() => copy), ref(null))
+    const show = (key: string) => {
+      const data = new Uint8Array(new TextEncoder().encode(JSON.stringify({detail:{code:key,message:'SYNTHETIC'}}))).buffer
+      ui.showExportFailureNotice({ isAxiosError:true, response:{data} })
+      return ui.exportNotice.value?.message
+    }
+    try {
+      expect(show(code)).toContain(language === 'zh-CN' ? '二次采集' : 'Secondary Capture')
+      expect(show(code)).not.toContain('SYNTHETIC')
+      expect(show(code + ' SYNTHETIC')).toBe(copy.exportFailedMessage)
+    } finally { ui.cleanupExportUi() }
+  }
+})
+
+it.each([['zh-CN', /统计.*重试/], ['en-US', /statistics.*retry/i]] as const)(
+  'asks the user to wait for the ROI statistics before retrying a PNG in %s', (locale, hint) => {
+    const ui = useWorkspaceExportUi(computed(() => uiMessages[locale].workspaceExport), ref(null))
+    ui.showExportFailureNotice(new Error('export-roi-pending'))
+    expect(ui.exportNotice.value?.message).toMatch(hint)
+    ui.cleanupExportUi()
+  })

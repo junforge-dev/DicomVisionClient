@@ -76,6 +76,10 @@ export class SliceTextureCache {
       this.remove(values)
     }
   }
+  retain(frames: readonly SliceFrame[]): void {
+    const live = new Set(frames.flatMap(frame => frame.layers.map(layer => layer.values)))
+    for (const values of this.entries.keys()) if (!live.has(values)) this.remove(values)
+  }
   clear(): void {
     for (const values of this.entries.keys()) this.remove(values)
   }

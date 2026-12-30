@@ -1,5 +1,6 @@
 import { resolve } from 'node:path'
 import { defineConfig } from 'vite'
+import { viewerPaneAssets } from './vite.viewer-assets'
 import {
   createRendererManualChunks,
   createRendererPlugins,
@@ -24,7 +25,23 @@ export default defineConfig({
     rollupOptions: {
       input: rendererInput,
       output: {
-        manualChunks: createRendererManualChunks
+        manualChunks(id, { getModuleInfo }) {
+          // Keep the theme with both shells. Bundle dialog controls only if Rollup
+          // kept them, so importing the Vuetify barrel adds no unused styles.
+          const path = id.replace(/\\/g, '/')
+          if (path.endsWith('/src/renderer/src/plugins/vuetify.ts')) return 'vuetify'
+          const group = createRendererManualChunks(id)
+          if (group !== 'vuetify') return group
+
+          const info = getModuleInfo(id)
+          // Utilities which import a control must stay with it to avoid a cycle.
+          if (/\/lib\/(util|composables)\//.test(path) &&
+              !info?.importedIds.some(dep => dep.includes('/components/'))) return 'vuetify'
+          if (info?.isIncluded && /\/components\/V(?!App\/|Main\/)/.test(path)) {
+            return 'vuetify-controls'
+          }
+          return undefined
+        }
       }
     }
   },
@@ -40,5 +57,5 @@ export default defineConfig({
     alias: rendererResolveAlias
   },
   define: rendererDefine,
-  plugins: createRendererPlugins()
+  plugins: [...createRendererPlugins(), viewerPaneAssets()]
 })

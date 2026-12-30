@@ -1,4 +1,6 @@
-import { getCurrentScope, onScopeDispose, shallowRef, unref, watch, type ComputedRef, type Ref } from 'vue'
+import { getCurrentScope, hasInjectionContext, inject, onScopeDispose, shallowReactive, shallowRef, unref, watch, type ComputedRef, type Ref } from 'vue'
+import { protectBackendWork } from '../core/backendRestart'
+import { viewerDiagnostic } from '../../../services/viewerDiagnostic'
 import type {
   AnnotationOverlay,
   CornerInfo,
@@ -8,7 +10,10 @@ import type {
 import { applyViewportCornerInfoPreference } from '../../ui/viewportCornerInfo'
 import type { WorkspaceExportCopy } from '../../ui/uiMessages'
 import { useUiPreferences } from '../../ui/useUiPreferences'
-import { isMprLikeViewType } from '../views/viewerViewportTargets'
+import { isMprLikeViewType, resolveViewIdForTabViewport } from '../views/viewerViewportTargets'
+import { MPR_SLAB_READING } from '../views/mprSlabReading'
+import { FUSION_READING } from '../views/fusionReading'
+import { isFourDReadoutLocked } from '../views/fourDPhaseState'
 import { buildExportFileStem, getViewerExportFileExtension, prepareCurrentView, type ViewerExportFormat, type ViewerExportOverlays } from './viewExport'
 import { useWorkspaceExportUi } from './useWorkspaceExportUi'
 
@@ -46,9 +51,12 @@ export interface WorkspaceViewExportOptions {
 }
 
 export function useWorkspaceViewExport(options: WorkspaceViewExportOptions) {
+  const slabReadings = hasInjectionContext() ? inject(MPR_SLAB_READING, null) : null
+  const fusionReadings = hasInjectionContext() ? inject(FUSION_READING, null) : null
   const { exportPreference } = useUiPreferences()
   const exportUi = useWorkspaceExportUi(options.workspaceExportCopy, options.exportNameInputRef)
-  const pending = new Set<AbortController>()
+  const pending = shallowReactive(new Set<AbortController>())
+  if (hasInjectionContext()) protectBackendWork(() => pending.size > 0)
   let naming: AbortController | undefined
   const pngPreview = shallowRef<Blob | null>(null)
   let review: { request: AbortController; defaultName: boolean; accept?: () => void } | undefined
@@ -109,6 +117,10 @@ export function useWorkspaceViewExport(options: WorkspaceViewExportOptions) {
 
   async function handleExportCurrentView(format: ViewerExportFormat, viewportKeyOverride?: string, preview = false): Promise<void> {
     if (disposed) return
+    if (isFourDReadoutLocked(options.activeTab.value)) {
+      exportUi.showExportFailureNotice(new Error('Pause playback and wait for the requested phase before exporting.'))
+      return
+    }
     // Unanswered prompts are replaceable. Accepted saves finish independently.
     cancelPngPreview()
     if (naming) cancelExportNameDialog()
@@ -134,6 +146,16 @@ export function useWorkspaceViewExport(options: WorkspaceViewExportOptions) {
         isLayoutViewType(activeTab.viewType) ||
         isPetCtFusionViewType(activeTab.viewType)
       const exportViewportKey = viewportKeyOverride ?? (shouldUseActiveViewport ? options.activeViewportKey.value : 'single')
+      // CSV can be prepared without ever consulting the presented canvas.
+      const viewId = resolveViewIdForTabViewport(activeTab, exportViewportKey)
+      if (fusionReadings?.pending(viewId)) {
+        exportUi.showExportFailureNotice(new Error('export-frame-unavailable'))
+        return
+      }
+      if (slabReadings?.pending(viewId) != null) {
+        exportUi.showExportFailureNotice(new Error('Wait for the requested slice before exporting.'))
+        return
+      }
       const preference = { ...exportPreference.value }
       const exportFileNameStem = format === 'measurement-csv' ? 'slice-measurements' : buildExportFileStem(activeTab, exportViewportKey)
       fileName = `${exportFileNameStem}.${extension}`
@@ -204,7 +226,7 @@ export function useWorkspaceViewExport(options: WorkspaceViewExportOptions) {
       if (!signal.aborted && latest === request) exportUi.showExportNotice(result, format)
     } catch (error) {
       if (signal.aborted) return
-      console.error('Failed to export current view.', error)
+      console.error(viewerDiagnostic('Failed to export current view.', error))
       if (latest === request) {
         if (naming === request) cancelExportNameDialog()
         exportUi.showExportFailureNotice(error)

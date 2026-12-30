@@ -162,7 +162,7 @@ function createRampQa(tab: Ref<ViewerTabItem | null>, tabs: () => ViewerTabItem[
     return refs.sort((a,b)=>a.slice-b.slice)
   }
   watch([()=>target.value?.key,dragging],()=>{contextRevision++},{flush:'sync'})
-  function prepareRestore() {
+  function prepareRestore(confirmImport?:(legacy:boolean, replacing:boolean)=>boolean) {
     const t=target.value, context=++contextRevision, previous=viewFrames.value
     const check=()=>{
       const active=viewFrames.value
@@ -175,11 +175,13 @@ function createRampQa(tab: Ref<ViewerTabItem | null>, tabs: () => ViewerTabItem[
       if(file.size>MAX_RAMP_BYTES) throw new RampFileError('size')
       const book=readRampDocument(await file.text())
       const restored=new Map<string,Frame>()
+      let legacy=false
       for(const page of book.frames) {
         check()
         const source=await postApi('IdentifyQaRampApiV1ViewQaRampSourcePost',{viewId:t!.viewId,index:page.index})
         if(source.sourceSlice.seriesId!==t!.sourceSlice.seriesId || !matchesRampSource(page,source))
           throw new RampFileError('mismatch')
+        if (source.fingerprint!==page.fingerprint) legacy=true
         const sourceSlice=source.sourceSlice
         const key=JSON.stringify([t!.viewId,sourceSlice.seriesId,page.index,sourceSlice.sopInstanceUid])
         restored.set(key,{selected:page.selected,entries:page.entries.map(r=>{
@@ -190,6 +192,13 @@ function createRampQa(tab: Ref<ViewerTabItem | null>, tabs: () => ViewerTabItem[
         })})
       }
       check()
+      // Ask once, after all pages match. Keep the current records on cancel.
+      const replacing=previous.length>0
+      if(legacy && !confirmImport) throw new RampFileError('mismatch')
+      if(confirmImport && (legacy || replacing)) {
+        if(!confirmImport(legacy, replacing)) return
+        check()
+      }
       for(const [key] of previous) frames.delete(key)
       for(const [key,f] of restored) {
         for(const e of f.entries) sequence=Math.max(sequence,e.id)

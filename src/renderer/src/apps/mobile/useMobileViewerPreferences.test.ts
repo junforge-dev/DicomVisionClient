@@ -30,6 +30,28 @@ beforeEach(() => {
 })
 
 describe('useMobileViewerPreferences', () => {
+  it('shows a failed mobile-only edit and retries the most recent settings', async () => {
+    const prefs = (await loadPreferencesModule()).useMobileViewerPreferences()
+    const save = vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => { throw new Error('Quota') })
+    prefs.setGestureSensitivity('low')
+    prefs.setGestureSensitivity('high')
+    expect(prefs.mobileStorageIssue.value).toBe('write')
+    expect(prefs.gestureSensitivity.value).toBe('high')
+    save.mockRestore()
+    prefs.retryMobileSave()
+    expect(prefs.mobileStorageIssue.value).toBeNull()
+    expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY)!)).toMatchObject({ gestureSensitivity: 'high' })
+  })
+
+  it.each(['null', '[]', '{truncated'])('preserves a mobile preference file after a read error (%s)', async raw => {
+    window.localStorage.setItem(STORAGE_KEY, raw)
+    const prefs = (await loadPreferencesModule()).useMobileViewerPreferences()
+    prefs.setOrientationLock('portrait')
+    prefs.retryMobileSave()
+    expect(prefs.mobileStorageIssue.value).toBe('read')
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBe(raw)
+  })
+
   it('normalizes legacy mobile preference storage with new defaults', async () => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ mprDefaultViewport: 'mpr-cor' }))
 

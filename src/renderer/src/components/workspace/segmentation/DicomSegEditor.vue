@@ -2,9 +2,11 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { VDialog } from 'vuetify/components'
 import { segProblemMessage } from './dicomSegMessages'
+import { protectBackendWork } from '../../../composables/workspace/core/backendRestart'
 import { isAxiosError } from 'axios'
 import DicomSegCanvas from './DicomSegCanvas.vue'
 import { InvalidSegExportError, openSegSource, type SegInfo, type SegSlice } from '../../../services/dicomSeg'
+
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import { captureExportDirectory, saveBinaryFile } from '../../../platform/exporting'
 import type { SegEdit } from '../../../composables/segmentation/dicomSegEdits'
@@ -28,6 +30,7 @@ const lastStroke = computed(() => history.value[cursor.value - 1] ?? null)
 const dirty = computed(() => lastStroke.value !== savedStroke.value)
 const edits = computed(() => history.value.slice(0, cursor.value).flat())
 const readOnly = computed(() => saving.value || drawing.value || loading.value)
+protectBackendWork(() => dirty.value || readOnly.value)
 let documentRead: AbortController | null = null, sliceRead: AbortController | null = null
 const lifetime = new AbortController()
 

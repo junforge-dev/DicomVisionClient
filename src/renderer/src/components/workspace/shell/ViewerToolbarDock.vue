@@ -9,6 +9,7 @@ import DockInfoPopover from './DockInfoPopover.vue'
 
 const props = defineProps<{
   activeTab: ViewerTabItem
+  activeViewportKey?: string
   activeTools: StackTool[]
   areToolbarActionsDisabled: boolean
   isPlaying: boolean
@@ -179,6 +180,7 @@ function supportsPlayback(viewType: ViewerTabItem['viewType']): boolean {
 }
 
 function isToolDisabled(tool: StackTool): boolean {
+  if (tool.disabled) return true
   return props.areToolbarActionsDisabled && !(tool.key === 'play' && supportsPlayback(props.activeTab.viewType) && (props.isPlaying || props.isPlaybackPaused))
 }
 
@@ -318,7 +320,10 @@ watch(
     data-tool-menu-root
     @keydown.esc="isCompact && closeCompactDock()"
   >
-    <div class="viewer-toolbar-dock__body">
+    <div
+      class="viewer-toolbar-dock__body"
+      :class="{ 'viewer-toolbar-dock__body--with-status': $slots.status && !isDockCollapsed }"
+    >
       <div v-if="isCompact && compactOpen" class="viewer-toolbar-dock__overlay-header">
         <button type="button" class="viewer-toolbar-dock__collapse-button" data-testid="dock-overlay-close" :title="isZh ? '收起工具' : 'Collapse tools'" :aria-label="isZh ? '收起工具' : 'Collapse tools'" @click="closeCompactDock">
           <AppIcon name="chevron-right" :size="17" />
@@ -418,9 +423,13 @@ watch(
               </div>
             </div>
 
-            <div class="viewer-toolbar-dock__tool-panel-body">
+            <div
+              class="viewer-toolbar-dock__tool-panel-body"
+              :class="{ 'viewer-toolbar-dock__tool-panel-body--measure': activePanelTool.key === 'measure' }"
+            >
               <ViewerToolbarDockPanelContent
                 :active-tab="activeTab"
+                :active-viewport-key="activeViewportKey"
                 :is-playing="isPlaying"
                 :is-playback-paused="isPlaybackPaused"
                 :menu-icon-size="menuIconSize"
@@ -569,12 +578,16 @@ watch(
   flex-direction: column;
 }
 
+.viewer-toolbar-dock__body--with-status {
+  container: dock-with-status / size;
+}
+
 .viewer-toolbar-dock__tools-region {
   display: flex;
   flex: 0 0 auto;
   min-height: 0;
   max-height: min(360px, 52vh);
-  align-items: flex-start;
+  align-items: stretch;
   gap: 8px;
   border-bottom: 1px solid color-mix(in srgb, var(--theme-border-soft) 76%, transparent);
   overflow: hidden;
@@ -628,6 +641,7 @@ watch(
 
 .viewer-toolbar-dock__tool-group {
   display: grid;
+  flex-shrink: 0;
   width: var(--viewer-tool-button-size);
   justify-self: center;
   grid-template-columns: minmax(0, 1fr);
@@ -702,6 +716,28 @@ watch(
 
   .viewer-toolbar-dock__tools-region {
     padding: 3px;
+  }
+}
+
+/* Leave the panel room for its heading and the first controls, even when
+   a long phase list is loaded. Opening a tool must not shift the phase row. */
+.viewer-toolbar-dock__body--with-status .viewer-toolbar-dock__tools-region {
+  max-height: min(360px, 33%);
+}
+
+.viewer-toolbar-dock__body--with-status .viewer-toolbar-dock__tools {
+  align-self: stretch;
+}
+
+.viewer-toolbar-dock__body--with-status .viewer-toolbar-dock__panel {
+  min-height: min(246px, 42%);
+  flex-basis: 0;
+}
+
+@container dock-with-status (max-height: 750px) {
+  .viewer-toolbar-dock__tools-region {
+    --viewer-tool-button-size: 40px;
+    padding: 4px;
   }
 }
 
@@ -888,6 +924,10 @@ watch(
   overflow: auto;
 }
 
+.viewer-toolbar-dock__tool-panel-body--measure {
+  container: dock-measure / size;
+}
+
 .viewer-toolbar-dock__tool-panel-body > .viewer-toolbar-dock-panel-content {
   flex: 0 0 auto;
   overflow: visible;
@@ -925,12 +965,18 @@ watch(
 }
 
 .viewer-toolbar-dock__status {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   max-height: min(300px, 40vh);
   min-height: 0;
   overflow: auto;
   border-bottom: 1px solid color-mix(in srgb, var(--theme-border-soft) 76%, transparent);
   padding: 8px;
+}
+
+@container dock-with-status (max-height: 680px) {
+  .viewer-toolbar-dock__status {
+    padding: 5px;
+  }
 }
 
 .viewer-toolbar-dock__active-tool-panel {

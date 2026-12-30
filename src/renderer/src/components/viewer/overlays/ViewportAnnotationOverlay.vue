@@ -193,7 +193,7 @@ watch(
     :class="props.focusState === 'focus' ? 'z-[11] opacity-100' : props.focusState === 'context' ? 'z-[5] opacity-[0.5]' : 'z-[4] opacity-100'"
   >
     <svg class="absolute inset-0" aria-hidden="true" width="100%" height="100%" preserveAspectRatio="none">
-      <template v-for="annotation in renderedAnnotations" :key="annotation.annotationId">
+      <g data-annotation-arrow v-for="annotation in renderedAnnotations" :key="annotation.annotationId">
         <line
           v-if="annotation.screenPoints.length >= 2"
           :x1="annotation.screenPoints[0].x"
@@ -221,9 +221,9 @@ watch(
             stroke-width="1.5"
           />
         </template>
-      </template>
+      </g>
 
-      <template v-if="renderedDraftAnnotation">
+      <g v-if="renderedDraftAnnotation" data-annotation-arrow>
         <line
           v-if="renderedDraftAnnotation.screenPoints.length >= 2"
           :x1="renderedDraftAnnotation.screenPoints[0].x"
@@ -240,13 +240,14 @@ watch(
           :points="renderedDraftAnnotation.arrowHead"
           :fill="renderedDraftAnnotation.color"
         />
-      </template>
+      </g>
     </svg>
 
     <div
       v-for="annotation in renderedEditableAnnotations"
       :key="`${annotation.annotationId}-label`"
       v-show="annotation.labelStyle && (props.selectedAnnotationId === annotation.annotationId || annotation.text.trim())"
+      data-annotation-label
       class="absolute z-[5] max-w-[240px]"
       :class="props.selectedAnnotationId === annotation.annotationId ? 'z-[13]' : ''"
       :style="(props.selectedAnnotationId === annotation.annotationId ? annotation.editorStyle : annotation.labelStyle) ?? undefined"

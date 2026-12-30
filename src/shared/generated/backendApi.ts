@@ -17,6 +17,7 @@ export interface AnnotationOverlayPayload {
 export interface Body_upload_dicom_files_api_v1_dicom_upload_post {
   files: string[]
   relativePaths?: string[] | null
+  retainedSeriesIds?: string | null
 }
 
 export interface CornerInfoPayload {
@@ -134,6 +135,7 @@ export interface DicomCompatibilityResponse {
 
 export interface DicomDeidentifyRequest {
   seriesId: string
+  expectedDataVersion?: string
   fieldKeys?: ('patientIdentity' | 'patientDemographics' | 'datesAndTimes' | 'accessionInstitution' | 'physiciansOperators' | 'descriptions' | 'deviceInfo' | 'privateTags' | 'uids')[]
   replacementPrefix?: string
 }
@@ -150,6 +152,7 @@ export interface DicomTagItem {
 
 export interface DicomTagModifyJobStatusResponse {
   jobId: string
+  dataVersion?: string
   status: 'pending' | 'running' | 'succeeded' | 'failed'
   statusUrl: string
   artifactUrl?: string | null
@@ -168,6 +171,7 @@ export interface DicomTagModifyJobStatusResponse {
 
 export interface DicomTagModifyRequest {
   seriesId: string
+  expectedDataVersion?: string
   index?: number
   tagPath: string[]
   value: string
@@ -176,11 +180,13 @@ export interface DicomTagModifyRequest {
 
 export interface DicomTagsRequest {
   seriesId: string
+  expectedDataVersion?: string
   index?: number
 }
 
 export interface DicomTagsResponse {
   seriesId: string
+  dataVersion?: string
   index: number
   total: number
   instanceNumber?: number | null
@@ -199,6 +205,18 @@ export interface EditTargetRequest {
   mask_ids?: null
   source_key: SourceKeyResponse
   idempotency_key: string
+}
+
+export interface ExpectedFusionPetDisplay {
+  petUnit: string
+  petWindowMin: number
+  petWindowMax: number
+}
+
+export interface ExpectedFusionRegistration {
+  translateRowMm: number
+  translateColMm: number
+  rotationDegrees: number
 }
 
 export interface ExportMeasurementQuantity {
@@ -243,6 +261,7 @@ export interface FourDPlaybackPhaseEvent {
 
 export interface FourDPlaybackStartRequest {
   tabKey: string
+  sourceSeriesId?: string | null
   phaseIndex: number
   phaseCount: number
   fps: number
@@ -251,6 +270,7 @@ export interface FourDPlaybackStartRequest {
 export interface FourDPlaybackStateEvent {
   tabKey: string
   isPlaying: boolean
+  code?: 'phase-source-conflict' | null
   fps?: number | null
   phaseIndex?: number | null
 }
@@ -287,6 +307,11 @@ export interface FusionCompositeLayerInfo {
 }
 
 export interface FusionInfo {
+  supportsLocalRegistrationDisplay?: boolean
+  supportsRegistrationGeometryCheck?: boolean
+  supportsRegistrationDisplayCheck?: boolean
+  supportsRegistrationCheck?: boolean
+  supportsRegistrationSaveCheck?: boolean
   paneRole: string
   ctSeriesId: string
   petSeriesId: string
@@ -318,12 +343,18 @@ export interface FusionProjectionInfo {
 }
 
 export interface FusionRegistrationArtifactExportRequest {
+  expectedPetDisplay?: ExpectedFusionPetDisplay
+  displayedPetSettings?: ExpectedFusionPetDisplay
+  expectedRegistration?: ExpectedFusionRegistration
   viewId: string
   mode: 'newDicom' | 'br'
   seriesDescription?: string | null
 }
 
 export interface FusionRegistrationExportRequest {
+  expectedPetDisplay?: ExpectedFusionPetDisplay
+  displayedPetSettings?: ExpectedFusionPetDisplay
+  expectedRegistration?: ExpectedFusionRegistration
   viewId: string
   mode: 'newDicom' | 'br'
   seriesDescription?: string | null
@@ -361,6 +392,8 @@ export interface LoadFolderResponse {
   changedSeriesIds?: string[]
   removedSeriesIds?: string[]
   retiredMaskSeriesIds?: string[]
+  registrationRevision?: string | null
+  registrationRecovery?: RegistrationRecovery | null
 }
 
 export interface LoadSampleResponse {
@@ -369,6 +402,8 @@ export interface LoadSampleResponse {
   changedSeriesIds?: string[]
   removedSeriesIds?: string[]
   retiredMaskSeriesIds?: string[]
+  registrationRevision?: string | null
+  registrationRecovery?: RegistrationRecovery | null
   samplePath: string
 }
 
@@ -655,6 +690,37 @@ export interface MprIntensityContext {
   warnings?: string[]
 }
 
+export interface MprLocatorColor {
+  id: string
+  kind: 'box' | 'sphere'
+  color: string
+}
+
+export interface MprLocatorRequest {
+  viewId: string
+  mprViewId: string
+  frameId: string
+  dataVersion: string
+  volumeClipToken: string
+  expectedMprRevision: number
+  clientRevision: number
+  palette?: MprLocatorColor[] | null
+  opacity?: number | null
+}
+
+export interface MprLocatorResponse {
+  viewId: string
+  mprViewId: string
+  frameId: string
+  dataVersion: string
+  volumeClipToken: string
+  expectedMprRevision: number
+  clientRevision: number
+  palette?: MprLocatorColor[] | null
+  opacity?: number | null
+  png: string
+}
+
 export interface MprMipConfig {
   enabled?: boolean
   algorithm?: 'maximum' | 'minimum' | 'average' | 'sum'
@@ -685,6 +751,8 @@ export interface MprPlaneInfo {
 
 export interface MprSegmentationConfig {
   enabled?: boolean
+  supportsDataVersionCheck?: boolean
+  supportsUpperThreshold?: boolean
   clientRevision?: number
   selectedRegionId?: string | null
   selectedVoi?: boolean
@@ -759,6 +827,7 @@ export interface MprThresholdRegion {
   label?: string
   thresholdValue?: number | null
   thresholdHu?: number | null
+  upperThreshold?: number
   thresholdMode?: string
   thresholdPercentMax?: number | null
   thresholdPercentile?: number
@@ -794,6 +863,7 @@ export interface MprThresholdRegionStats {
   sampleCount?: number
   effectiveThresholdHu?: number | null
   effectiveThresholdValue?: number | null
+  effectiveUpperThreshold?: number
   intensityContext?: MprIntensityContext
   uptakePeak?: number | null
   uptakePeakReason?: string | null
@@ -860,6 +930,7 @@ export interface MtfPlane {
   height: number
   spacingXyMm?: [number, number] | null
   matrix: [number, number, number, number, number, number]
+  pixelOrigin?: 'edge' | null
 }
 
 export interface MtfQualityWarningPayload {
@@ -1083,6 +1154,10 @@ export interface PacsDimseSeriesDownloadJobStatusResponse {
   changedSeriesIds?: string[]
   removedSeriesIds?: string[]
   retiredMaskSeriesIds?: string[]
+  registrationRevision?: string | null
+  registrationRecovery?: RegistrationRecovery | null
+  studyInstanceUid?: string | null
+  seriesInstanceUid?: string | null
   jobId: string
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
   statusUrl: string
@@ -1096,12 +1171,21 @@ export interface PacsDimseSeriesDownloadJobStatusResponse {
 }
 
 export interface PacsDimseSeriesDownloadRequest {
-  profile: PacsDimseProfile
+  patientId?: string | null
+  patientName?: string | null
+  patientIdIssuer?: string | null
+  patientIdScope?: Record<string, string[]> | null
   studyInstanceUid: string
   seriesInstanceUid: string
+  expectedInstanceCount?: number | null
+  profile: PacsDimseProfile
 }
 
 export interface PacsDimseSeriesQueryRequest {
+  patientId?: string | null
+  patientName?: string | null
+  patientIdIssuer?: string | null
+  patientIdScope?: Record<string, string[]> | null
   profile: PacsDimseProfile
   studyInstanceUid: string
   seriesInstanceUid?: string | null
@@ -1131,6 +1215,10 @@ export interface PacsDimseTestRequest {
 }
 
 export interface PacsQidoSeriesQueryRequest {
+  patientId?: string | null
+  patientName?: string | null
+  patientIdIssuer?: string | null
+  patientIdScope?: Record<string, string[]> | null
   profile: PacsDicomwebProfile
   studyInstanceUid: string
   seriesInstanceUid?: string | null
@@ -1164,6 +1252,10 @@ export interface PacsQidoStudyQueryResponse {
 }
 
 export interface PacsSeriesItem {
+  patientId?: string | null
+  patientName?: string | null
+  patientIdIssuer?: string | null
+  patientIdScope?: Record<string, string[]> | null
   studyInstanceUid: string
   seriesInstanceUid: string
   seriesNumber?: string | null
@@ -1175,9 +1267,14 @@ export interface PacsSeriesItem {
 }
 
 export interface PacsSeriesPreviewRequest {
-  profile: PacsDicomwebProfile
+  patientId?: string | null
+  patientName?: string | null
+  patientIdIssuer?: string | null
+  patientIdScope?: Record<string, string[]> | null
   studyInstanceUid: string
   seriesInstanceUid: string
+  expectedInstanceCount?: number | null
+  profile: PacsDicomwebProfile
   thumbnail?: boolean
 }
 
@@ -1198,9 +1295,11 @@ export interface PacsSeriesPreviewResponse {
 }
 
 export interface PacsStudyItem {
-  studyInstanceUid: string
-  patientName?: string | null
   patientId?: string | null
+  patientName?: string | null
+  patientIdIssuer?: string | null
+  patientIdScope?: Record<string, string[]> | null
+  studyInstanceUid: string
   studyDate?: string | null
   studyTime?: string | null
   accessionNumber?: string | null
@@ -1217,6 +1316,10 @@ export interface PacsWadoSeriesDownloadJobStatusResponse {
   changedSeriesIds?: string[]
   removedSeriesIds?: string[]
   retiredMaskSeriesIds?: string[]
+  registrationRevision?: string | null
+  registrationRecovery?: RegistrationRecovery | null
+  studyInstanceUid?: string | null
+  seriesInstanceUid?: string | null
   jobId: string
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
   statusUrl: string
@@ -1230,13 +1333,19 @@ export interface PacsWadoSeriesDownloadJobStatusResponse {
 }
 
 export interface PacsWadoSeriesDownloadRequest {
-  profile: PacsDicomwebProfile
+  patientId?: string | null
+  patientName?: string | null
+  patientIdIssuer?: string | null
+  patientIdScope?: Record<string, string[]> | null
   studyInstanceUid: string
   seriesInstanceUid: string
+  expectedInstanceCount?: number | null
+  profile: PacsDicomwebProfile
 }
 
 export interface PetInfo {
   seriesId: string
+  supportsPetWindowCheck?: boolean | null
   sourceUnit?: string
   sourceUnitLabel?: string
   petUnit?: string
@@ -1265,6 +1374,11 @@ export interface PetInfo {
   fusionOverlayPseudocolorPreset?: string | null
   tracerName?: string | null
   isFdg?: boolean
+}
+
+export interface PetSamplingBounds {
+  pixelToVoxel: [[number, number, number], [number, number, number], [number, number, number]]
+  shape: [number, number, number]
 }
 
 export interface PetUnitAvailability {
@@ -1481,6 +1595,7 @@ export interface RampReferenceRequest {
 export interface RampReferenceResponse {
   sourceSlice: QaStackSliceIdentity
   fingerprint: string | null
+  legacyFingerprint?: string | null
   width: number
   height: number
   spacingXyMm: [number, number]
@@ -1529,9 +1644,15 @@ export interface RampSourceRequest {
 export interface RampSourceResponse {
   sourceSlice: QaStackSliceIdentity
   fingerprint: string | null
+  legacyFingerprint?: string | null
   width: number
   height: number
   spacingXyMm: [number, number]
+}
+
+export interface RegistrationRecovery {
+  activeSeriesIds: string[]
+  seriesList: SeriesSummary[]
 }
 
 export interface RenalLesionSummary {
@@ -1596,9 +1717,11 @@ export interface SegSlice {
 
 export interface SeriesSummary {
   seriesId: string
+  dataVersion?: string
   seriesInstanceUid?: string | null
   studyInstanceUid?: string | null
   patientId?: string | null
+  patientGroupId?: string | null
   patientName?: string | null
   studyDate?: string | null
   studyDescription?: string | null
@@ -1647,6 +1770,20 @@ export interface SliceGeometry {
   patientToPixel?: [[number, number, number, number], [number, number, number, number], [number, number, number, number], [number, number, number, number]] | null
   spacing?: [number, number] | null
   frameOfReferenceUid?: string | null
+}
+
+export interface SliceIdentityRequest {
+  seriesId: string
+  expectedDataVersion: string
+  index: number
+}
+
+export interface SliceIdentityResponse {
+  seriesId: string
+  dataVersion: string
+  index: number
+  total: number
+  sopInstanceUid: string
 }
 
 export interface SliceInfo {
@@ -1803,6 +1940,7 @@ export interface ViewExportRequest {
   pngGuides?: PngGuides | null
   pngLongEdge?: number | null
   exportFrameToken?: string
+  expectedFrameId?: string
   viewId: string
   exportFormat: 'png' | 'dicom' | 'dicom-sr' | 'dicom-gsps'
   clientSnapshot?: NumericViewExportSnapshot | null
@@ -1835,6 +1973,10 @@ export interface ViewHoverResponse {
 }
 
 export interface ViewImageResponse {
+  volumeClipToken?: string
+  canvasSize?: ViewSize
+  supportsSourceGeometryExport?: boolean
+  supportsFrameCheck?: boolean
   exportFrameToken?: string | null
   mtfPlane?: MtfPlane | null
   slice_info: SliceInfo
@@ -1843,6 +1985,10 @@ export interface ViewImageResponse {
   viewId: string
   frameId?: string | null
   dataVersion?: string | null
+  supportsWindowCheck?: boolean
+  windowUnit?: 'HU'
+  windowDomain?: string
+  sourceDataVersions?: Record<string, string>
   mpr_crosshair?: MprCrosshairInfo | null
   mprCursor?: MprCursorInfo | null
   mprFrame?: MprFrameInfo | null
@@ -1859,6 +2005,7 @@ export interface ViewImageResponse {
   color?: ViewColorInfo | null
   petInfo?: PetInfo | null
   fusionInfo?: FusionInfo | null
+  petSamplingBounds?: PetSamplingBounds | null
   fusionComposite?: FusionCompositeInfo | null
   fusionProjection?: FusionProjectionInfo | null
   mprMipConfig?: MprMipConfig | null
@@ -1866,6 +2013,7 @@ export interface ViewImageResponse {
   mprSegmentationOverlay?: MprSegmentationOverlay | null
   mprCrosshairMode?: 'orthogonal' | 'double-oblique'
   volumePreset?: string | null
+  volumeValueUnit?: 'HU'
   volumeConfig?: VolumeRenderConfig | null
   render3dMode?: 'volume' | 'surface' | null
   surfaceConfig?: SurfaceRenderConfig | null
@@ -1873,6 +2021,7 @@ export interface ViewImageResponse {
 }
 
 export interface ViewMtfAnalyzeRequest {
+  expectedFrameId?: string
   checkStability?: boolean
   analysisMethod?: 'legacy' | 'direct_fft' | 'tukey_fft' | 'gaussian'
   sourceRegion?: MtfSourceRegion | null
@@ -1883,6 +2032,7 @@ export interface ViewMtfAnalyzeRequest {
 }
 
 export interface ViewMtfAnalyzeResponse {
+  frameId?: string
   analysisMethod?: 'legacy' | 'direct_fft' | 'tukey_fft' | 'gaussian'
   actualMethod?: 'legacy' | 'direct_fft' | 'tukey_fft' | 'gaussian' | null
   viewId: string
@@ -1897,6 +2047,13 @@ export interface ViewMtfAnalyzeResponse {
 }
 
 export interface ViewOperationRequest {
+  volumeClipToken?: string
+  expectedRegistration?: ExpectedFusionRegistration
+  expectedWindowDomain?: string
+  expectedPetUnit?: string
+  expectedDataVersion?: string
+  expectedSegmentationDataVersion?: string
+  expectedFrameId?: string
   freeformMode?: 'polygon' | 'smooth' | null
   viewId: string
   opType: 'scroll' | 'crosshair' | 'pan' | 'zoom' | 'window' | 'pseudocolor' | 'transform2d' | 'rotate3d' | 'reset' | 'volumePreset' | 'volumeConfig' | 'render3dMode' | 'surfaceConfig' | 'volumeRenderOptions' | 'volumeClip' | 'mprMipConfig' | 'mprSegmentation' | 'mprOblique' | 'mprCrosshairMode' | 'mprStateSync' | 'measurement' | 'annotation' | 'fusionRegistration' | 'fusionConfig' | 'petConfig'
@@ -1966,7 +2123,7 @@ export interface ViewOperationRequest {
   volumeConfig?: VolumeRenderConfig | null
   render3dMode?: 'volume' | 'surface' | null
   surfaceConfig?: SurfaceRenderConfig | null
-  volumeRenderOptions?: VolumeRenderOptions | null
+  volumeRenderOptions?: VolumeRenderOptionsInput | null
   removeBed?: boolean | null
 }
 
@@ -1992,6 +2149,7 @@ export interface ViewQaWaterAnalyzeResponse {
 }
 
 export interface ViewSetSizeRequest {
+  preserveRelativeZoom?: boolean
   opType: 'setSize'
   size: ViewSize
   viewId: string
@@ -2003,11 +2161,19 @@ export interface ViewSize {
   height: number
 }
 
+export interface ViewSizeAcceptedResponse {
+  success?: boolean
+  message: string
+  viewId: string
+  supportsConditionalBind?: boolean
+}
+
 export interface ViewTransformPayload {
   rotationDegrees?: number
   horFlip?: boolean
   verFlip?: boolean
   zoom?: number
+  fitZoom?: number | null
   offsetX?: number
   offsetY?: number
 }
@@ -2072,6 +2238,12 @@ export interface VolumeRenderConfig {
 export interface VolumeRenderOptions {
   removeBed?: boolean
   clip?: VolumeClipState | null
+  supportsRemoveBed?: boolean
+}
+
+export interface VolumeRenderOptionsInput {
+  removeBed?: boolean
+  clip?: VolumeClipState | null
 }
 
 export interface VolumeRequest {
@@ -2118,6 +2290,7 @@ export interface ApiOperations {
   ExportSegApiV1DicomSegSeriesIdExportPost: { method: 'POST'; path: '/api/v1/dicom/seg/{seriesId}/export'; request: SegExport; response: Uint8Array }
   OpenSegApiV1DicomSegSeriesIdOpenGet: { method: 'GET'; path: '/api/v1/dicom/seg/{seriesId}/open'; request: never; response: SegDocument }
   SliceSegApiV1DicomSegSeriesIdSliceGet: { method: 'GET'; path: '/api/v1/dicom/seg/{seriesId}/slice'; request: never; response: SegSlice }
+  GetSliceIdentityApiV1DicomSliceIdentityPost: { method: 'POST'; path: '/api/v1/dicom/slice-identity'; request: SliceIdentityRequest; response: SliceIdentityResponse }
   GetDicomTagsApiV1DicomTagsPost: { method: 'POST'; path: '/api/v1/dicom/tags'; request: DicomTagsRequest; response: DicomTagsResponse }
   GetSeriesThumbnailApiV1DicomThumbnailGet: { method: 'GET'; path: '/api/v1/dicom/thumbnail'; request: never; response: unknown }
   UploadDicomFilesApiV1DicomUploadPost: { method: 'POST'; path: '/api/v1/dicom/upload'; request: never; response: LoadFolderResponse }
@@ -2158,12 +2331,13 @@ export interface ApiOperations {
   ExportViewApiV1ViewExportPost: { method: 'POST'; path: '/api/v1/view/export'; request: ViewExportRequest; response: unknown }
   ExportFusionRegistrationApiV1ViewFusionRegistrationExportPost: { method: 'POST'; path: '/api/v1/view/fusion/registration/export'; request: FusionRegistrationExportRequest; response: FusionRegistrationExportResponse }
   ExportFusionRegistrationArtifactApiV1ViewFusionRegistrationExportArtifactPost: { method: 'POST'; path: '/api/v1/view/fusion/registration/export/artifact'; request: FusionRegistrationArtifactExportRequest; response: unknown }
+  ProjectMprLocatorApiV1ViewMprLocatorPost: { method: 'POST'; path: '/api/v1/view/mpr/locator'; request: MprLocatorRequest; response: MprLocatorResponse }
   AnalyzeMtfApiV1ViewMtfAnalyzePost: { method: 'POST'; path: '/api/v1/view/mtf/analyze'; request: ViewMtfAnalyzeRequest; response: ViewMtfAnalyzeResponse }
   AnalyzeQaRampApiV1ViewQaRampAnalyzePost: { method: 'POST'; path: '/api/v1/view/qa/ramp/analyze'; request: RampRequest; response: RampResponse }
   RenderQaRampReferenceApiV1ViewQaRampReferencePost: { method: 'POST'; path: '/api/v1/view/qa/ramp/reference'; request: RampReferenceRequest; response: RampReferenceResponse }
   IdentifyQaRampApiV1ViewQaRampSourcePost: { method: 'POST'; path: '/api/v1/view/qa/ramp/source'; request: RampSourceRequest; response: RampSourceResponse }
   AnalyzeQaWaterApiV1ViewQaWaterAnalyzePost: { method: 'POST'; path: '/api/v1/view/qa/water/analyze'; request: ViewQaWaterAnalyzeRequest; response: ViewQaWaterAnalyzeResponse }
-  SetViewSizeApiV1ViewSetSizePost: { method: 'POST'; path: '/api/v1/view/setSize'; request: ViewSetSizeRequest; response: OperationAcceptedResponse }
+  SetViewSizeApiV1ViewSetSizePost: { method: 'POST'; path: '/api/v1/view/setSize'; request: ViewSetSizeRequest; response: ViewSizeAcceptedResponse }
   GetNumericSliceApiV1ViewSlicePost: { method: 'POST'; path: '/api/v1/view/slice'; request: SliceRequest; response: unknown }
   GetNumericVolumeApiV1ViewVolumePost: { method: 'POST'; path: '/api/v1/view/volume'; request: VolumeRequest; response: unknown }
   FrameIndicesApiV1WorkspaceFrameIndicesPost: { method: 'POST'; path: '/api/v1/workspace/frame-indices'; request: FrameIndicesRequest; response: FrameIndicesResponse }

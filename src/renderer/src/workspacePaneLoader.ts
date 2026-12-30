@@ -3,7 +3,7 @@ import { ref, shallowRef } from 'vue'
 type State = 'idle' | 'loading' | 'failed' | 'exhausted' | 'loaded'
 const styles = () => Array.from(document.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'))
 
-export function createWorkspacePaneLoader<T>(importPane: () => Promise<{ default: T }>) {
+export function createWorkspacePaneLoader<T>(importPane: () => Promise<{ default: T }>, prepare?: () => Promise<void | ((error: unknown) => boolean)>) {
   const component = shallowRef<T | null>(null)
   const state = ref<State>('idle')
   const owned = new Set<HTMLLinkElement>()
@@ -38,6 +38,7 @@ export function createWorkspacePaneLoader<T>(importPane: () => Promise<{ default
         const results = await Promise.allSettled(missing.map(repair))
         if (results.some(result => result.status === 'rejected')) throw new Error('Viewer styles unavailable')
       }
+      const canReimport = prepare ? await prepare() : undefined
       // Vite appends the dependencies of this import synchronously. Don't
       // retry unrelated links that another async pane owns.
       const before = new Set(styles())
@@ -47,7 +48,10 @@ export function createWorkspacePaneLoader<T>(importPane: () => Promise<{ default
         owned.add(link)
         link.addEventListener('error', () => failed.add(link), { once: true })
       }
-      const module = await pending
+      const module = await pending.catch(error => {
+        if (!canReimport?.(error)) throw error
+        return importPane()
+      })
       if ([...owned].some(needsRepair)) throw new Error('Viewer styles unavailable')
       component.value = module.default
       state.value = 'loaded'
@@ -55,5 +59,15 @@ export function createWorkspacePaneLoader<T>(importPane: () => Promise<{ default
       state.value = attempts >= 3 ? 'exhausted' : 'failed'
     }
   }
-  return { component, state, load }
+  // A new, explicit dialog action has its own allowance. Keep any running
+  // download, and never reset the limit merely because a view re-rendered.
+  function openDialog() {
+    if (state.value === 'exhausted' || state.value === 'failed') {
+      attempts = 0
+      state.value = 'idle'
+    }
+    return load()
+  }
+
+  return { component, state, load, openDialog }
 }

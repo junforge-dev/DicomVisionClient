@@ -77,6 +77,34 @@ function createConfig(): MprSegmentationConfig {
 }
 
 describe('mprSegmentationSidecar', () => {
+  it('recognizes the earlier PET percentile spelling without changing the selected CT algorithm', () => {
+    const config = createConfig()
+    config.thresholdRegions = [createRegion({ thresholdMode: 'percentile', thresholdPercentile: 38 })]
+    const file = buildMprSegmentationSidecar({ config })
+    expect(parseMprSegmentationSidecarPayload(file, { pet: true }).thresholdRegions[0]).toMatchObject({
+      thresholdMode: 'percentMax', thresholdPercentMax: 38
+    })
+    expect(parseMprSegmentationSidecarPayload(file, { pet: false }).thresholdRegions[0]).toMatchObject({
+      thresholdMode: 'percentile', thresholdPercentile: 38
+    })
+  })
+
+  it('uses the selected absolute threshold unit without copying labels, warnings or source metadata', () => {
+    const config = createConfig()
+    config.intensityContext = { modality: 'PT', unit: 'SUVbw', valueType: 'SUVbw', label: 'display-only', warnings: ['site-only'] }
+    config.thresholdRegions = [
+      createRegion({ thresholdMode: 'absolute', thresholdValue: 3.625 }),
+      createRegion({ id: 'r2', thresholdMode: 'percentMax', thresholdPercentMax: 40 })
+    ]
+    const file = buildMprSegmentationSidecar({ config })
+    expect(parseMprSegmentationSidecarPayload(file, { pet: true }).source?.intensityUnit).toBe('SUVbw')
+    expect(file.items.thresholdRegions[0]).toMatchObject({ thresholdHu: 3.625, thresholdValue: 3.625 })
+    expect(JSON.stringify(file)).not.toMatch(/display-only|site-only/)
+    expect(buildMprSegmentationSidecar({ config, selectedThresholdRegionIds: ['r2'] }).source).not.toHaveProperty('intensityUnit')
+    delete file.items.thresholdRegions[0].thresholdValue
+    expect(() => parseMprSegmentationSidecarPayload(file, { pet: true })).toThrow()
+  })
+
   it('builds a selected-items sidecar without stats', () => {
     const sidecar = buildMprSegmentationSidecar({
       appVersion: '1.2.3',
@@ -108,6 +136,76 @@ describe('mprSegmentationSidecar', () => {
     expect(sidecar.items.voiSpheres.map((sphere) => sphere.id)).toEqual(['v1'])
     expect(sidecar.items.thresholdRegions[0]).not.toHaveProperty('stats')
     expect(sidecar.items.voiSpheres[0]).not.toHaveProperty('stats')
+  })
+
+  it.each(['percentMax', 'absolute', 'percentile', 'hu'] as const)(
+    'keeps %s settings and volume identity across export, import and merge', (thresholdMode) => {
+      const config = createConfig()
+      const settings = {
+        thresholdMode,
+        thresholdValue: 0.125,
+        thresholdPercentMax: 7.5,
+        thresholdPercentile: 83,
+        componentMode: 'all' as const
+      }
+      const source = { seriesId: 'test', dataVersion: 'volume::' + 'a'.repeat(64), viewType: 'MPR' as const }
+      config.thresholdRegions = [createRegion(settings)]
+      const file = buildMprSegmentationSidecar({ config, source })
+      expect(file.items.thresholdRegions[0]).toMatchObject(settings)
+      const parsed = parseMprSegmentationSidecarText(JSON.stringify(file))
+      expect(parsed.source).toEqual(source)
+      expect(parsed.thresholdRegions[0]).toMatchObject(settings)
+      expect(mergeMprSegmentationSidecarItems(config, parsed).config.thresholdRegions[1]).toMatchObject(settings)
+    }
+  )
+
+  it.each([
+    { componentMode: 'unknown' },
+    { thresholdMode: 'unavailable' },
+    { thresholdMode: 'percentMax' },
+    { thresholdMode: 'percentMax', thresholdPercentMax: null },
+    { thresholdMode: 'percentile', thresholdPercentile: -1 },
+    { thresholdValue: 'wrong' },
+    { box: { ...createRegion().box, centerWorld: [1, 2, null] } },
+    { box: { ...createRegion().box, rowWorld: [0, 0, 0] } },
+    { box: { ...createRegion().box, depthMm: -1 } }
+  ])('rejects invalid region data without silently replacing it with defaults: %j', (patch) => {
+    const file = buildMprSegmentationSidecar({ config: createConfig() })
+    Object.assign(file.items.thresholdRegions[0]!, patch)
+    expect(() => parseMprSegmentationSidecarPayload(file)).toThrow()
+  })
+
+  it.each([{ centerWorld: [1, 2] }, { radiusMm: 0 }, { radiusMm: '4' }, { centerWorld: null }])(
+    'rejects an invalid sphere even if valid threshold regions exist: %j', (patch) => {
+      const file = buildMprSegmentationSidecar({ config: createConfig() })
+      Object.assign(file.items.voiSpheres[0]!, patch)
+      expect(() => parseMprSegmentationSidecarPayload(file)).toThrow()
+    }
+  )
+
+  it.each([
+    { rowWorld: [1, 0, 0] },
+    { rowWorld: [0, 0, 3] },
+    { colWorld: [-1, 0, 0] },
+    { colWorld: [0, 1, 1] },
+    { normalWorld: [1, 0.3, 0] }
+  ])('rejects colliding or skewed directions before importing a box: %j', patch => {
+    const file = buildMprSegmentationSidecar({ config: createConfig() })
+    Object.assign(file.items.thresholdRegions[0].box, patch)
+    expect(() => parseMprSegmentationSidecarPayload(file)).toThrow()
+    const config = createConfig()
+    Object.assign(config.thresholdRegions[0].box, patch)
+    expect(() => buildMprSegmentationSidecar({ config })).toThrow()
+  })
+  it.each([-1, 1])('accepts oblique orthogonal directions in either orientation (%s)', sign => {
+    const file = buildMprSegmentationSidecar({ config: createConfig() })
+    Object.assign(file.items.thresholdRegions[0].box, {
+      rowWorld: [0, 3, 4], colWorld: [0, 4, -3], normalWorld: [sign, 0, 0]
+    })
+    const [result] = parseMprSegmentationSidecarPayload(file).thresholdRegions
+    expect(result.box.rowWorld[1]).toBeCloseTo(0.6)
+    expect(result.box.colWorld[2]).toBeCloseTo(-0.6)
+    expect(result.box.normalWorld[0]).toBe(sign)
   })
 
   it('validates sidecar kind and version', () => {
@@ -219,5 +317,44 @@ describe('mprSegmentationSidecar', () => {
     expect(buildMprSegmentationSidecarFileName(new Date(2026, 5, 16, 9, 8, 7))).toBe(
       'dicomvision-mpr-segmentation-20260616-090807.dvsseg.json'
     )
+  })
+})
+
+describe('two-sided CT thresholds', () => {
+  const version = 'volume::' + 'd'.repeat(64)
+  function bounded() {
+    const config = createConfig()
+    config.supportsUpperThreshold = true
+    config.intensityContext = { modality: 'CT', valueType: 'HU', unit: 'HU', quantitative: true }
+    config.thresholdRegions = [createRegion({ thresholdMode: 'hu', thresholdHu: -30, thresholdValue: -30, upperThreshold: 45.5 })]
+    return buildMprSegmentationSidecar({ config, source: { dataVersion: version } })
+  }
+
+  it('uses a distinct format so older readers cannot silently discard the upper limit', () => {
+    const input = bounded()
+    expect(input.version).toBe(2)
+    expect(input.source).toMatchObject({ dataVersion: version, intensityUnit: 'HU' })
+    const result = parseMprSegmentationSidecarPayload(input)
+    expect(result.thresholdRegions[0]).toMatchObject({ upperThreshold: 45.5, thresholdValue: -30 })
+    expect(result.thresholdRegions[0]).not.toHaveProperty('stats')
+    expect(() => parseMprSegmentationSidecarPayload({ ...input, version: 1 })).toThrow()
+    expect(() => parseMprSegmentationSidecarPayload(input, { pet: true })).toThrow()
+    expect(() => parseMprSegmentationSidecarPayload({ ...input, source: { ...input.source, intensityUnit: 'SUVbw' } })).toThrow()
+    expect(() => parseMprSegmentationSidecarPayload({ ...input, source: { intensityUnit: 'HU' } })).toThrow()
+    expect(() => mergeMprSegmentationSidecarItems(createConfig(), result)).toThrow()
+    const actual = mergeMprSegmentationSidecarItems({
+      ...createConfig(), supportsUpperThreshold: true,
+      intensityContext: { modality: 'CT', unit: 'HU', valueType: 'HU', quantitative: true }
+    }, result)
+    expect(actual.config.thresholdRegions.at(-1)?.upperThreshold).toBe(45.5)
+    expect(buildMprSegmentationSidecar({ config: createConfig() }).version).toBe(1)
+  })
+
+  it('rejects a lost, reversed, forged or non-finite range rather than changing the selection', () => {
+    const file = bounded()
+    for (const upper of [undefined, null, -30, -31, 3072, true, '10', NaN]) {
+      const items = { ...file.items, thresholdRegions: [{ ...file.items.thresholdRegions[0], upperThreshold: upper }] }
+      expect(() => parseMprSegmentationSidecarPayload({ ...file, items })).toThrow()
+    }
   })
 })

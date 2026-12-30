@@ -46,6 +46,47 @@ async function loadPreferences(storedValue?: unknown) {
 }
 
 describe('useUiPreferences', () => {
+  it('keeps invalid legacy windows removable without selecting them or fabricating defaults', async () => {
+    const prefs = await loadPreferences({
+      selectedWindowPresetId: 'negative',
+      customWindowPresets: [
+        { id: 'negative', ww: -10, wl: -2.5, labels: { 'en-US': 'Original' } },
+        { id: 'blank', ww: 450, wl: ' ' },
+        { id: 'junk', ww: '20mm', wl: -10 },
+        { id: 'decimal', ww: '1.25e-1', wl: '-2.5' }
+      ]
+    })
+    expect(prefs.selectedWindowPresetId.value).not.toBe('negative')
+    expect(prefs.customWindowPresets.value).toMatchObject([
+      { id: 'negative', ww: -10, wl: -2.5, labels: { 'en-US': 'Original' } },
+      { id: 'blank', ww: 450, wl: null },
+      { id: 'junk', ww: null, wl: -10 },
+      { id: 'decimal', ww: 0.125, wl: -2.5 }
+    ])
+    prefs.selectedWindowPresetId.value = 'decimal'
+    prefs.setLocale('en-US')
+    await flushPreferences()
+    const restored = await loadPreferences(JSON.parse(localStorage.getItem(STORAGE_KEY)!))
+    expect(restored.selectedWindowPresetId.value).toBe('decimal')
+    expect(restored.customWindowPresets.value[1].wl).toBeNull()
+    restored.removeCustomWindowPreset('negative')
+    expect(restored.customWindowPresets.value.map(p => p.id)).toEqual(['blank', 'junk', 'decimal'])
+  })
+
+  it('never saves or selects an invalid new window', async () => {
+    const prefs = await loadPreferences()
+    const add = (ww: number, wl: number) => prefs.addCustomWindowPreset({ ww, wl, zhName: '', enName: '' })
+    const id = add(0.125, -2.5)
+    for (const [ww, wl] of [[0, 50], [-1, 40], [NaN, 40], [1, Infinity], [Infinity, 0]]) {
+      expect(add(ww, wl)).toBe('')
+    }
+    expect(prefs.selectedWindowPresetId.value).toBe(id)
+    await flushPreferences()
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!)).toMatchObject({
+      customWindowPresets: [{ id, ww: 0.125, wl: -2.5 }]
+    })
+  })
+
   it('enables reveal-after-save only for a literal true and round-trips both choices', async () => {
     for (const value of [undefined, null, false, 'true', 1, {}]) {
       const prefs = await loadPreferences({ exportPreference: { revealPngAfterSave: value } })
@@ -550,6 +591,107 @@ describe('useUiPreferences', () => {
     expect(saved.mprDefaultLayoutKey).toBe('mpr-3d')
   })
 
+  it.each(['basic', 'bearer', 'none'] as const)('migrates %s PACS credentials to the current session only', async authType => {
+    const account = { id: 'one', name: 'Clinic', baseUrl: 'https://pacs.example', authType, username: 'operator' }
+    const prefs = await loadPreferences({ pacsPreference: { profiles: [
+      { ...account, password: 'example-secret', bearerToken: 'example-token' }
+    ] } })
+    expect(prefs.pacsPreference.value.profiles[0]).toMatchObject({
+      ...account, password: authType === 'basic' ? 'example-secret' : '', bearerToken: authType === 'bearer' ? 'example-token' : ''
+    })
+    const stored = window.localStorage.getItem(STORAGE_KEY)!
+    expect(stored).not.toContain('example-secret')
+    expect(stored).not.toContain('example-token')
+    const reloaded = await loadPreferences(JSON.parse(stored))
+    expect(reloaded.pacsPreference.value.profiles[0]).toMatchObject({ ...account, password: '', bearerToken: '' })
+  })
+
+  it('removes embedded legacy URL credentials before exposing settings and warns until cleanup succeeds', async () => {
+    vi.resetModules()
+    const account = { id: 'one', name: 'Clinic', authType: 'basic', username: 'operator'.repeat(20) }
+    const source = {
+      ...account, baseUrl: 'https://operator:private-url@pacs.example', qidoPath: '/qido?private-query',
+      wadoPath: '/https://other:private-password@pacs.example', host: 'operator:private-host@pacs.example'
+    }
+    const save = vi.fn().mockRejectedValueOnce(new Error('private-detail')).mockResolvedValue(undefined)
+    Object.defineProperty(window, 'viewerApi', { configurable: true, value: {
+      loadUiPreferences: async () => ({ pacsPreference: { profiles: [source] } }), saveUiPreferences: save
+    } })
+    try {
+      const prefs = (await import('./useUiPreferences')).useUiPreferences()
+      await flushPreferences()
+      const profile = prefs.pacsPreference.value.profiles[0]
+      expect(JSON.stringify(profile)).not.toContain('private-')
+      expect(profile).toMatchObject({ ...account, enabled: false, baseUrl: '', qidoPath: '', wadoPath: '', host: '' })
+      expect(prefs.preferenceStorageIssue.value).toBe('write')
+      expect(prefs.pendingPacsMigration.value).toBe(true)
+      await prefs.retryPreferenceSave()
+      expect(prefs.pendingPacsMigration.value).toBe(false)
+      expect(JSON.stringify(save.mock.calls)).not.toContain('private-')
+    } finally {
+      delete (window as Window & { viewerApi?: unknown }).viewerApi
+    }
+  })
+
+  it('never restores or persists permission to use an empty Basic password', async () => {
+    const account = {
+      id: 'one', name: 'Test', authType: 'basic', baseUrl: 'https://local.example', username: 'operator',
+      allowEmptyPassword: true, password: ''
+    }
+    const prefs = await loadPreferences({ pacsPreference: { profiles: [account] } })
+    const active = prefs.pacsPreference.value
+    expect(active.profiles[0]?.allowEmptyPassword).toBeFalsy()
+    prefs.setPacsPreference({ ...active, profiles: [{ ...active.profiles[0]!, allowEmptyPassword: true }] })
+    await flushPreferences()
+    expect(prefs.pacsPreference.value.profiles[0]?.allowEmptyPassword).toBe(true)
+    expect(localStorage.getItem(STORAGE_KEY)).not.toContain('allowEmptyPassword')
+  })
+
+  it('retains the active account in memory and warns until the legacy secret is removed on disk', async () => {
+    vi.resetModules()
+    installLocalStorageMock()
+    const account = { id: 'one', authType: 'basic', username: 'operator', password: 'example-secret', baseUrl: 'https://pacs.example' }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ pacsPreference: { profiles: [account] } }))
+    const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('example-secret') })
+    try {
+      const prefs = (await import('./useUiPreferences')).useUiPreferences()
+      await flushPreferences()
+      expect(prefs.preferenceStorageIssue.value).toBe('write')
+      expect(prefs.pendingPacsMigration.value).toBe(true)
+      expect(prefs.pacsPreference.value.profiles[0]).toMatchObject(account)
+      expect(localStorage.getItem(STORAGE_KEY)).toContain('example-secret')
+      save.mockRestore()
+      await prefs.retryPreferenceSave()
+      expect(prefs.pendingPacsMigration.value).toBe(false)
+      expect(localStorage.getItem(STORAGE_KEY)).not.toContain('example-secret')
+      expect(prefs.pacsPreference.value.profiles[0]).toMatchObject(account)
+    } finally {
+      save.mockRestore()
+    }
+  })
+
+  it('never writes PACS credentials or embedded URL secrets to Electron preferences', async () => {
+    vi.resetModules()
+    const write = vi.fn().mockResolvedValue(undefined)
+    const profiles = [
+      { id: 'one', authType: 'bearer', username: 'operator', bearerToken: 'private-token', baseUrl: 'https://pacs.example' },
+      { id: 'two', authType: 'basic', username: 'other', password: 'private-secret', baseUrl: 'https://admin:private-url@pacs.example', qidoPath: '/qido?private-query', wadoPath: '/wado#private-fragment' }
+    ]
+    Object.defineProperty(window, 'viewerApi', { configurable: true, value: {
+      loadUiPreferences: async () => ({ pacsPreference: { profiles } }), saveUiPreferences: write
+    } })
+    try {
+      const prefs = (await import('./useUiPreferences')).useUiPreferences()
+      await flushPreferences()
+      expect(prefs.pacsPreference.value.profiles[0]).toMatchObject(profiles[0])
+      expect(write).toHaveBeenCalled()
+      expect(JSON.stringify(write.mock.calls)).not.toContain('private-')
+      expect(write.mock.calls[0][0].pacsPreference.profiles[1]).toMatchObject({ username: 'other', enabled: false })
+    } finally {
+      delete (window as Window & { viewerApi?: unknown }).viewerApi
+    }
+  })
+
   it('creates PACS profiles with preset-specific DIMSE ports', async () => {
     const { createPacsProfile } = await import('../pacs/pacsProfileUtils')
 
@@ -580,4 +722,61 @@ describe('useUiPreferences', () => {
 
     expect(preferences.getWindowPresetLabel(preferences.systemWindowPresets[4])).toBe('Abdomen')
   })
+})
+
+it('keeps unsaved preferences live and retries the latest settings without logging the payload', async () => {
+  const prefs = await loadPreferences()
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const save = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('EXAMPLE_PRIVATE_PAYLOAD') })
+  try {
+    prefs.setLocale('en-US')
+    const id = prefs.addCustomWindowPreset({ zhName: '测试', enName: 'Example', ww: 500, wl: 80 })
+    await flushPreferences()
+    expect(prefs.preferenceStorageIssue.value).toBe('write')
+    expect(prefs.selectedWindowPresetId.value).toBe(id)
+    expect(log.mock.calls.flat().map(String).join()).not.toContain('EXAMPLE_PRIVATE_PAYLOAD')
+    save.mockRestore()
+    await prefs.retryPreferenceSave()
+    expect(prefs.preferenceStorageIssue.value).toBeNull()
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!)).toMatchObject({ locale: 'en-US', selectedWindowPresetId: id })
+  } finally {
+    save.mockRestore()
+    log.mockRestore()
+  }
+})
+
+it.each(['{truncated', 'null', '[]'])('leaves unreadable preferences %s intact after a failed load', async (raw) => {
+  vi.resetModules()
+  localStorage.setItem(STORAGE_KEY, raw)
+  const prefs = (await import('./useUiPreferences')).useUiPreferences()
+  await flushPreferences()
+  prefs.setLocale('en-US')
+  await flushPreferences()
+  expect(localStorage.getItem(STORAGE_KEY)).toBe(raw)
+  expect(prefs.preferenceStorageIssue.value).toBe('read')
+  localStorage.clear()
+})
+
+it('serializes desktop writes, keeping only the newest waiting snapshot', async () => {
+  vi.resetModules()
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const write = vi.fn().mockReturnValueOnce(held).mockResolvedValue(undefined)
+  Object.defineProperty(window, 'viewerApi', { configurable: true, value: { loadUiPreferences: async () => null, saveUiPreferences: write } })
+  try {
+    const prefs = (await import('./useUiPreferences')).useUiPreferences()
+    await flushPreferences()
+    prefs.setLocale('zh-CN')
+    prefs.setLocale('en-US')
+    prefs.montageColumnCount.value = 6
+    await flushPreferences()
+    expect(write).toHaveBeenCalledTimes(1)
+    release()
+    await flushPreferences()
+    expect(write).toHaveBeenCalledTimes(2)
+    expect(write.mock.calls[1][0]).toMatchObject({ locale: 'en-US', montageColumnCount: 6 })
+  } finally {
+    release()
+    delete (window as Window & { viewerApi?: unknown }).viewerApi
+  }
 })

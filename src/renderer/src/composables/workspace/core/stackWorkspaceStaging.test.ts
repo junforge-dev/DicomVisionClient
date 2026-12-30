@@ -82,6 +82,20 @@ function setup(modality = 'CT') {
 }
 afterEach(() => { clearSliceViewports(); localStorage.clear(); vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks() })
 
+it('restores the requested layer when only getRandomValues is available', async () => {
+  vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) })
+  const f = setup()
+  const { dispose } = await f.stage()
+  try {
+    const samples = f.requests.filter(r => r.url.endsWith('/slice'))
+    expect(samples).toHaveLength(1)
+    expect(samples[0].body).toMatchObject({ sliceIndex: entry.index, requestId: expect.any(String) })
+    expect(getSliceViewport('v')!.frame.header.frameId).toBe('frame')
+  } finally {
+    await dispose()
+  }
+})
+
 async function drawOnTwoFrames() {
   const f = setup()
   const { tab, dispose } = await f.stage()
@@ -100,7 +114,10 @@ async function drawOnTwoFrames() {
   return { f, tab: f.tabs[0], dispose }
 }
 
-it('resolves editable anchors on the pinned owner and commits only visible overlays', async () => {
+it.each([false, true])('restores editable anchors and only visible overlays (without randomUUID: %s)', async legacy => {
+  if (legacy) {
+    vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto), subtle: crypto.subtle })
+  }
   const { f, tab, dispose } = await drawOnTwoFrames()
   const saved = await f.staging.captureStack(tab, f.ctrl.signal)
   expect(saved?.measurements?.map(m => m.index).sort()).toEqual([0, 2])
@@ -308,6 +325,44 @@ it('cancels an oversized chunked response before decoding it', async () => {
 })
 
 describe('detached workspace Stack', () => {
+  it('retires restored pixels without closing the same ID in a replacement process', async () => {
+    const f = setup()
+    const old = await f.stage()
+    f.staging.retire()
+    expect(getSliceViewport('v')).toBeUndefined()
+    f.bind.mockClear()
+    const replacement = await f.stage()
+    await old.dispose()
+    expect(getSliceViewport('v')).toBeDefined()
+    expect(f.requests.filter(request => request.url.endsWith('/close'))).toHaveLength(0)
+    await replacement.dispose()
+    expect(f.requests.filter(request => request.url.endsWith('/close'))).toHaveLength(1)
+  })
+
+  it('ignores an old close receipt while a new detached view has the same ID', async () => {
+    const f = setup()
+    const old = await f.stage()
+    let finish!: () => void
+    f.closed(() => new Promise(done => { finish = () => done(Response.json({})) }))
+    const closing = old.dispose()
+    f.staging.retire()
+    f.bind.mockClear()
+    const replacement = await f.stage()
+    finish()
+    await closing
+    expect(f.staging.disposer('v')).toBe(replacement.dispose)
+    f.closed(async () => Response.json({}))
+    await replacement.dispose()
+  })
+
+  it('discards an in-flight restore after the owner restarts on the same port', async () => {
+    const f = setup()
+    const opening = f.stage()
+    f.staging.retire()
+    await expect(opening).rejects.toThrow()
+    expect(f.requests.some(request => request.url.endsWith('/create'))).toBe(false)
+    expect(getSliceViewport('v')).toBeUndefined()
+  })
   it.each(['CT', 'PT'])('prepares exact %s pixels and display before the tab becomes visible', async modality => {
     const f = setup(modality)
     const { tab, dispose } = await f.stage()

@@ -95,6 +95,25 @@ function stubViewportRect(wrapper: ReturnType<typeof mountStackViewport>): void 
 }
 
 describe('MobileStackViewport', () => {
+  it('starts a fresh measurement after cancelling a finger across a viewport rotation', async () => {
+    const wrapper = mountStackViewport('measure:line')
+    stubViewportRect(wrapper)
+    const stage = wrapper.get('[data-testid="stack-stage"]')
+    const draw = async (pointerId: number, finish: string) => {
+      await dispatchPointerEvent(stage.element, 'pointerdown', { clientX: 20, clientY: 50, pointerId })
+      await dispatchPointerEvent(stage.element, 'pointermove', { clientX: 70, clientY: 50, pointerId })
+      await dispatchPointerEvent(stage.element, finish, { clientX: 70, clientY: 50, pointerId })
+    }
+    await draw(1, 'pointercancel')
+    expect(wrapper.emitted('measurementCreate')).toBeUndefined()
+    await draw(2, 'pointerup')
+    expect(wrapper.emitted('measurementCreate')).toHaveLength(1)
+    expect(wrapper.emitted('measurementCreate')![0][0]).toMatchObject({
+      toolType: 'line', points: [{ x: 0.2, y: 0.5 }, { x: 0.7, y: 0.5 }]
+    })
+    wrapper.unmount()
+  })
+
   it('emits thresholded pan drags for one-finger movement', async () => {
     const wrapper = mountStackViewport()
     const stage = wrapper.get('[data-testid="stack-stage"]')
@@ -233,6 +252,50 @@ describe('MobileStackViewport', () => {
       { x: 0.5, y: 0.1 },
       { x: 0.5, y: 0.5 }
     ])
+  })
+
+  it('drops the two pending angle points when the same tab advances to a new frame', async () => {
+    const wrapper = mountStackViewport('measure:angle', createStackTab({ imageSrc: 'slice:view-1:f0' }))
+    stubViewportRect(wrapper)
+    const stage = wrapper.get('[data-testid="stack-stage"]')
+    const tap = async (x: number, y: number, id: number) => {
+      const event = { clientX: x, clientY: y, pointerId: id }
+      await dispatchPointerEvent(stage.element, 'pointerdown', event)
+      await dispatchPointerEvent(stage.element, 'pointerup', event)
+    }
+    const begin = async (x: number, y: number, id: number) => {
+      await dispatchPointerEvent(stage.element, 'pointerdown', { clientX: x, clientY: y, pointerId: id })
+      await dispatchPointerEvent(stage.element, 'pointermove', { clientX: x + 20, clientY: y, pointerId: id })
+      await dispatchPointerEvent(stage.element, 'pointerup', { clientX: x + 20, clientY: y, pointerId: id })
+    }
+    await begin(10, 10, 1)
+    await tap(30, 10, 2)
+    expect(stage.attributes('data-draft-tool')).toBe('angle')
+    await wrapper.setProps({ activeTab: createStackTab({ sliceLabel: '2 / 24', imageSrc: 'slice:view-1:f1' }) })
+    expect(stage.attributes('data-draft-tool')).toBe('')
+    await begin(50, 50, 3)
+    expect(wrapper.emitted('measurementCreate')).toBeUndefined()
+    await tap(70, 50, 4)
+    await tap(70, 80, 5)
+    expect(wrapper.emitted('measurementCreate')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { sliceLabel: '2 / 24', imageSrc: 'slice:view-1:f1' },
+    { sliceLabel: '1 / 24', imageSrc: 'slice:view-1:replacement' },
+    { sliceLabel: '1 / 24', imageSrc: 'slice:new:f0', viewId: 'new' }
+  ])('rejects a pointer release on a different Stack source %o', async (next) => {
+    const wrapper = mountStackViewport('measure:rect', createStackTab({ imageSrc: 'slice:view-1:f0' }))
+    stubViewportRect(wrapper)
+    const stage = wrapper.get('[data-testid="stack-stage"]')
+    await dispatchPointerEvent(stage.element, 'pointerdown', { clientX: 10, clientY: 20, pointerId: 1 })
+    await dispatchPointerEvent(stage.element, 'pointermove', { clientX: 60, clientY: 80, pointerId: 1 })
+    await wrapper.setProps({ activeTab: createStackTab(next) })
+    await dispatchPointerEvent(stage.element, 'pointerup', { clientX: 60, clientY: 80, pointerId: 1 })
+    expect(wrapper.emitted('measurementCreate')).toBeUndefined()
+    expect(stage.attributes('data-draft-tool')).toBe('')
+    wrapper.unmount()
   })
 
   it('finishes curve measurements with a double tap on the last point', async () => {

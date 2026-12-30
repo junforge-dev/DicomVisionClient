@@ -32,6 +32,89 @@ beforeEach(() => { localStorage.clear(); clearSliceViewports() })
 afterEach(() => { vi.restoreAllMocks(); localStorage.clear(); clearSliceViewports() })
 
 describe('persistent numeric measurements', () => {
+  it.each(['Stack', 'PET', 'AX', 'FusionOverlayAxial'])('keeps an unfinished angle out of storage and export on %s', type => {
+    const h = type === 'Stack' || type === 'PET' ? header() : volume('first', 'a', type)
+    h.metadata.viewType = type
+    const key = measurementSeriesKey(h)!
+    const leg = [{ x: .4, y: .4 }, { x: .6, y: .4 }]
+    const operation = { viewId: h.viewId, opType: 'measurement', subOpType: 'angle' } as const
+    const firstLeg = () => {
+      for (const actionType of ['start', 'end'] as const)
+        applyLocalSliceOperation({ ...operation, actionType, points: leg })
+    }
+    const view = open(h)
+    firstLeg()
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(numericExportMeasurements(view)).toEqual([])
+    releaseSliceViewport(h.viewId)
+    const reopened = open(h)
+    expect(slicePresentation(reopened).measurements).toEqual([])
+    firstLeg()
+    applyLocalSliceOperation({ ...operation, actionType: 'end', measurementId: 'full-angle',
+      points: [...leg, { x: .6, y: .6 }] })
+    expect(JSON.parse(localStorage.getItem(key)!).records).toMatchObject([{ id: 'full-angle', tool: 'angle' }])
+    const saved = numericExportMeasurements(reopened)
+    expect(saved).toHaveLength(1)
+    expect(saved[0].pixelPoints).toHaveLength(3)
+  })
+
+  it.each(['Stack', 'PET', 'AX', 'FusionOverlayAxial'])('clears persisted measurements and arrows only on whole-view reset (%s)', type => {
+    const h = type === 'Stack' || type === 'PET' ? header() : volume('first', 'a', type)
+    h.metadata.viewType = type
+    const view = open(h)
+    draw()
+    applyLocalSliceOperation({ viewId: 'first', opType: 'annotation', subOpType: 'arrow', actionType: 'end',
+      annotationId: 'arrow', text: 'Q', points: [{x: .4, y: .4}, {x: .6, y: .6}] })
+    view.display.transform.zoom = 2
+    applyLocalSliceOperation({ viewId: 'first', opType: 'reset', subOpType: 'view' })
+    expect(view.display.transform.zoom).toBe(1)
+    expect(slicePresentation(view).annotations).toHaveLength(1)
+    expect(numericExportMeasurements(view)).toHaveLength(1)
+    view.display.transform.zoom = 2
+    // Continue to the server for the existing full reset as well.
+    expect(applyLocalSliceOperation({ viewId: 'first', opType: 'reset', subOpType: 'all' })).toBe(false)
+    expect(view.display.transform.zoom).toBe(1)
+    expect(slicePresentation(view).annotations).toEqual([])
+    expect(slicePresentation(view).measurements).toEqual([])
+    expect(numericExportMeasurements(view)).toEqual([])
+    clearSliceViewports()
+    expect(numericExportMeasurements(open(h))).toEqual([])
+  })
+
+  it('preserves the previous phase when all is reset on the current one', () => {
+    open(volume('first', 'a'))
+    draw()
+    const second = open(volume('second', 'b'))
+    applyLocalSliceOperation({ viewId: 'second', opType: 'measurement', subOpType: 'line', actionType: 'end',
+      measurementId: 'other', points: [{x: .4, y: .4}, {x: .6, y: .6}] })
+    expect(numericExportMeasurements(second)).toHaveLength(1)
+    applyLocalSliceOperation({ viewId: 'second', opType: 'reset', subOpType: 'all' })
+    clearSliceViewports()
+    expect(numericExportMeasurements(open(volume('retained', 'a')))).toHaveLength(1)
+    expect(numericExportMeasurements(open(volume('cleared', 'b')))).toEqual([])
+  })
+
+  it('rejects a whole-view reset without deleting local arrows when measurements changed in another window', () => {
+    const view = open()
+    draw()
+    applyLocalSliceOperation({ viewId: 'first', opType: 'annotation', subOpType: 'arrow', actionType: 'end',
+      annotationId: 'arrow', text: 'Q', points: [{x: .4, y: .4}, {x: .6, y: .6}] })
+    const key = measurementSeriesKey(view.frame.header)!
+    const imported = JSON.parse(localStorage.getItem(key)!)
+    imported.records.push({ ...imported.records[0], id: 'imported' })
+    const updated = JSON.stringify(imported)
+    localStorage.setItem(key, updated)
+    const errors: string[] = []
+    const stop = subscribeSliceErrors(error => errors.push(error.message))
+    try {
+      expect(applyLocalSliceOperation({ viewId: 'first', opType: 'reset', subOpType: 'all' })).toBe(true)
+      expect(errors.at(-1)).toMatch(/changed/i)
+      expect(localStorage.getItem(key)).toBe(updated)
+      expect(numericExportMeasurements(view)).toHaveLength(2)
+      expect(slicePresentation(view).annotations).toHaveLength(1)
+    } finally { stop() }
+  })
+
   it('keeps one immutable sampling recipe per measured section, never an old transport view',()=>{
     const h=sectionHeader(header()), points:[number,number,number][]=[[1,2,3],[4,5,6]]
     h.metadata.cprPixelFingerprint='a'.repeat(64)
@@ -162,6 +245,213 @@ describe('persistent numeric measurements', () => {
     enlarged.geometry.pixelToPatient = [[.5,0,0,9],[0,2,0,20],[0,0,1,31],[0,0,0,1]]
     expect(measurementFrameKey(enlarged)).not.toBe(measurementFrameKey(h))
   })
+  function volume(id: string, version: string, viewType = 'AX', modality = 'CT') {
+    const h = viewType.startsWith('Fusion') ? overlay() : header()
+    h.viewId = id
+    h.frameId = 'plane-' + version
+    h.dataVersion = 'volume::' + version
+    Object.assign(h.metadata, {viewType, modality, seriesId: id, sourceSopInstanceUid: null})
+    return h
+  }
+
+  function slab(viewType = 'AX', viewport = 'mpr-ax', algorithm = 'maximum', thickness = 10) {
+    const h = volume('first', 'a', viewType)
+    Object.assign(h.metadata, {
+      mprPlane: { viewport },
+      projection: { algorithm, thickness },
+      mprMipConfig: {
+        enabled: true, algorithm,
+        viewports: { 'mpr-ax': {thickness: 11}, 'mpr-cor': {thickness: 12}, 'mpr-sag': {thickness: 13},
+          [viewport]: {thickness} }
+      }
+    })
+    return h
+  }
+
+  function measuredRows(h: SliceHeader) {
+    open(h)
+    draw()
+    return new TextDecoder().decode(captureMeasurementCsv('first')).trimEnd().split('\r\n')
+  }
+
+  it.each([
+    ['AX','mpr-ax','maximum',10], ['SAG','mpr-sag','minimum',5],
+    ['COR','mpr-cor','average',20], ['COR','mpr-cor','sum',40]
+  ] as const)('labels the %s %s %s CSV with the actual slab and centre plane', (type,pane,algorithm,mm) => {
+    const [head,...rows] = measuredRows(slab(type,pane,algorithm,mm))
+    expect(head.split(',').slice(19)).toEqual([
+      'projection_algorithm','slab_thickness_mm','slice_and_coordinates_refer_to'
+    ])
+    expect(rows.length).toBeGreaterThan(0)
+    for (const row of rows) {
+      expect(row.split(',').slice(0,6)).toEqual([type,'1','','10','20','30'])
+      expect(row.split(',').slice(19)).toEqual([algorithm,String(mm),'slab_center_plane'])
+    }
+  })
+
+  it('preserves the plain CSV if only another pane has a positive thickness', () => {
+    const current = measuredRows(slab('AX','mpr-ax','maximum',0))
+    clearSliceViewports()
+    localStorage.clear()
+    expect(current).toEqual(measuredRows(volume('first','a')))
+    expect(current[0].split(',')).toHaveLength(19)
+  })
+
+  it('labels older MPR samples from their own pane configuration', () => {
+    const h = slab()
+    Reflect.deleteProperty(h.metadata,'projection')
+    const [,row] = measuredRows(h)
+    expect(row.endsWith(',maximum,10,slab_center_plane')).toBe(true)
+  })
+
+  it('refuses to describe samples using a conflicting viewport setting', () => {
+    const h = slab()
+    Object.assign(h.metadata,{projection: {algorithm:'maximum',thickness:17}})
+    expect(()=>measuredRows(h)).toThrow('projection')
+  })
+
+  it.each([-1, 101, NaN, .5])('rejects malformed slab evidence (%s mm)', thickness => {
+    const h = slab()
+    Object.assign(h.metadata,{projection: {algorithm:'maximum',thickness},mprMipConfig:undefined})
+    expect(()=>measuredRows(h)).toThrow('projection')
+  })
+
+  it('distinguishes a full PET MIP from a known-thickness MPR slab', () => {
+    const h = volume('first','a','FusionPETCoronalMip','PT')
+    Object.assign(h.metadata,{projection: {algorithm:'maximum'},fusionInfo:{paneRole:'fusion-pet-cor-mip'}})
+    const [,row] = measuredRows(h)
+    expect(row.endsWith(',maximum,,projection_plane')).toBe(true)
+  })
+
+  it.each([
+    ['AX', 'CT'], ['COR', 'CT'], ['SAG', 'CT'], ['MPR', 'PT'],
+    ['FusionOverlayAxial', 'PT'], ['FusionCTAxial', 'CT'], ['FusionPETAxial', 'PT'], ['FusionPETCoronalMip', 'PT']
+  ])('rejects a %s %s vector on a different source volume with the same UIDs and geometry', (type, modality) => {
+    const h = volume('first', 'a', type, modality)
+    const original = open(h)
+    draw()
+    const expected = numericExportMeasurements(original)
+    expect(expected).toHaveLength(1)
+    clearSliceViewports()
+
+    const other = open(volume('phase-two', 'b', type, modality))
+    expect(slicePresentation(other).measurements).toEqual([])
+    expect(numericExportMeasurements(other)).toEqual([])
+    expect(() => captureMeasurementCsv('phase-two')).toThrow('No measurements')
+    applyLocalSliceOperation({viewId:'phase-two', opType:'measurement', actionType:'delete', measurementId:'line'})
+    applyLocalSliceOperation({viewId:'phase-two', opType:'reset', subOpType:'measurements'})
+    clearSliceViewports()
+    expect(numericExportMeasurements(open(volume('returned', 'a', type, modality)))).toEqual(expected)
+  })
+
+  it('does not treat a volume-wide measurement as belonging to any other respiratory phase', () => {
+    open(volume('first', 'a'))
+    const drawSeries = (viewId:string, measurementId:string) => applyLocalSliceOperation({
+      viewId,measurementId,opType:'measurement',subOpType:'line',scope:'series',actionType:'end',
+      points:[{x:.4,y:.4},{x:.6,y:.6}]
+    })
+    drawSeries('first', 'phase-one')
+    const shifted = volume('adjacent', 'a')
+    shifted.frameId += '-next'
+    shifted.geometry.pixelToPatient = [[.5,0,0,10],[0,2,0,20],[0,0,1,31],[0,0,0,1]]
+    shifted.geometry.patientToPixel = [[2,0,0,-20],[0,.5,0,-10],[0,0,1,-31],[0,0,0,1]]
+    expect(numericExportMeasurements(open(shifted)).map(x => x.measurementId)).toEqual(['phase-one'])
+    const other = open(volume('second','b'))
+    expect(numericExportMeasurements(other)).toEqual([])
+    drawSeries('second', 'phase-two')
+    expect(numericExportMeasurements(other).map(x => x.measurementId)).toEqual(['phase-two'])
+    clearSliceViewports()
+    expect(numericExportMeasurements(open(volume('back','a'))).map(x => x.measurementId)).toEqual(['phase-one'])
+  })
+
+  it.each(['AX', 'FusionOverlayAxial'])('accepts a pre-upgrade %s vector only on its verified original frame', type => {
+    const h = volume('first','a',type)
+    const view = open(h)
+    draw()
+    const original = numericExportMeasurements(view)
+    expect(original).toHaveLength(1)
+    const key = measurementSeriesKey(h)!
+    const previous = JSON.parse(localStorage.getItem(key)!)
+    for (const record of previous.records) delete record.volumeVersion
+    const raw = JSON.stringify(previous)
+    clearSliceViewports()
+    localStorage.setItem(key,raw)
+
+    expect(numericExportMeasurements(open(volume('reopened','a',type)))).toEqual(original)
+    const other = open(volume('changed','b',type))
+    expect(numericExportMeasurements(other)).toEqual([])
+    applyLocalSliceOperation({viewId:'changed',opType:'reset',subOpType:'measurements'})
+    clearSliceViewports()
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual(previous)
+    expect(numericExportMeasurements(open(volume('back','a',type)))).toEqual(original)
+  })
+
+  it('reprojects CT pane measurements onto a wider registration grid only on the original source plane', () => {
+    const ct = (id: string, version = 'a', z = 30) => {
+      const h = volume(id, version, 'FusionCTAxial')
+      h.metadata.fusionInfo!.paneRole = 'fusion-ct-ax'
+      h.layers[0].key = 'ct'
+      if (id !== 'first') {
+        h.frameId = id
+        h.geometry.width = 12
+        h.geometry.pixelToPatient = [[.5,0,0,9],[0,2,0,20],[0,0,1,z],[0,0,0,1]]
+        h.geometry.patientToPixel = [[2,0,0,-18],[0,.5,0,-10],[0,0,1,-z],[0,0,0,1]]
+      }
+      const data = new Float32Array(h.geometry.width * h.geometry.height).fill(13)
+      h.layers[0].byteLength = data.byteLength
+      acceptSlice(h, data.buffer)
+      resizeSliceViewport(id, 320, 240)
+      return getSliceViewport(id)!
+    }
+    const first = ct('first')
+    draw()
+    const line = numericExportMeasurements(first)[0]
+    clearSliceViewports()
+    expect(numericExportMeasurements(ct('other-source','b'))).toEqual([])
+    expect(numericExportMeasurements(ct('other-plane','a',31))).toEqual([])
+    expect(numericExportMeasurements(ct('same-plane'))).toEqual([{
+      ...line, pixelPoints: line.pixelPoints.map(([x,y]) => [expect.closeTo(x+2,10),y])
+    }])
+  })
+
+  it('keeps the CT vector while changing only the registration on the same fusion volumes', () => {
+    const h = volume('first','a','FusionOverlayAxial')
+    open(h)
+    draw()
+    clearSliceViewports()
+    const moved = volume('moved','a','FusionOverlayAxial')
+    moved.frameId = 'registered-pet-shift'
+    expect(numericExportMeasurements(open(moved))).toHaveLength(1)
+  })
+
+  it('preserves stored MPR measurements from a different tab when saving a stale phase', () => {
+    const h = volume('first','a')
+    open(h)
+    draw()
+    const key = measurementSeriesKey(h)!
+    const alternate = JSON.parse(localStorage.getItem(key)!)
+    alternate.records[0].id = 'other-tab'
+    const raw = JSON.stringify(alternate)
+    localStorage.setItem(key, raw)
+    applyLocalSliceOperation({viewId:'first',opType:'reset',subOpType:'measurements'})
+    expect(localStorage.getItem(key)).toBe(raw)
+  })
+
+  it('leaves an invalid saved MPR source marker intact rather than downgrading it to a legacy frame', () => {
+    const h = volume('first','a')
+    open(h)
+    draw()
+    const key = measurementSeriesKey(h)!
+    const invalid = JSON.parse(localStorage.getItem(key)!)
+    invalid.records[0].volumeVersion = null
+    const raw = JSON.stringify(invalid)
+    clearSliceViewports()
+    localStorage.setItem(key, raw)
+    expect(numericExportMeasurements(open(h))).toEqual([])
+    applyLocalSliceOperation({viewId:'first',opType:'reset',subOpType:'measurements'})
+    expect(localStorage.getItem(key)).toBe(raw)
+  })
+
   it('restores after close, reload and reimport with new view IDs and upload versions', () => {
     const original = open(); draw()
     const expected = numericExportMeasurements(original)

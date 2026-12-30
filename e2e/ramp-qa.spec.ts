@@ -1,13 +1,15 @@
+import { confirmWebUpload } from './web-upload'
+import { serverPython } from './support/checkoutPaths'
 import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
 import { resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import {readFile} from 'node:fs/promises'
-import type { RampResponse } from '../src/shared/generated/backendApi'
+import type { RampResponse, RampSourceResponse } from '../src/shared/generated/backendApi'
 
 function checkReference(result: RampResponse) {
   if (!process.env.VOXPLANE_SOURCE) return
-  const ref = JSON.parse(execFileSync(resolve('../DicomVisionServer/.venv/bin/python'), [
+  const ref = JSON.parse(execFileSync(serverPython, [
     resolve('e2e/support/voxplane_qa_probe.py'), process.env.VOXPLANE_SOURCE, 'ramp',
     fixturePath('e2e-ramp-series'), JSON.stringify(result)
   ], {encoding:'utf8'}))
@@ -27,6 +29,7 @@ async function openRamp(page:Page,isMobile:boolean) {
   const chooser = page.waitForEvent('filechooser')
   await (isMobile ? page.getByTestId('mobile-load-local') : page.getByRole('button',{name:/上传文件夹/})).click()
   await (await chooser).setFiles(fixturePath('e2e-ramp-series'))
+  await confirmWebUpload(page)
   if (!isMobile) await page.locator('.series-list-card > button').first().dblclick()
   const image = page.locator(process.env.VITE_CLIENT_SLICE_RENDERING === '1'
     ? 'canvas.viewer-numeric-slice:visible' : 'img.viewer-image:visible').first()
@@ -94,6 +97,8 @@ test('saved series results reopen in a fresh session without silent recalculatio
     const fresh=await other.newPage()
     panel=await setup(fresh)
     let analyses=0
+    const sources:Promise<RampSourceResponse>[]=[]
+    fresh.on('response',r=>{ if(r.url().endsWith('/qa/ramp/source')) sources.push(r.json()) })
     fresh.on('request',r=>{if(r.url().endsWith('/qa/ramp/analyze')) analyses++})
     const openFile=async(buffer:Buffer)=>{
       const chooser=fresh.waitForEvent('filechooser')
@@ -104,6 +109,38 @@ test('saved series results reopen in a fresh session without silent recalculatio
     const recalc=panel.getByRole('button',{name:/重新计算|Recalculate/i})
     await expect(recalc).toBeVisible()
     await expect(panel.locator('dd').last()).toHaveText(original.thicknessMm!.toFixed(3)+' mm')
+    // A previous export bound to samples and geometry lacks the current owner.
+    // Check all pages, prompt once and do not lose an edit on cancellation.
+    const loaded=await Promise.all(sources)
+    expect(loaded).toHaveLength(book.frames.length)
+    const prior=JSON.parse(bytes.toString())
+    for (const frame of prior.frames) {
+      const source=loaded.find(r=>r.sourceSlice.index===frame.index)
+      expect(source?.fingerprint).toBe(frame.fingerprint)
+      expect(source?.legacyFingerprint).toMatch(/^[a-f0-9]{64}$/)
+      expect(source?.legacyFingerprint).not.toBe(frame.fingerprint)
+      frame.fingerprint=source!.legacyFingerprint
+    }
+    const prompts:string[]=[]
+    let accept=false
+    fresh.on('dialog',dialog=>{
+      prompts.push(dialog.message())
+      return accept ? dialog.accept() : dialog.dismiss()
+    })
+    const angle=panel.getByRole('spinbutton')
+    await angle.fill('45');await angle.blur()
+    const older=Buffer.from(JSON.stringify(prior))
+    await openFile(older)
+    await expect.poll(()=>prompts.length).toBe(1)
+    expect(prompts[0]).toMatch(/患者|patient/i)
+    expect(prompts[0]).toMatch(/替换|replace/i)
+    await expect(panel.getByTitle(/打开线斜坡结果|Open ramp results/i)).toBeEnabled()
+    await expect(angle).toHaveValue('45')
+    accept=true
+    await openFile(older)
+    await expect.poll(()=>prompts.length).toBe(2)
+    await expect(angle).toHaveValue(String(original.angleDegrees))
+    await expect(recalc).toBeVisible()
     const savedAgain=fresh.waitForEvent('download')
     await panel.getByTitle(/保存本序列线斜坡结果|Save series ramp results/i).click()
     expect(JSON.parse(await readFile((await (await savedAgain).path())!,'utf8'))).toEqual(book)
@@ -114,7 +151,7 @@ test('saved series results reopen in a fresh session without silent recalculatio
     await csv.saveAs(csvPath)
     const bytesCsv=await readFile(csvPath)
     expect([...bytesCsv.subarray(0,3)]).toEqual([239,187,191])
-    const rows=JSON.parse(execFileSync(resolve('../DicomVisionServer/.venv/bin/python'),['-c',
+    const rows=JSON.parse(execFileSync(serverPython,['-c',
       'import csv,json,sys; print(json.dumps(list(csv.DictReader(open(sys.argv[1],encoding="utf-8-sig",newline="")))))',csvPath],{encoding:'utf8'}))
     expect(rows).toHaveLength(records.length)
     const include=panel.getByRole('checkbox',{name:/附源切片图|Include source images/i})
@@ -163,12 +200,11 @@ test('saved series results reopen in a fresh session without silent recalculatio
       await slider.press(original.sourceSlice.index===0?'Home':'End')
       await expect(panel.locator('.historical')).toHaveAttribute('data-slice-index',String(original.sourceSlice.index))
     }
-    fresh.on('dialog',dialog=>dialog.accept())
-    const angle=panel.getByRole('spinbutton')
     await angle.fill('45');await angle.blur()
     book.frames.at(-1).fingerprint='0'.repeat(64)
     await openFile(Buffer.from(JSON.stringify(book)))
     await expect(panel.getByRole('alert')).toContainText(/match|不匹配/)
+    expect(prompts).toHaveLength(2)
     await expect(angle).toHaveValue('45')
     await expect(recalc).toBeVisible()
     expect(analyses).toBe(0)

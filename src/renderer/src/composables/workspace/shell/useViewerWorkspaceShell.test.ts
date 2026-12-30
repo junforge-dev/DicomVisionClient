@@ -3,6 +3,7 @@ import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import type { ViewerTabItem, WorkspaceReadyPayload } from '../../../types/viewer'
 import { useViewerWorkspaceShell } from './useViewerWorkspaceShell'
+import * as socket from '../../../services/socket'
 
 function createFusionTab(): ViewerTabItem {
   return {
@@ -42,6 +43,74 @@ function createFusionTab(): ViewerTabItem {
 }
 
 describe('useViewerWorkspaceShell', () => {
+  it.each(['mouse', 'touch', 'pen'])('keeps the tool menu open for %s presses inside SVGs and closes outside', async pointerType => {
+    const tab = ref(createFusionTab())
+    const closeMenus = vi.fn()
+    const wrapper = mount(defineComponent({
+      setup() {
+        useViewerWorkspaceShell({
+          activeTab: computed(() => tab.value),
+          activeTabKey: computed(() => tab.value.key),
+          activeViewportKey: ref('fusion-ct-ax'),
+          viewerTabs: computed(() => [tab.value]),
+          viewportHostRef: ref(null),
+          cleanupPointerInteractions: vi.fn(),
+          closeMenus,
+          emitWorkspaceReady: vi.fn(),
+          isViewLoading: computed(() => false),
+          updateDraftMeasurementLabelLines: vi.fn()
+        })
+      },
+      template: `
+        <div>
+          <div data-tool-menu-root>
+            <button><svg><g><path /></g></svg><span>Zoom</span></button>
+          </div>
+          <button class="outside"><svg><path /></svg></button>
+        </div>
+      `
+    }), { attachTo: document.body })
+
+    try {
+      for (const selector of ['button', 'span', 'svg', 'path']) {
+        await wrapper.get(`[data-tool-menu-root] ${selector}`).trigger('pointerdown', { pointerType })
+        expect(closeMenus).not.toHaveBeenCalled()
+      }
+      await wrapper.get('.outside path').trigger('pointerdown', { pointerType })
+      expect(closeMenus).toHaveBeenCalledTimes(1)
+      await wrapper.get('.outside').trigger('pointerdown', { pointerType })
+      expect(closeMenus).toHaveBeenCalledTimes(2)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('rejects an old draft after switching to another tab with the same pane key', () => {
+    const listen = vi.spyOn(socket, 'onMeasurementDraft').mockImplementation(() => {})
+    const tab = ref(createFusionTab())
+    const update = vi.fn()
+    const wrapper = mount(defineComponent({
+      setup() {
+        useViewerWorkspaceShell({
+          activeTab: computed(() => tab.value), activeTabKey: computed(() => tab.value.key),
+          activeViewportKey: ref('fusion-ct-ax'), viewerTabs: computed(() => [tab.value]), viewportHostRef: ref(null),
+          cleanupPointerInteractions: vi.fn(), closeMenus: vi.fn(), emitWorkspaceReady: vi.fn(),
+          isViewLoading: computed(() => false), updateDraftMeasurementLabelLines: update
+        })
+        return () => null
+      }
+    }))
+    try {
+      const draft = listen.mock.calls[0][0]
+      const data = { viewId: 'ct-view', viewportKey: 'fusion-ct-ax', toolType: 'rect' as const, labelLines: ['420 HU'] }
+      draft(data)
+      tab.value = { ...createFusionTab(), key: 'new', fusionViewIds: { ...tab.value.fusionViewIds!, 'fusion-ct-ax': 'next' } }
+      draft(data)
+      draft({ ...data, viewId: 'next', labelLines: ['730 HU'] })
+      expect(update.mock.calls.map(([, lines]) => lines)).toEqual([['420 HU'], ['730 HU']])
+    } finally { wrapper.unmount(); listen.mockRestore() }
+  })
+
   it('reports PET/CT fusion as a multi-viewport host', async () => {
     const readyPayloads: WorkspaceReadyPayload[] = []
     const activeTab = ref<ViewerTabItem | null>(createFusionTab())

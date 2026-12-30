@@ -126,7 +126,7 @@ function phaseCaption(phase: FourDPhaseItem): string {
 
     <aside v-if="showPhasePanel" class="four-d-phase-panel" aria-live="polite">
       <div class="text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--theme-text-secondary)]">{{ copy.phases }}</div>
-      <div class="h-1.5 overflow-hidden rounded-full bg-[color:color-mix(in_srgb,var(--theme-text-primary)_10%,transparent)]">
+      <div class="four-d-phase-progress h-1.5 overflow-hidden rounded-full bg-[color:color-mix(in_srgb,var(--theme-text-primary)_10%,transparent)]">
         <div class="h-full rounded-full bg-[var(--theme-accent)] transition-[width] duration-150" :style="{ width: playbackProgress }"></div>
       </div>
       <div class="four-d-phase-grid">
@@ -154,7 +154,7 @@ function phaseCaption(phase: FourDPhaseItem): string {
         </button>
       </div>
       <div class="four-d-phase-footer">
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="four-d-phase-key flex flex-wrap items-center gap-2">
           <span class="four-d-phase-legend">
             <span class="four-d-phase-legend__dot four-d-phase-legend__dot--loaded" aria-hidden="true"></span>
             {{ copy.loaded }}
@@ -501,5 +501,33 @@ function phaseCaption(phase: FourDPhaseItem): string {
 .four-d-phase-runtime__dot--error {
   background: #fb7185;
   box-shadow: 0 0 0 4px color-mix(in srgb, #fb7185 14%, transparent);
+}
+
+@container dock-with-status (max-height: 680px) {
+  .four-d-status-controls--dock {
+    gap: 5px;
+  }
+
+  .four-d-phase-panel {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 5px;
+    padding: 5px;
+  }
+
+  .four-d-phase-progress,
+  .four-d-phase-grid,
+  .four-d-phase-key {
+    grid-column: 1 / -1;
+  }
+
+  .four-d-phase-footer {
+    display: contents;
+  }
+
+  .four-d-phase-runtime {
+    grid-column: 2;
+    grid-row: 1;
+  }
 }
 </style>

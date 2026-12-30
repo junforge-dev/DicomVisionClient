@@ -141,6 +141,20 @@ afterEach(() => {
 })
 
 describe('SidebarQuickActions', () => {
+  it('warns on the selected 4D conflict and keeps the action available for a fresh check', async () => {
+    const wrapper = mountQuickActions(createSeries({
+      viewCapabilities: { '4d': { supported: false, blockedCode: 'phase-source-conflict' } }
+    }), { viewerPlatform: 'web' })
+    const button = () => wrapper.findAll('button.quick-action-button--secondary').find(b => b.text() === '4D')!
+    expect(button().attributes('title')).toContain('new tab')
+    expect(button().attributes('aria-label')).toContain('4D')
+    await button().trigger('click')
+    expect(wrapper.emitted('openView')).toEqual([['4D']])
+    await wrapper.setProps({ selectedSeries: createSeries({ seriesId: 'other' }) })
+    expect(button().attributes('title')).toBe('4D')
+    wrapper.unmount()
+  })
+
   it('uses the 2D action to open the PET viewer for PET series without showing a PET action', async () => {
     const wrapper = mountQuickActions(createSeries({ modality: 'PT', seriesDescription: 'PET FDG SUV' }))
     const labels = wrapper.findAll('.quick-action-label').map((label) => label.text())

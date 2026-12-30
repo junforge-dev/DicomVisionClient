@@ -264,7 +264,7 @@ function shouldCloseToolMenuOnContentClick(tool: StackTool): boolean {
             variant="flat"
             type="button"
             class="theme-button-secondary inline-flex! h-12! w-12! min-w-0! items-center! justify-center! rounded-lg! border! shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_8px_20px_rgba(0,0,0,0.14)] transition hover:brightness-110"
-            :disabled="areToolbarActionsDisabled && !(tool.key === 'play' && supportsPlayback(activeTab.viewType) && (isPlaying || isPlaybackPaused))"
+            :disabled="tool.disabled || (areToolbarActionsDisabled && !(tool.key === 'play' && supportsPlayback(activeTab.viewType) && (isPlaying || isPlaybackPaused)))"
             :active="isToolSelected(tool)"
             :class="{
               'toolbar-tool-button': true,

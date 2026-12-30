@@ -2,11 +2,13 @@
 import { computed } from 'vue'
 import { VBtn, VCard, VDialog } from 'vuetify/components'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
+import { fourDSourceConflictText } from '../../composables/workspace/views/seriesViewSupport'
 import type { ViewUnavailableNotice } from '../../types/viewer'
 import AppIcon from '../AppIcon.vue'
 
 const props = defineProps<{
   notice: ViewUnavailableNotice | null
+  web?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -24,7 +26,11 @@ const isOpen = computed({
   }
 })
 
+const phaseConflict = computed(() =>
+  props.notice?.viewType === '4D' && props.notice.blockedCode === 'phase-source-conflict'
+)
 const title = computed(() => {
+  if (phaseConflict.value) return isZh.value ? '4D 时相来源冲突' : 'Conflicting 4D phase sources'
   const viewType = props.notice?.viewType ?? ''
   return isZh.value ? `无法打开 ${viewType} 视图` : `Unable to open ${viewType}`
 })
@@ -43,6 +49,7 @@ const reasonByCode = computed<Record<string, string>>(() =>
         'irregular-slice-spacing': '切片层间距不规则，当前版本需要先完成重采样。',
         'missing-image-size': '部分切片缺少有效的行列尺寸。',
         'missing-pixel-spacing': '部分切片缺少有效的 PixelSpacing。',
+        'missing-sop-instance-uid': '部分切片缺少有效的 SOPInstanceUID。请重新导入完整的源影像后再重建。',
         'missing-spatial-geometry': '序列缺少必要的空间坐标信息。',
         'mixed-image-size': '序列中的切片行列尺寸不一致，需要先完成重采样。',
         'mixed-frame-of-reference': '序列中的切片参考坐标系不一致。请在 2D 视图中逐张查看。',
@@ -70,6 +77,7 @@ const reasonByCode = computed<Record<string, string>>(() =>
         'invalid-slice-orientation': 'The series contains invalid slice orientation metadata.',
         'irregular-slice-spacing': 'Slice spacing is irregular and must be resampled before volume display.',
         'missing-image-size': 'One or more slices are missing valid Rows or Columns values.',
+        'missing-sop-instance-uid': 'Some slices lack a valid SOPInstanceUID. Reimport the complete source images before reconstructing the volume.',
         'missing-pixel-spacing': 'One or more slices are missing valid PixelSpacing.',
         'missing-spatial-geometry': 'The series is missing required spatial geometry metadata.',
         'mixed-image-size': 'Slice dimensions differ within the series and require resampling.',
@@ -89,7 +97,13 @@ const reasonByCode = computed<Record<string, string>>(() =>
       }
 )
 
+const freshTab = computed(() =>
+  phaseConflict.value && props.web && /^https?:$/.test(location.protocol)
+    ? location.origin + location.pathname
+    : null
+)
 const summary = computed(() => {
+  if (phaseConflict.value) return fourDSourceConflictText(isZh.value, Boolean(freshTab.value))
   const code = props.notice?.blockedCode ?? ''
   return reasonByCode.value[code] ?? (
     isZh.value
@@ -125,13 +139,21 @@ const detailLabel = computed(() => (isZh.value ? '技术详情' : 'Technical det
 
       <div class="view-unavailable-dialog__body">
         <p class="view-unavailable-dialog__summary">{{ summary }}</p>
-        <div v-if="notice?.detail" class="view-unavailable-dialog__detail">
+        <div v-if="!phaseConflict && notice?.detail" class="view-unavailable-dialog__detail">
           <span class="view-unavailable-dialog__detail-label">{{ detailLabel }}</span>
           <span class="view-unavailable-dialog__detail-text">{{ notice.detail }}</span>
         </div>
       </div>
 
       <div class="view-unavailable-dialog__actions">
+        <a
+          v-if="freshTab"
+          :href="freshTab"
+          data-testid="view-unavailable-open-tab"
+          target="_blank"
+          rel="noopener noreferrer"
+          referrerpolicy="no-referrer"
+        >{{ isZh ? '在新标签页打开' : 'Open in a new tab' }}</a>
         <VBtn data-testid="view-unavailable-acknowledge" class="view-unavailable-dialog__acknowledge" variant="flat" @click="emit('close')">
           {{ acknowledgeLabel }}
         </VBtn>
@@ -228,8 +250,17 @@ const detailLabel = computed(() => (isZh.value ? '技术详情' : 'Technical det
 
 .view-unavailable-dialog__actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
   justify-content: flex-end;
   padding: 0 20px 18px;
+}
+
+.view-unavailable-dialog__actions a {
+  color: var(--theme-text-primary);
+  padding: 8px;
+  text-decoration: underline;
 }
 
 .view-unavailable-dialog__acknowledge {

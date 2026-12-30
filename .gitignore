@@ -12,3 +12,8 @@
 .DS_Store
 DicomVision-web-v*.zip
 SHA256SUMS-*.txt
+
+# Local build and site overrides
+/.env
+/.env*.local
+/deploy/.env

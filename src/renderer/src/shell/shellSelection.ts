@@ -7,11 +7,15 @@ export interface ShellSelectionInput {
   maxTouchPoints?: number
   pathname?: string
   viewportWidth?: number
+  viewportHeight?: number
+  screenShortEdge?: number
 }
 
 const MOBILE_ROUTE_PATTERN = /^\/m(?:\/|$)/i
 const MOBILE_HOST_PATTERN = /^(m|mobile)\./i
 const MOBILE_WIDTH_MAX = 820
+// Matches the compact landscape layout in MobileWorkspaceShell.vue.
+const LANDSCAPE_PHONE_HEIGHT_MAX = 520
 
 export function isMobileRoute(pathname: string | undefined): boolean {
   return MOBILE_ROUTE_PATTERN.test(pathname ?? '')
@@ -27,8 +31,16 @@ export function shouldAutoUseMobileShell(input: ShellSelectionInput): boolean {
   }
 
   const width = Number(input.viewportWidth)
-  const touchPoints = Number(input.maxTouchPoints ?? 0)
-  return Number.isFinite(width) && width <= MOBILE_WIDTH_MAX && (input.hasCoarsePointer === true || touchPoints > 0)
+  const touch = input.hasCoarsePointer === true || Number(input.maxTouchPoints) > 0
+  if (!touch || !Number.isFinite(width) || width <= 0) return false
+  if (width <= MOBILE_WIDTH_MAX) return true
+
+  // A home-screen launch starts at '/' even when a phone is already rotated.
+  // A short window alone can also be a tablet with its keyboard open.
+  const height = Number(input.viewportHeight)
+  const shortEdge = Number(input.screenShortEdge)
+  return height > 0 && height <= LANDSCAPE_PHONE_HEIGHT_MAX &&
+    shortEdge > 0 && shortEdge <= LANDSCAPE_PHONE_HEIGHT_MAX
 }
 
 export function resolveShellKind(input: ShellSelectionInput): ShellKind {

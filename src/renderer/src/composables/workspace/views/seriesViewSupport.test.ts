@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { FolderSeriesItem } from '../../../types/viewer'
 import {
+  getFourDSourceConflictMessage,
   getSeriesViewAvailability,
   isSeriesViewSupported,
   isSeriesVolumeViewSupported,
@@ -35,6 +36,25 @@ function createSeries(overrides: Partial<FolderSeriesItem> = {}): FolderSeriesIt
 }
 
 describe('series view support', () => {
+  it('uses the server conflict decision only for the affected 4D group', () => {
+    const conflict = createSeries({
+      isFourDSeries: true, viewCapabilities: {
+        '4d': { supported: false, blockedCode: 'phase-source-conflict', blockedReason: 'private location' }
+      }
+    })
+    expect(getFourDSourceConflictMessage(conflict, true)).toContain('新标签页')
+    expect(getFourDSourceConflictMessage(conflict, false)).toContain('new tab')
+    expect(getFourDSourceConflictMessage(conflict, false, false)).not.toMatch(/private|tab/)
+    expect(isSeriesViewSupported(conflict, '4D')).toBe(false)
+    expect(isSeriesViewSupported(conflict, 'Stack')).toBe(true)
+    expect(isSeriesViewSupported(conflict, 'MPR')).toBe(true)
+    expect(getFourDSourceConflictMessage(createSeries({ isFourDSeries: true }), false)).toBeNull()
+    expect(getFourDSourceConflictMessage(undefined, false)).toBeNull()
+    expect(getFourDSourceConflictMessage(createSeries({
+      viewCapabilities: { '4d': { supported: false, blockedCode: 'not-four-d-series' } }
+    }), false)).toBeNull()
+  })
+
   it('supports 3D and MPR for multi-slice image series', () => {
     const series = createSeries()
 

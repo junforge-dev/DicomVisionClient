@@ -2,8 +2,8 @@
 import { computed, ref } from 'vue'
 import AppIcon from '../../AppIcon.vue'
 import PacsProfileForm from './PacsProfileForm.vue'
-import { toApiPacsDicomwebProfile, toApiPacsDimseProfile } from '../../../composables/pacs/pacsProfileApi'
-import { createPacsProfile, pacsAuthLabel, pacsPresetLabel, pacsProfileEndpoint } from '../../../composables/pacs/pacsProfileUtils'
+import { testPacsConnection } from '../../../composables/pacs/pacsProfileApi'
+import { PACS_PROFILE_LIMIT, createPacsProfile, pacsAuthLabel, pacsPresetLabel, pacsProfileEndpoint, pacsSessionNote, patchPacsProfile } from '../../../composables/pacs/pacsProfileUtils'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
 import { type PacsDicomwebProfile, useUiPreferences } from '../../../composables/ui/useUiPreferences'
 
@@ -11,12 +11,7 @@ type PacsTestResult = { ok: boolean; message: string }
 
 const { locale } = useUiLocale()
 const { pacsPreference, setPacsPreference } = useUiPreferences()
-let typedApiModulePromise: Promise<typeof import('../../../services/typedApi')> | null = null
 
-function loadTypedApi(): Promise<typeof import('../../../services/typedApi')> {
-  typedApiModulePromise ??= import('../../../services/typedApi')
-  return typedApiModulePromise
-}
 
 const draftProfile = ref<PacsDicomwebProfile | null>(null)
 const editingProfileId = ref<string | null>(null)
@@ -66,20 +61,23 @@ function updatePreference(patch: Partial<typeof pacsPreference.value>): void {
 }
 
 function updateProfile(profileId: string, patch: Partial<PacsDicomwebProfile>): void {
+  removeTestResults([profileId])
   setPacsPreference({
     ...pacsPreference.value,
     profiles: pacsPreference.value.profiles.map((profile) => (
-      profile.id === profileId ? { ...profile, ...patch } : profile
+      profile.id === profileId ? patchPacsProfile(profile, patch) : profile
     ))
   })
 }
 
 function updateDraftProfile(patch: Partial<PacsDicomwebProfile>): void {
   if (!draftProfile.value) return
-  draftProfile.value = { ...draftProfile.value, ...patch }
+  removeTestResults([draftProfile.value.id])
+  draftProfile.value = patchPacsProfile(draftProfile.value, patch)
 }
 
 function startCreateProfile(): void {
+  if (pacsPreference.value.profiles.length >= PACS_PROFILE_LIMIT) return
   draftProfile.value = createPacsProfile('custom', isZh.value)
   editingProfileId.value = null
 }
@@ -115,6 +113,9 @@ function removeSelectedProfiles(): void {
   if (!removingIds.size || removingIds.size >= pacsPreference.value.profiles.length) {
     return
   }
+  if (!window.confirm(isZh.value
+    ? `删除选中的 ${removingIds.size} 个 PACS 配置？`
+    : `Delete the selected PACS profiles (${removingIds.size})?`)) return
   const nextProfiles = pacsPreference.value.profiles.filter((profile) => !removingIds.has(profile.id))
   setPacsPreference({
     ...pacsPreference.value,
@@ -161,31 +162,14 @@ function removeTestResults(profileIds: string[]): void {
 }
 
 async function testProfile(profile: PacsDicomwebProfile): Promise<void> {
-  testingProfileIds.value = [...new Set([...testingProfileIds.value, profile.id])]
+  if (testingProfileIds.value.includes(profile.id)) return
+  const isCurrent = () => draftProfile.value === profile || pacsPreference.value.profiles.includes(profile)
+  testingProfileIds.value = [...testingProfileIds.value, profile.id]
   removeTestResults([profile.id])
   try {
-    const { postApi } = await loadTypedApi()
-    const response = profile.protocol === 'dimse'
-      ? await postApi('TestDimseConnectionApiV1PacsDimseTestPost', {
-          profile: toApiPacsDimseProfile(profile)
-        })
-      : await postApi('TestDicomwebConnectionApiV1PacsDicomwebTestPost', {
-          profile: toApiPacsDicomwebProfile(profile)
-        })
-    testResults.value = {
-      ...testResults.value,
-      [profile.id]: {
-        ok: response.ok,
-        message: response.message
-      }
-    }
-  } catch (error) {
-    testResults.value = {
-      ...testResults.value,
-      [profile.id]: {
-        ok: false,
-        message: error instanceof Error ? error.message : (isZh.value ? '连接测试失败' : 'Connection test failed')
-      }
+    const result = await testPacsConnection(profile, isZh.value, isCurrent)
+    if (result && isCurrent()) {
+      testResults.value = { ...testResults.value, [profile.id]: result }
     }
   } finally {
     testingProfileIds.value = testingProfileIds.value.filter((id) => id !== profile.id)
@@ -258,11 +242,11 @@ function isTestingProfile(profileId: string): boolean {
       <div class="rounded-[24px] border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] p-4">
         <div class="mb-4 flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
           <div>
-            <div class="text-sm font-semibold text-[var(--theme-text-primary)]">{{ isZh ? 'PACS 配置' : 'PACS Profiles' }}</div>
-            <div class="mt-1 text-xs leading-5 text-[var(--theme-text-secondary)]">{{ isZh ? '勾选配置后，可批量测试或删除。' : 'Select profiles to test or remove them together.' }}</div>
+            <div class="text-sm font-semibold text-[var(--theme-text-primary)]">{{ isZh ? 'PACS 配置' : 'PACS Profiles' }} · {{ pacsPreference.profiles.length }}/{{ PACS_PROFILE_LIMIT }}</div>
+            <div class="mt-1 text-xs leading-5 text-[var(--theme-text-secondary)]">{{ pacsSessionNote(isZh) }}</div>
           </div>
           <div class="flex flex-wrap gap-2">
-            <button type="button" class="theme-button-primary rounded-2xl px-4 py-2 text-sm font-semibold" @click="startCreateProfile">
+            <button type="button" class="theme-button-primary rounded-2xl px-4 py-2 text-sm font-semibold disabled:opacity-50" :disabled="pacsPreference.profiles.length >= PACS_PROFILE_LIMIT" @click="startCreateProfile">
               {{ isZh ? '新增配置' : 'Add Profile' }}
             </button>
             <button

@@ -279,6 +279,43 @@ export function isFourDPhaseDisplayed(tab: ViewerTabItem, phaseKey: string): boo
   )
 }
 
+/** Identify the source on screen independently of a pending slider request. */
+export function resolveFourDSelection(tab: ViewerTabItem, phases = getFourDPhaseItems(tab)) {
+  const raw = tab.fourDPhaseIndex ?? 0
+  const requestedIndex = Math.max(0, Math.min(phases.length - 1, Number.isFinite(raw) ? Math.trunc(raw) : 0))
+  const status = tab.fourDPhaseCache?.[requestedIndex]?.status
+  const unavailable = status === 'loading' || status === 'pending' || status === 'error'
+  let displayedIndex = -1
+  if (!Object.values(tab.viewportViewIds ?? {}).some(Boolean) && !Object.keys(tab.fourDPhaseViewIds ?? {}).length) {
+    // Manifest-only previews do not yet have any live view IDs.
+    if (!unavailable && phases.length) displayedIndex = requestedIndex
+  } else {
+    for (const [index, phase] of phases.entries()) {
+      if (!isFourDPhaseDisplayed(tab, String(phase.phaseIndex))) continue
+      if (displayedIndex !== -1) {
+        // Ambiguous ownership is not a confirmed match.
+        displayedIndex = -1
+        break
+      }
+      displayedIndex = index
+    }
+  }
+  // Legacy single-source previews can omit the series field. A mixed series
+  // with a missing source must not silently open the launch series instead.
+  const source = phases[displayedIndex]?.seriesId
+  const seriesId = displayedIndex < 0 || (!source && phases.some(p => p.seriesId && p.seriesId !== tab.seriesId))
+    ? ''
+    : source ?? tab.seriesId
+  return { requestedIndex, displayedIndex, seriesId, locked: unavailable || requestedIndex !== displayedIndex }
+}
+
+// Shortcuts and direct export commands do not traverse the inert 4D pane.
+export function isFourDReadoutLocked(tab: ViewerTabItem | null | undefined): boolean {
+  return tab?.viewType === '4D' && Boolean(
+    tab.fourDIsPlaying || tab.fourDIsPreloading || resolveFourDSelection(tab).locked
+  )
+}
+
 export function getFourDPhaseDisplayState(
   tab: ViewerTabItem,
   phaseIndex: number,
@@ -309,6 +346,7 @@ export function getFourDPhaseDisplayState(
       ...(cache?.viewportScaleBars ?? {})
     },
     viewportMeasurements: cache?.viewportMeasurements ?? {},
+    viewportAnnotations: cache?.viewportAnnotations ?? {},
     viewportCornerInfos: {
       ...createEmptyMprCornerInfos(),
       ...(cache?.viewportCornerInfos ?? {})

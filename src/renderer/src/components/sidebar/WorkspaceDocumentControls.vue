@@ -46,7 +46,7 @@ const scopeHint = computed(() => t(
 const saveLabel = computed(() => t('保存工作区文档', 'Save workspace document'))
 const openLabel = computed(() => t('打开工作区文档', 'Open workspace document'))
 const locateLabel = computed(() => props.platform === 'web'
-  ? t('导入文件夹', 'Import folder') : t('选择文件夹', 'Choose folder'))
+  ? t('上传文件夹', 'Upload folder') : t('选择文件夹', 'Choose folder'))
 
 function clear() {
   const cancelTransfer = transfer !== null
@@ -190,7 +190,7 @@ async function locate() {
     </div>
     <input ref="input" type="file" hidden accept=".json" data-testid="workspace-file-input" @change="read" @cancel="clear">
     <p v-if="pending !== null" role="status">{{ platform === 'web'
-        ? t('缺少原始 DICOM，工作区未更改。请导入文件夹，然后重试。', 'Original DICOM files are missing. Workspace unchanged. Import the originals folder, then retry.')
+        ? t('缺少原始 DICOM，工作区未更改。请选择原片文件夹，确认上传到影像服务器，然后重试。', 'Original DICOM files are missing. Workspace unchanged. Select the originals folder, confirm the upload to the imaging server and retry.')
         : t('缺少原始 DICOM，工作区未更改。请使用文件夹选择器选择原始数据，然后重试。', 'Original DICOM files are missing. Workspace unchanged. Use the folder picker to select the originals, then retry.') }}</p>
     <div v-if="pending !== null || (working && !writingFile)" class="workspace-file__row">
       <template v-if="pending !== null">

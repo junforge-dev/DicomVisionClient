@@ -1,4 +1,4 @@
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, reactive, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import MobileSettingsOverlay from './MobileSettingsOverlay.vue'
@@ -179,9 +179,9 @@ vi.mock('../../composables/ui/useUiPreferences', () => ({
       Object.assign(settingsState.exportPreference, value)
       settingsState.setExportPreferenceMock(value)
     },
-    setLocale: (value: string) => {
+    setLocale: (value: string, options?: { markInitialSelection?: boolean }) => {
       settingsState.locale = value
-      settingsState.setLocaleMock(value)
+      settingsState.setLocaleMock(value, options)
     },
     setMeasurementStylePreference: (value: typeof settingsState.measurementStylePreference) => {
       Object.assign(settingsState.measurementStylePreference, value)
@@ -225,7 +225,11 @@ vi.mock('../../composables/ui/useUiPreferences', () => ({
         source: 'system',
         wl: 40,
         ww: 400
-      }
+      },
+      ...[700.00049, 699.99951].map(wl => ({
+        id: String(wl), source: 'custom', labels: { 'en-US': 'Narrow', 'zh-CN': '窄窗' },
+        accent: '#fff', ww: 0.0147, wl
+      }))
     ])
   })
 }))
@@ -349,7 +353,7 @@ beforeEach(() => {
   settingsState.mprDefaultViewport = 'mpr-ax'
   settingsState.mprShowReferenceThumbnails = true
   settingsState.orientationLock = 'unlocked'
-  settingsState.pacsPreference = {
+  settingsState.pacsPreference = reactive({
     activeProfileId: 'orthanc-local',
     enabled: false,
     localSourceEnabled: true,
@@ -375,7 +379,7 @@ beforeEach(() => {
         wadoPath: '/dicom-web'
       }
     ]
-  }
+  })
   settingsState.roiStatOptions = [
     { key: 'mean', label: 'Mean', enabled: true },
     { key: 'max', label: 'Max', enabled: true },
@@ -461,6 +465,16 @@ describe('MobileSettingsOverlay', () => {
       expect(decimals.value).toBe('auto')
     } finally { wrapper.unmount() }
   })
+
+  it.each(['zh-CN', 'en-US'])('keeps near-identical preset levels distinguishable in %s', async locale => {
+    settingsState.locale = locale
+    const wrapper = mountSettings()
+    await wrapper.get('[data-testid="mobile-settings-nav-window-color"]').trigger('click')
+    const labels = wrapper.findAll('[data-testid="mobile-settings-window"] small').map(row => row.text())
+    expect(labels).toEqual(['WW 1500 / WL -600', 'WW 400 / WL 40', 'WW 0.0147 / WL 700.00049', 'WW 0.0147 / WL 699.99951'])
+    wrapper.unmount()
+  })
+
   it('exposes the existing session connection controls from AI settings', async () => {
     const wrapper = mountSettings()
     await wrapper.get('[data-testid="mobile-settings-nav-ai"]').trigger('click')
@@ -469,6 +483,37 @@ describe('MobileSettingsOverlay', () => {
     await wrapper.get('input[type="password"]').setValue('session-access')
     expect(wrapper.get('[data-testid="ai-connect"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
+  })
+
+  it('supports session-only PACS credentials for new and existing accounts and keeps errors private', async () => {
+    const wrapper = mountSettings()
+    try {
+      await wrapper.get('[data-testid="mobile-settings-nav-pacs"]').trigger('click')
+      await wrapper.get('[data-testid="mobile-settings-pacs-profile-edit"]').trigger('click')
+      const form = () => wrapper.get('[data-testid="mobile-settings-pacs-edit-form"]')
+      await form().get('select[data-testid="mobile-pacs-auth"]').setValue('bearer')
+      expect(settingsState.pacsPreference.profiles[0].authType).toBe('bearer')
+      const token = form().get('input[type="password"]')
+      expect(token.attributes('autocomplete')).toBe('off')
+      await token.setValue('example-token')
+      postApiMock.mockRejectedValueOnce(new Error('example-token'))
+      await wrapper.get('[data-testid="mobile-settings-pacs-profile-test"]').trigger('click')
+      await flushPromises()
+      expect(postApiMock.mock.calls[0][1].profile).toMatchObject({ bearerToken: 'example-token', password: null, username: null })
+      expect(wrapper.text()).not.toContain('example-token')
+      await form().get('[data-testid="mobile-settings-pacs-profile-base-url"]').setValue('https://new.example')
+      expect((form().get('input[type="password"]').element as HTMLInputElement).value).toBe('')
+      await wrapper.get('[data-testid="mobile-settings-pacs-add"]').trigger('click')
+      const draft = () => wrapper.get('[data-testid="mobile-settings-pacs-draft"]')
+      await draft().get('select[data-testid="mobile-pacs-auth"]').setValue('bearer')
+      expect(draft().get('input[type="password"]').attributes('autocomplete')).toBe('off')
+      await draft().get('input[type="password"]').setValue('new-token')
+      await draft().get('select[data-testid="mobile-pacs-auth"]').setValue('basic')
+      expect((draft().get('input[type="password"]').element as HTMLInputElement).value).toBe('')
+      await draft().get('[data-testid="mobile-settings-pacs-draft-test"]').trigger('click')
+      await flushPromises()
+      expect(postApiMock).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
   })
 
   it('updates mobile settings and selected web viewer preferences', async () => {
@@ -575,7 +620,7 @@ describe('MobileSettingsOverlay', () => {
     await wrapper.get('[data-testid="mobile-settings-gesture-sensitivity"]').setValue('2')
     await wrapper.findAll('[data-testid="mobile-settings-orientation-lock"]')[2].trigger('click')
 
-    expect(settingsState.setLocaleMock).toHaveBeenCalledWith('en-US')
+    expect(settingsState.setLocaleMock).toHaveBeenCalledWith('en-US', { markInitialSelection: true })
     expect(settingsState.locale).toBe('en-US')
     expect(settingsState.themeId).toBe('clinical-light')
     expect(settingsState.selectedWindowPresetId).toBe('soft')

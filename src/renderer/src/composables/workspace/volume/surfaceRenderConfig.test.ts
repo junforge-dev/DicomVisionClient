@@ -7,6 +7,14 @@ import {
 } from './surfaceRenderConfig'
 
 describe('surfaceRenderConfig', () => {
+  it.each([7677.405, -2876.25, 0.0018119637686759235])('preserves the server threshold %f in source units', isoValue => {
+    expect(normalizeSurfaceRenderConfig({ isoValue }).isoValue).toBe(isoValue)
+  })
+
+  it.each([Number.NaN, Infinity, -Infinity, Number.MAX_VALUE])('rejects unsupported thresholds %f', isoValue => {
+    expect(normalizeSurfaceRenderConfig({ isoValue }).isoValue).toBe(240)
+  })
+
   it('defaults to the bone surface preset', () => {
     expect(createDefaultSurfaceRenderConfig()).toMatchObject({
       preset: 'bone',

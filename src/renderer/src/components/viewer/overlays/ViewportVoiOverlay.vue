@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { MPR_SEGMENTATION_OFFLINE } from '../../../composables/workspace/segmentation/mprSegmentationDelivery'
+import { MPR_GESTURE_PREVIEW } from '../../../composables/workspace/segmentation/mprGesturePreview'
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { matchesThreshold } from '../../../composables/measurements/mprSegmentationThreshold'
 import type { OverlayImageFrame } from './overlayGeometry'
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import { dispatchWorkspaceStatusToast } from '../../../composables/workspace/tasks/workspaceStatus'
@@ -61,6 +64,8 @@ const props = withDefaults(
     petSegmentation?: boolean
     viewportTransform?: ViewTransformInfo | null
     viewportKey: string
+    viewId?: string | null
+    volumeVersion?: string | null
   }>(),
   {
     activeOperation: '',
@@ -91,6 +96,7 @@ type DragState =
       label: string
       thresholdHu: number
       thresholdValue: number
+      upperThreshold?: number
       thresholdMode: MprThresholdRegion['thresholdMode']
       thresholdPercentMax: number
       thresholdPercentile: number
@@ -139,11 +145,13 @@ type DragState =
 interface ThresholdCreationDefaults {
   thresholdHu: number
   thresholdValue: number
+  upperThreshold?: number
   thresholdMode: MprThresholdRegion['thresholdMode']
   thresholdPercentMax: number
   thresholdPercentile: number
 }
 
+const sharedPreview = inject(MPR_GESTURE_PREVIEW, null)
 let regionSequence = 0
 let voiSequence = 0
 const overlayRef = ref<HTMLDivElement | null>(null)
@@ -153,7 +161,9 @@ const dragState = ref<DragState | null>(null)
 const consumedPointerId = ref<number | null>(null)
 const draftConfig = ref<MprSegmentationConfig | null>(null)
 const pendingThresholdDisplayBoxes = ref(new Map<string, MprThresholdRegionBox>())
-const sortedHuCache = new Map<string, number[]>()
+// Sample arrays are replaced by each server snapshot, even for identical plane geometry.
+const sampleCache = new WeakMap<number[], { id: number; sorted?: number[] }>()
+let nextSampleId = 0
 const MIN_THRESHOLD_REGION_SOURCE_PX = 6
 const MIN_THRESHOLD_REGION_MM = 2
 const MIN_VOI_RADIUS_SOURCE_PX = 4
@@ -173,7 +183,8 @@ const normalizedOperation = computed(() =>
 )
 const isThresholdMode = computed(() => normalizedOperation.value === 'segmentation:threshold')
 const isVoiMode = computed(() => normalizedOperation.value === 'segmentation:voi')
-const canEdit = computed(() => Boolean(props.editable && !props.isOblique && props.mprPlane && mprViewportKey.value))
+const offline = inject(MPR_SEGMENTATION_OFFLINE, ref(false))
+const canEdit = computed(() => Boolean(!offline.value && props.editable && !props.isOblique && props.mprPlane && mprViewportKey.value))
 const canEditThreshold = computed(() => canEdit.value && isThresholdMode.value)
 const canCreateOrSelectVoi = computed(() => canEdit.value && props.isActive && isVoiMode.value)
 const canSelectExistingSegmentation = computed(() => canEdit.value && normalizedConfig.value.enabled)
@@ -186,7 +197,8 @@ const canReceivePointerEvents = computed(() => canInteract.value || canSelectExi
 const isZh = computed(() => locale.value === 'zh-CN')
 
 const normalizedConfig = computed(() =>
-  draftConfig.value ?? normalizeMprSegmentationConfig(props.config ?? createDefaultMprSegmentationConfig())
+  sharedPreview?.read(mprViewportKey.value, props.viewId) ??
+    draftConfig.value ?? normalizeMprSegmentationConfig(props.config ?? createDefaultMprSegmentationConfig())
 )
 const isPetSegmentation = computed(() =>
   props.petSegmentation ||
@@ -525,6 +537,7 @@ function thresholdRegionSignature(region: MprThresholdRegion): string {
     region.thresholdMode,
     region.thresholdHu,
     region.thresholdValue,
+    region.upperThreshold,
     region.thresholdPercentMax,
     region.thresholdPercentile,
     region.color,
@@ -555,14 +568,13 @@ const activeHighlighterConfigSignature = computed(() => {
   return region ? thresholdRegionSignature(region) : ''
 })
 
-function samplePointsSignature(points: number[]): string {
-  let hash = 2166136261
-  for (let index = 0; index < points.length; index += 1) {
-    const scaled = Math.round(Number(points[index]) * 1000)
-    hash ^= Number.isFinite(scaled) ? scaled : 0
-    hash = Math.imul(hash, 16777619) >>> 0
+function sampleSnapshot(points: number[]) {
+  let snapshot = sampleCache.get(points)
+  if (!snapshot) {
+    snapshot = { id: ++nextSampleId }
+    sampleCache.set(points, snapshot)
   }
-  return hash.toString(36)
+  return snapshot
 }
 
 function worldPointsSignature(points: MprSegmentationOverlayWorldPoint[]): string {
@@ -581,6 +593,8 @@ function overlayRegionsSignature(regions: MprSegmentationOverlayRegion[]): strin
       region.regionId,
       region.visible ? 1 : 0,
       region.sampleRevision ?? 0,
+      region.samples?.totalCount,
+      region.samples?.sampledCount,
       region.guideAuthoritative ? 1 : 0,
       region.guideIntersectsPlane === false ? 0 : 1,
       guidePoints
@@ -589,7 +603,7 @@ function overlayRegionsSignature(regions: MprSegmentationOverlayRegion[]): strin
       worldPointsSignature(guideWorldPoints),
       contourWorldPoints.map(worldPointsSignature).join('/'),
       points.length,
-      samplePointsSignature(points)
+      points.length ? sampleSnapshot(points).id : 0
     ].join(':')
   }).join('|')
 }
@@ -723,17 +737,10 @@ function hexToRgba(color: string, alpha: number): string {
   return `rgba(${red}, ${green}, ${blue}, ${Math.max(0, Math.min(1, alpha))})`
 }
 
-function normalizeOverlaySampleRevision(region: MprSegmentationOverlayRegion): number {
-  const revision = Number(region.sampleRevision ?? 0)
-  return Number.isFinite(revision) ? revision : 0
-}
-
-function getSortedHuValues(region: MprSegmentationOverlayRegion): number[] {
-  const points = region.samples?.points ?? []
-  const cacheKey = `${region.regionId}:${normalizeOverlaySampleRevision(region)}:${points.length}`
-  const cached = sortedHuCache.get(cacheKey)
-  if (cached) {
-    return cached
+function getSortedHuValues(points: number[]): number[] {
+  const snapshot = sampleSnapshot(points)
+  if (snapshot.sorted) {
+    return snapshot.sorted
   }
   const values: number[] = []
   for (let index = 2; index < points.length; index += 3) {
@@ -743,10 +750,7 @@ function getSortedHuValues(region: MprSegmentationOverlayRegion): number[] {
     }
   }
   values.sort((left, right) => left - right)
-  if (sortedHuCache.size > 32) {
-    sortedHuCache.clear()
-  }
-  sortedHuCache.set(cacheKey, values)
+  snapshot.sorted = values
   return values
 }
 
@@ -767,16 +771,16 @@ function percentileFromSortedValues(values: number[], percentile: number): numbe
 }
 
 function getPreviewThresholdHu(region: MprThresholdRegion, overlayRegion: MprSegmentationOverlayRegion): number {
-  const sortedValues = getSortedHuValues(overlayRegion)
+  if (region.thresholdMode !== 'percentile' && region.thresholdMode !== 'percentMax') {
+    return region.thresholdValue ?? region.thresholdHu
+  }
+  const sortedValues = getSortedHuValues(overlayRegion.samples?.points ?? [])
   if (region.thresholdMode === 'percentMax') {
     const maximum = sortedValues.at(-1)
     const percent = Math.max(0, Math.min(100, Number(region.thresholdPercentMax ?? 40)))
     return maximum != null
       ? maximum * percent / 100
       : region.stats?.effectiveThresholdValue ?? region.stats?.effectiveThresholdHu ?? region.thresholdValue ?? region.thresholdHu
-  }
-  if (region.thresholdMode !== 'percentile') {
-    return region.thresholdValue ?? region.thresholdHu
   }
   return percentileFromSortedValues(sortedValues, region.thresholdPercentile) ?? region.stats?.effectiveThresholdHu ?? region.thresholdHu
 }
@@ -1096,14 +1100,13 @@ function drawHighlightCanvasLayer(canvas: HTMLCanvasElement | null, includeRegio
     if (points.length < 3) {
       continue
     }
-    const thresholdHu = getPreviewThresholdHu(region, overlayRegion)
     const sampleCount = Math.floor(points.length / 3)
     const sampledCount = Number(overlayRegion.samples?.sampledCount ?? sampleCount)
     const totalCount = Number(overlayRegion.samples?.totalCount ?? sampleCount)
-    const hasCompleteMask = Number.isFinite(sampledCount) && Number.isFinite(totalCount) && sampledCount >= totalCount
-    if (!hasCompleteMask) {
+    if (points.length % 3 !== 0 || sampleCount !== sampledCount || sampledCount !== totalCount) {
       continue
     }
+    const thresholdHu = getPreviewThresholdHu(region, overlayRegion)
     const { clippedRect } = currentProjection
     const qualifiedSamples = new Map<string, { sourceCol: number; sourceRow: number }>()
     for (let sampleIndex = 0; sampleIndex < sampleCount; sampleIndex += 1) {
@@ -1111,7 +1114,7 @@ function drawHighlightCanvasLayer(canvas: HTMLCanvasElement | null, includeRegio
       const sourceX = Number(points[index])
       const sourceY = Number(points[index + 1])
       const hu = Number(points[index + 2])
-      if (!Number.isFinite(sourceX) || !Number.isFinite(sourceY) || !Number.isFinite(hu) || hu <= thresholdHu) {
+      if (!Number.isFinite(sourceX) || !Number.isFinite(sourceY) || !matchesThreshold(hu, thresholdHu, region.upperThreshold)) {
         continue
       }
       const canvasPoint = projectSourcePixel(sourceX, sourceY)
@@ -1227,6 +1230,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  finishGesture(true, false)
   if (stableHighlightRenderRaf != null && typeof window !== 'undefined') {
     window.cancelAnimationFrame(stableHighlightRenderRaf)
   }
@@ -1348,6 +1352,7 @@ function getThresholdCreationDefaults(): ThresholdCreationDefaults {
   return {
     thresholdHu: selected?.thresholdHu ?? DEFAULT_MPR_SEGMENTATION_THRESHOLD_HU,
     thresholdValue: selected?.thresholdValue ?? selected?.thresholdHu ?? DEFAULT_MPR_SEGMENTATION_THRESHOLD_HU,
+    ...(selected?.upperThreshold !== undefined && { upperThreshold: selected.upperThreshold }),
     thresholdMode: selected?.thresholdMode ?? 'hu',
     thresholdPercentMax: selected?.thresholdPercentMax ?? 40,
     thresholdPercentile: selected?.thresholdPercentile ?? 80
@@ -1368,6 +1373,13 @@ function resolveDragConfigActionType(actionType: 'move' | 'end'): MprSegmentatio
 
 function emitConfig(config: MprSegmentationConfig, actionType: MprSegmentationConfigActionType = 'end'): void {
   const normalized = normalizeMprSegmentationConfig(config)
+  if (actionType === 'local' && dragState.value) {
+    previewed = true
+    if (preview) {
+      preview.preview(normalized)
+      return
+    }
+  }
   draftConfig.value = normalized
   emit('configChange', normalized, actionType)
 }
@@ -1500,9 +1512,72 @@ function upsertVoiSphere(
   )
 }
 
+type DragPreview = ReturnType<NonNullable<typeof sharedPreview>['begin']>
+let preview: DragPreview = null
+let original: MprSegmentationConfig | null = null
+let originalBoxes: Map<string, MprThresholdRegionBox> | null = null
+let previewed = false
+
+function blockSecondPointer(event: PointerEvent): boolean {
+  if (!dragState.value && consumedPointerId.value === null && !sharedPreview?.busy()) return false
+  event.preventDefault()
+  event.stopPropagation()
+  return true
+}
+
+function release(pointerId: number): void {
+  const el = overlayRef.value
+  if (el?.hasPointerCapture?.(pointerId)) el.releasePointerCapture(pointerId)
+}
+
+function finishGesture(cancelled: boolean, sameTarget = true): void {
+  const state = dragState.value
+  if (!state) return
+  // Releasing capture can itself dispatch lostpointercapture.
+  dragState.value = null
+  preview?.close()
+  preview = null
+  if (cancelled) {
+    draftConfig.value = null
+    pendingThresholdDisplayBoxes.value = sameTarget && originalBoxes ? originalBoxes : new Map()
+    // A standalone overlay's host may already have applied a local event.
+    if (sameTarget && !sharedPreview && previewed && original) emitConfig(original, 'local')
+  }
+  original = null
+  originalBoxes = null
+  previewed = false
+  release(state.pointerId)
+}
+
+function cancelGesture(event: PointerEvent): void {
+  if (event.pointerId === consumedPointerId.value) {
+    consumedPointerId.value = null
+    release(event.pointerId)
+  } else if (event.pointerId === dragState.value?.pointerId) {
+    finishGesture(true)
+  }
+}
+
+// A drag belongs to the grid and tool on which it started. In particular a
+// phone rotation must not reinterpret its last point on the resized canvas.
+watch(offline, blocked => {
+  if (blocked) finishGesture(true, false)
+}, { flush: 'sync' })
+watch([() => props.viewId, () => props.volumeVersion, mprViewportKey, () => props.config?.clientRevision],
+  () => finishGesture(true, false))
+watch([highlighterFrameSignature, highlighterPlaneSignature, highlighterTransformSignature,
+  normalizedOperation, canEdit], () => finishGesture(true))
+
 function beginDrag(event: PointerEvent, state: DragState): void {
   event.preventDefault()
   event.stopPropagation()
+  original = normalizedConfig.value
+  preview = sharedPreview?.begin(mprViewportKey.value, props.viewId, original.clientRevision) ?? null
+  if (sharedPreview && !preview) {
+    original = null
+    return
+  }
+  originalBoxes = pendingThresholdDisplayBoxes.value
   consumedPointerId.value = null
   dragState.value = state
   overlayRef.value?.setPointerCapture(event.pointerId)
@@ -1521,8 +1596,8 @@ function endConsumedPointer(event: PointerEvent): boolean {
   }
   event.preventDefault()
   event.stopPropagation()
-  overlayRef.value?.releasePointerCapture(event.pointerId)
   consumedPointerId.value = null
+  release(event.pointerId)
   return true
 }
 
@@ -1538,6 +1613,7 @@ function notifySegmentationLimitReached(kind: 'threshold' | 'voi'): void {
 }
 
 function beginCreate(event: PointerEvent): void {
+  if (blockSecondPointer(event)) return
   event.preventDefault()
   event.stopPropagation()
   const point = getPoint(event)
@@ -1623,6 +1699,7 @@ function beginMoveThreshold(event: PointerEvent, item: RegionProjectionItem): vo
 }
 
 function beginResizeThreshold(event: PointerEvent, handle: ThresholdResizeHandle): void {
+  if (blockSecondPointer(event)) return
   const point = getPoint(event)
   const plane = props.mprPlane
   const selectedProjection = selectedRegionProjection.value
@@ -1646,6 +1723,7 @@ function beginResizeThreshold(event: PointerEvent, handle: ThresholdResizeHandle
 }
 
 function beginMoveVoi(event: PointerEvent): void {
+  if (blockSecondPointer(event)) return
   const point = getPoint(event)
   const target = (event.currentTarget as SVGElement | null)?.dataset.voiId
   const sphere = normalizedConfig.value.voiSpheres.find((candidate) => candidate.id === target)
@@ -1667,6 +1745,7 @@ function beginMoveVoi(event: PointerEvent): void {
 }
 
 function beginResizeVoi(event: PointerEvent): void {
+  if (blockSecondPointer(event)) return
   const sphere = selectedVoiSphere.value
   if (!sphere || !canEditSelectedVoi.value) {
     return
@@ -1756,7 +1835,9 @@ function updateDrag(event: PointerEvent, actionType: 'move' | 'end'): void {
   const point = getPoint(event)
   const plane = props.mprPlane
   const viewportKey = mprViewportKey.value
-  if (!state || state.pointerId !== event.pointerId || !point || !plane || !viewportKey) {
+  if (!state || state.pointerId !== event.pointerId) return
+  if (!point || !plane || !viewportKey || (preview && !preview.valid())) {
+    finishGesture(true, false)
     return
   }
 
@@ -1776,6 +1857,7 @@ function updateDrag(event: PointerEvent, actionType: 'move' | 'end'): void {
         label: state.label,
         thresholdHu: state.thresholdHu,
         thresholdValue: state.thresholdValue,
+        upperThreshold: state.upperThreshold,
         thresholdMode: state.thresholdMode,
         thresholdPercentMax: state.thresholdPercentMax,
         thresholdPercentile: state.thresholdPercentile,
@@ -1927,11 +2009,11 @@ function endDrag(event: PointerEvent): void {
   event.preventDefault()
   event.stopPropagation()
   updateDrag(event, 'end')
-  overlayRef.value?.releasePointerCapture(event.pointerId)
-  dragState.value = null
+  finishGesture(false)
 }
 
 function handleThresholdRegionPointerDown(event: PointerEvent, item: RegionProjectionItem): void {
+  if (blockSecondPointer(event)) return
   event.preventDefault()
   event.stopPropagation()
   if (item.region.id !== normalizedConfig.value.selectedRegionId || !isThresholdMode.value) {
@@ -1956,7 +2038,8 @@ function handleThresholdRegionPointerDown(event: PointerEvent, item: RegionProje
     data-testid="viewport-segmentation-overlay"
     @pointermove="handlePointerMove"
     @pointerup="endDrag"
-    @pointercancel="endDrag"
+    @pointercancel="cancelGesture"
+    @lostpointercapture.self="cancelGesture"
   >
     <canvas
       ref="stableHighlightCanvasRef"

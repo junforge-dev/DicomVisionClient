@@ -4,6 +4,8 @@ import type { FolderSeriesItem, ViewerTabItem } from '../../../types/viewer'
 import { bindWorkspaceSources, decodeWorkspaceDocument, encodeWorkspaceDocument, type StackWorkspaceEntry, type WorkspaceDocument } from '../../../rendering/workspace/workspaceDocument'
 import { createTab } from '../views/viewerWorkspaceTabs'
 import { isPetSeries } from '../views/seriesViewSupport'
+import { retainWorkspaceReferences } from '../../../services/workspaceIdentity'
+import { isVolumeDataVersion } from '../../../rendering/presentedExportFrame'
 
 interface MeasurementCommit { commit():void; rollback():void }
 
@@ -11,7 +13,7 @@ interface Options {
   series:Ref<FolderSeriesItem[]>; tabs:Ref<ViewerTabItem[]>; active:Ref<string>; selected:Ref<string>
   externalBusy:Readonly<Ref<boolean>>; scope:()=>string
   identify:(ids:string[], signal:AbortSignal)=>Promise<SourceIdentity[]>
-  tags:(id:string,index:number,signal:AbortSignal)=>Promise<DicomTagsResponse>
+  tags:(id:string,index:number,signal:AbortSignal,expectedDataVersion?:string)=>Promise<DicomTagsResponse>
   captureStack:(tab:ViewerTabItem,signal:AbortSignal)=>Promise<Omit<StackWorkspaceEntry,'source'|'type'>|null>
   stageStack:(series:FolderSeriesItem,entry:StackWorkspaceEntry,signal:AbortSignal)=>Promise<{
     tab:ViewerTabItem;dispose:()=>void|Promise<void>;edits?:MeasurementCommit
@@ -39,7 +41,9 @@ export function useWorkspaceDocumentAccess(o:Options) {
   const supported=computed(()=>o.series.value.length>0 && o.series.value.length<=128 &&
     o.series.value.every(eligible) && o.tabs.value.length<=64 &&
     o.tabs.value.every(t=>stack(t) ? t.viewId && t.imageSrc?.startsWith(`slice:${t.viewId}:`) :
-      t.viewType==='Tag' && !t.tagIsLoading && !t.tagLoadError && t.tagTotal===o.series.value.find(s=>s.seriesId===t.seriesId)?.instanceCount))
+      t.viewType==='Tag' && !t.tagIsLoading && !t.tagLoadError && o.series.value.some(s=>
+        s.seriesId===t.seriesId && t.tagTotal===s.instanceCount &&
+        (s.dataVersion===undefined || (t.tagSourceStatus==='verified' && t.tagDataVersion===s.dataVersion)))))
   const canSave=computed(()=>supported.value && !o.externalBusy.value && !busy.value)
   async function operation<T>(run:(signal:AbortSignal,check:()=>void,finishWatching:()=>void)=>Promise<T>, trackView=true) {
     if (disposed || controller || o.externalBusy.value) fail('workspace-busy')
@@ -59,6 +63,9 @@ export function useWorkspaceDocumentAccess(o:Options) {
     finally {stop();controller=null;busy.value=false}
   }
   async function identities(items:FolderSeriesItem[],signal:AbortSignal) {
+    // Both saving and restoring a project verify its sources on the server.
+    // That request upgrades an anonymous workspace before any project depends on it.
+    retainWorkspaceReferences()
     const result=await o.identify(items.map(s=>s.seriesId),signal)
     if (result.length!==items.length || result.some((r,i)=>r.seriesId!==items[i].seriesId ||
         r.instanceCount!==items[i].instanceCount || !/^[a-f0-9]{64}$/.test(r.fingerprint))) fail('workspace-changed')
@@ -129,11 +136,15 @@ export function useWorkspaceDocumentAccess(o:Options) {
             tabs.push(staged.tab)
             continue
           }
-          const data=await o.tags(s.seriesId,entry.index,signal)
+          const data=await o.tags(s.seriesId,entry.index,signal,s.dataVersion)
           check()
-          if (data.seriesId!==s.seriesId || data.index!==entry.index || data.total!==s.instanceCount || !Array.isArray(data.items))
+          if (data.seriesId!==s.seriesId || data.index!==entry.index || data.total!==s.instanceCount || !Array.isArray(data.items) ||
+              (s.dataVersion!==undefined && s.dataVersion!==data.dataVersion) ||
+              (data.dataVersion!==undefined && !isVolumeDataVersion(data.dataVersion)))
             fail('workspace-changed')
           tabs.push({...createTab(s,'Tag'),tagIndex:data.index,tagTotal:data.total,
+            tagSelectedIndex:data.index,tagDataVersion:data.dataVersion,tagVersionRequired:data.dataVersion!==undefined,
+            tagSourceStatus:data.dataVersion?'verified':'unverified',
             tagItems:data.items!.map(t=>({...t,depth:t.depth??0})),tagFilePath:data.filePath??null,
             tagSopInstanceUid:data.sopInstanceUid??null,tagInstanceNumber:data.instanceNumber??null})
         }

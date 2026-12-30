@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
+import { numericStackId } from '../../../composables/workspace/slices/numericStackPlayback'
+import { usePaintedStack } from '../../../composables/workspace/slices/usePaintedStack'
+import { getSliceViewport, subscribeStackNavigation } from '../../../rendering/slice/runtime'
 import AppIcon from '../../AppIcon.vue'
 import ViewerCanvasStage from './ViewerCanvasStage.vue'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
@@ -17,9 +20,11 @@ import {
   COMPARE_STACK_SOURCE_PANE_KEY,
   createComparePaneRecord
 } from '../../../composables/workspace/views/viewerWorkspaceTabs'
+import { sourceLocation, type SeriesPosition } from '../../sidebar/seriesPositions'
 
 const props = defineProps<{
   activeTab: ViewerTabItem
+  sourcePositions?: Map<string, SeriesPosition>
   activeOperation: string
   activeViewportKey: string
   getAnnotations: (viewportKey: string) => AnnotationOverlay[]
@@ -28,8 +33,10 @@ const props = defineProps<{
   getDraftMeasurementMode: (viewportKey: string) => DraftMeasurementMode | null
   getDraftMeasurement: (viewportKey: string) => MeasurementDraft | null
   getMeasurements: (viewportKey: string) => MeasurementOverlay[]
-  getStarredSliceCount?: (seriesId: string) => number
-  isSliceStarred?: (seriesId: string, sliceIndex: number) => boolean
+  getStarredSliceCount?: (seriesId: string, pane: string) => number
+  isSliceStarred?: (seriesId: string, sliceIndex: number, pane: string) => boolean
+  isCheckingStar?: (seriesId: string, pane: string) => boolean
+  starSourceIndex?: (seriesId: string, pane: string) => number | null
 }>()
 
 const { locale, viewerCopy } = useUiLocale()
@@ -56,12 +63,13 @@ const emit = defineEmits<{
   updateAnnotationText: [payload: { viewportKey: string; annotationId: string; text: string }]
   toggleSliceStar: [payload: { viewportKey: string; seriesId: string; sliceIndex: number }]
   viewportClick: [viewportKey: string]
-  viewportWheel: [payload: { viewportKey: string; deltaY: number; exact?: boolean; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }]
+  viewportWheel: [payload: { viewportKey: string; deltaY: number; exact?: boolean; compareSlice?: number; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }]
 }>()
 
 interface ComparePaneView {
   key: CompareStackPaneKey
   badge: string
+  viewId: string
   seriesId: string
   title: string
   imageSrc: string
@@ -81,14 +89,33 @@ function getPaneRenderRevision(paneKey: CompareStackPaneKey): number | null {
 const sliderValues = ref<Record<CompareStackPaneKey, number>>(createComparePaneRecord(() => 1))
 const activeSliderKeys = ref<Record<CompareStackPaneKey, boolean>>(createComparePaneRecord(() => false))
 
+const { paintedLabel, starIndex } = usePaintedStack()
+function paneLabel(key: CompareStackPaneKey): string {
+  return paintedLabel(numericStackId(props.activeTab, key), props.activeTab.compareSliceLabels?.[key] ?? '')
+}
+
+function paneTitle(key: CompareStackPaneKey, index: number): string {
+  const id = props.activeTab.compareSeriesIds?.[key] ?? (index === 0 ? props.activeTab.seriesId : '')
+  const position = props.sourcePositions?.get(id)
+  if (position) {
+    return position.numbered || position.sharedTitle
+      ? sourceLocation(position, isZh.value, position.sharedTitle) + ' · ' + position.name
+      : position.name
+  }
+  const title = props.activeTab.compareSeriesTitles?.[key] || (index === 0 ? props.activeTab.seriesTitle : '')
+  return title && title !== id && title !== props.activeTab.seriesInstanceUid
+    ? title : isZh.value ? '对比序列' : 'Compare Series'
+}
+
 const panes = computed<ComparePaneView[]>(() =>
   COMPARE_STACK_PANE_KEYS.map((key, index) => ({
     key,
     badge: index === 0 ? 'A' : 'B',
+    viewId: props.activeTab.compareViewIds?.[key] ?? '',
     seriesId: props.activeTab.compareSeriesIds?.[key] ?? (index === 0 ? props.activeTab.seriesId : ''),
-    title: props.activeTab.compareSeriesTitles?.[key] || (index === 0 ? props.activeTab.seriesTitle : 'Compare Series'),
+    title: paneTitle(key, index),
     imageSrc: props.activeTab.compareImages?.[key] ?? '',
-    sliceLabel: props.activeTab.compareSliceLabels?.[key] ?? ''
+    sliceLabel: paneLabel(key)
   }))
 )
 
@@ -107,12 +134,37 @@ function parseSliceInfo(sliceLabel: string): SliceInfo {
 }
 
 const sliceInfos = computed<Record<CompareStackPaneKey, SliceInfo>>(() =>
-  createComparePaneRecord((paneKey) => parseSliceInfo(props.activeTab.compareSliceLabels?.[paneKey] ?? ''))
+  createComparePaneRecord((paneKey) => parseSliceInfo(paneLabel(paneKey)))
 )
 
 const isScrollSynced = computed(() => props.activeTab.compareSyncScroll !== false)
 const syncedSliderPane = computed(() => panes.value[0] ?? null)
 const syncedSliceInfo = computed(() => sliceInfos.value[COMPARE_STACK_SOURCE_PANE_KEY])
+
+function requestedLayer(key: CompareStackPaneKey): number | undefined {
+  const id = numericStackId(props.activeTab, key)
+  const requested = id ? getSliceViewport(id)?.requestedIndex : undefined
+  return requested == null ? undefined : requested + 1
+}
+
+function displayedLayer(key: CompareStackPaneKey): number {
+  return !numericStackId(props.activeTab, key) && activeSliderKeys.value[key] ? sliderValues.value[key] : sliceInfos.value[key].current
+}
+
+function sliderValueText(key: CompareStackPaneKey): string | undefined {
+  const shown = displayedLayer(key)
+  const target = sliderValues.value[key]
+  return shown === target ? undefined : viewerCopy.value.loadingSlice(target, sliceInfos.value[key].total, shown)
+}
+
+// Failure, cancellation and a cached return can leave the visible label unchanged.
+onScopeDispose(subscribeStackNavigation(id => {
+  for (const key of COMPARE_STACK_PANE_KEYS) {
+    if (props.activeTab.compareViewIds?.[key] === id) {
+      sliderValues.value[key] = requestedLayer(key) ?? sliceInfos.value[key].current
+    }
+  }
+}))
 
 function clampSliceValue(value: number, total: number): number {
   return Math.min(Math.max(value, 1), total)
@@ -121,16 +173,18 @@ function clampSliceValue(value: number, total: number): number {
 function syncInactiveSliderValues(values = sliceInfos.value): void {
   COMPARE_STACK_PANE_KEYS.forEach((key) => {
     if (!activeSliderKeys.value[key]) {
-      sliderValues.value[key] = clampSliceValue(values[key].current, values[key].total)
+      sliderValues.value[key] = clampSliceValue(requestedLayer(key) ?? values[key].current, values[key].total)
     }
   })
 }
 
 watch(sliceInfos, (values) => syncInactiveSliderValues(values), { immediate: true })
 
+let untouchedSlider: CompareStackPaneKey | null = null
 watch(
-  () => props.activeTab.key,
+  [() => props.activeTab.key, isScrollSynced],
   () => {
+    untouchedSlider = null
     activeSliderKeys.value = createComparePaneRecord(() => false)
     syncInactiveSliderValues()
   }
@@ -138,11 +192,19 @@ watch(
 
 function beginSliceSliderDrag(paneKey: CompareStackPaneKey): void {
   activeSliderKeys.value[paneKey] = true
+  untouchedSlider = paneKey
 }
 
-function endSliceSliderDrag(paneKey: CompareStackPaneKey): void {
+function endSliceSliderDrag(paneKey: CompareStackPaneKey, pointerUp = false): void {
   const sliceInfo = sliceInfos.value[paneKey]
-  sliderValues.value[paneKey] = clampSliceValue(sliderValues.value[paneKey], sliceInfo.total)
+  const requested = requestedLayer(paneKey)
+  // Clicking an unchanged thumb emits no native input. The other side may
+  // still need this destination after a one-sided transfer failure.
+  if (pointerUp && untouchedSlider === paneKey && isScrollSynced.value && requested != null) {
+    emit('viewportWheel', { viewportKey: paneKey, deltaY: 0, exact: true, compareSlice: requested })
+  }
+  untouchedSlider = null
+  sliderValues.value[paneKey] = clampSliceValue(requested ?? sliderValues.value[paneKey], sliceInfo.total)
   activeSliderKeys.value[paneKey] = false
 }
 
@@ -152,24 +214,27 @@ function handleSliceSliderInput(event: Event, pane: ComparePaneView): void {
     return
   }
 
-  beginSliceSliderDrag(pane.key)
+  activeSliderKeys.value[pane.key] = true
+  untouchedSlider = null
   const rawValue = Number(target.value)
   if (!Number.isFinite(rawValue)) {
     return
   }
   const sliceInfo = sliceInfos.value[pane.key]
   const nextValue = clampSliceValue(rawValue, sliceInfo.total)
-  const previousValue = sliderValues.value[pane.key] ?? sliceInfo.current
+  const requested = requestedLayer(pane.key)
+  const previousValue = requested ?? sliderValues.value[pane.key] ?? sliceInfo.current
   sliderValues.value[pane.key] = nextValue
   const delta = nextValue - previousValue
-  if (!Number.isFinite(delta) || delta === 0) {
+  if (!Number.isFinite(delta) || (delta === 0 && (requested == null || !isScrollSynced.value))) {
     return
   }
 
   emit('viewportWheel', {
     viewportKey: pane.key,
     deltaY: delta,
-    exact: true
+    exact: true,
+    ...(requested != null ? { compareSlice: nextValue } : {})
   })
 }
 
@@ -181,27 +246,28 @@ function handleSyncedSliceSliderInput(event: Event): void {
   handleSliceSliderInput(event, pane)
 }
 
-function getPaneSliceIndex(pane: ComparePaneView): number {
-  return Math.max(0, sliceInfos.value[pane.key].current - 1)
+function paneStarIndex(pane: ComparePaneView): number | null {
+  const index = starIndex(pane)
+  return !props.starSourceIndex || props.starSourceIndex(pane.seriesId, pane.key) === index ? index : null
 }
 
 function isPaneSliceStarred(pane: ComparePaneView): boolean {
-  return Boolean(pane.seriesId && props.isSliceStarred?.(pane.seriesId, getPaneSliceIndex(pane)))
+  const index = paneStarIndex(pane)
+  return index != null && Boolean(props.isSliceStarred?.(pane.seriesId, index, pane.key))
 }
 
 function getPaneStarredSliceCount(pane: ComparePaneView): number {
-  return pane.seriesId ? (props.getStarredSliceCount?.(pane.seriesId) ?? 0) : 0
+  return pane.seriesId ? (props.getStarredSliceCount?.(pane.seriesId, pane.key) ?? 0) : 0
 }
 
 function togglePaneSliceStar(pane: ComparePaneView): void {
-  if (!pane.seriesId) {
-    return
-  }
+  const sliceIndex = paneStarIndex(pane)
+  if (sliceIndex == null) return
 
   emit('toggleSliceStar', {
     viewportKey: pane.key,
     seriesId: pane.seriesId,
-    sliceIndex: getPaneSliceIndex(pane)
+    sliceIndex
   })
 }
 
@@ -221,7 +287,7 @@ function togglePaneSliceStar(pane: ComparePaneView): void {
         <div class="flex min-w-0 items-center gap-2">
           <span class="compare-stack-pane__badge">{{ pane.badge }}</span>
           <div class="min-w-0">
-            <div class="truncate text-[13px] font-semibold text-[var(--theme-text-primary)]">{{ pane.title }}</div>
+            <div class="truncate text-[13px] font-semibold text-[var(--theme-text-primary)]" :title="pane.title">{{ pane.title }}</div>
             <div class="mt-0.5 flex min-w-0 items-center gap-2 text-[10px] text-[var(--theme-text-muted)]">
               <span class="truncate">{{ pane.sliceLabel || `${viewerCopy.slice} --` }}</span>
               <span v-if="getPaneStarredSliceCount(pane)" class="compare-stack-pane__star-count">{{ getPaneStarredSliceCount(pane) }}</span>
@@ -231,12 +297,15 @@ function togglePaneSliceStar(pane: ComparePaneView): void {
         <button
           class="compare-stack-pane__star-button"
           type="button"
+          :disabled="paneStarIndex(pane) == null"
           :class="{ 'compare-stack-pane__star-button--active': isPaneSliceStarred(pane) }"
-          :title="isPaneSliceStarred(pane) ? viewerCopy.unmarkKeySlice : viewerCopy.markKeySlice"
+          :title="isCheckingStar?.(pane.seriesId, pane.key) ? viewerCopy.checkingKeySlice : isPaneSliceStarred(pane) ? viewerCopy.unmarkKeySlice : viewerCopy.markKeySlice"
+          :aria-busy="isCheckingStar?.(pane.seriesId, pane.key) || undefined"
           :aria-pressed="isPaneSliceStarred(pane) ? 'true' : 'false'"
           @click="togglePaneSliceStar(pane)"
         >
-          <AppIcon :name="isPaneSliceStarred(pane) ? 'star' : 'star-outline'" :size="16" />
+          <AppIcon v-if="isCheckingStar?.(pane.seriesId, pane.key)" name="loading" :size="16" class="motion-safe:animate-spin" />
+          <AppIcon v-else :name="isPaneSliceStarred(pane) ? 'star' : 'star-outline'" :size="16" />
         </button>
       </div>
 
@@ -291,7 +360,7 @@ function togglePaneSliceStar(pane: ComparePaneView): void {
 
         <div v-if="!isScrollSynced" class="compare-stack-slice-panel flex min-h-0 flex-col items-center px-1 py-2">
           <span class="compare-stack-slice-label grid min-h-8 w-full place-items-center break-all text-center text-[9px] font-semibold uppercase leading-[1.12] tracking-[0.16em] text-[var(--theme-text-muted)]">{{ viewerCopy.slice }}</span>
-          <span class="mt-1 text-[10px] font-semibold text-[var(--theme-text-secondary)]">{{ sliderValues[pane.key] }}</span>
+          <span class="mt-1 text-[10px] font-semibold text-[var(--theme-text-secondary)]">{{ displayedLayer(pane.key) }}</span>
           <div class="my-2 flex min-h-0 flex-1 items-center">
             <input
               class="compare-stack-slider h-full w-3 cursor-pointer"
@@ -301,8 +370,9 @@ function togglePaneSliceStar(pane: ComparePaneView): void {
               :value="sliderValues[pane.key]"
               orient="vertical"
               :aria-label="compareSliceLabel"
+              :aria-valuetext="sliderValueText(pane.key)"
               @pointerdown="beginSliceSliderDrag(pane.key)"
-              @pointerup="endSliceSliderDrag(pane.key)"
+              @pointerup="endSliceSliderDrag(pane.key, true)"
               @pointercancel="endSliceSliderDrag(pane.key)"
               @change="endSliceSliderDrag(pane.key)"
               @input="handleSliceSliderInput($event, pane)"
@@ -316,7 +386,7 @@ function togglePaneSliceStar(pane: ComparePaneView): void {
 
       <div v-if="isScrollSynced && syncedSliderPane" class="compare-stack-slice-panel flex min-h-0 flex-col items-center px-1 py-2">
         <span class="compare-stack-slice-label grid min-h-8 w-full place-items-center break-all text-center text-[9px] font-semibold uppercase leading-[1.12] tracking-[0.16em] text-[var(--theme-text-muted)]">{{ viewerCopy.slice }}</span>
-        <span class="mt-1 text-[10px] font-semibold text-[var(--theme-text-secondary)]">{{ sliderValues[COMPARE_STACK_SOURCE_PANE_KEY] }}</span>
+        <span class="mt-1 text-[10px] font-semibold text-[var(--theme-text-secondary)]">{{ displayedLayer(COMPARE_STACK_SOURCE_PANE_KEY) }}</span>
         <div class="my-2 flex min-h-0 flex-1 items-center">
           <input
             class="compare-stack-slider h-full w-3 cursor-pointer"
@@ -326,8 +396,9 @@ function togglePaneSliceStar(pane: ComparePaneView): void {
             :value="sliderValues[COMPARE_STACK_SOURCE_PANE_KEY]"
             orient="vertical"
             :aria-label="syncedCompareSliceLabel"
+            :aria-valuetext="sliderValueText(COMPARE_STACK_SOURCE_PANE_KEY)"
             @pointerdown="beginSliceSliderDrag(COMPARE_STACK_SOURCE_PANE_KEY)"
-            @pointerup="endSliceSliderDrag(COMPARE_STACK_SOURCE_PANE_KEY)"
+            @pointerup="endSliceSliderDrag(COMPARE_STACK_SOURCE_PANE_KEY, true)"
             @pointercancel="endSliceSliderDrag(COMPARE_STACK_SOURCE_PANE_KEY)"
             @change="endSliceSliderDrag(COMPARE_STACK_SOURCE_PANE_KEY)"
             @input="handleSyncedSliceSliderInput"
@@ -405,7 +476,12 @@ function togglePaneSliceStar(pane: ComparePaneView): void {
     color 140ms ease;
 }
 
-.compare-stack-pane__star-button:hover {
+.compare-stack-pane__star-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.compare-stack-pane__star-button:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--theme-accent) 62%, var(--theme-border-strong));
   color: var(--theme-text-primary);
 }

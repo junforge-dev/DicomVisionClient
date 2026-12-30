@@ -1,5 +1,17 @@
 import type { Render3DMode, SurfaceRenderConfig } from '../../../types/viewer'
 
+// The renderer receives scalar volumes as float32. A calibrated CT interval
+// cannot be used to clamp thresholds returned for other source intensities.
+const MAX_SURFACE_VALUE = 3.4028234663852886e38
+
+export function validSurfaceThreshold(value: number): boolean {
+  return Number.isFinite(value) && Math.abs(value) <= MAX_SURFACE_VALUE
+}
+
+export function needsSourceThresholdInput(value: number): boolean {
+  return value < -2000 || value > 4000 || !Number.isInteger(value)
+}
+
 const SURFACE_PRESET_DEFINITIONS: Record<string, SurfaceRenderConfig> = {
   bone: {
     preset: 'bone',
@@ -71,9 +83,11 @@ export function normalizeSurfaceRenderConfig(value: unknown, fallbackPreset: str
   const record = value as Record<string, unknown>
   const preset = normalizeSurfacePresetKey(typeof record.preset === 'string' ? record.preset : fallback.preset)
   const presetFallback = createSurfaceRenderPresetConfig(preset)
+  const threshold = typeof record.isoValue === 'number' || (typeof record.isoValue === 'string' && record.isoValue.trim())
+    ? Number(record.isoValue) : Number.NaN
   return {
     preset,
-    isoValue: normalizeNumber(record.isoValue, presetFallback.isoValue, -2000, 4000),
+    isoValue: validSurfaceThreshold(threshold) ? threshold : presetFallback.isoValue,
     smoothing: normalizeNumber(record.smoothing, presetFallback.smoothing, 0, 1),
     decimation: normalizeNumber(record.decimation, presetFallback.decimation, 0, 0.9),
     color: normalizeColor(typeof record.color === 'string' ? record.color : undefined, presetFallback.color),

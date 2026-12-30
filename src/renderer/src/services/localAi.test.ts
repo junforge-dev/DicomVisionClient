@@ -265,6 +265,31 @@ describe('local AI HTTP credential isolation', () => {
     expect(fetcher).not.toHaveBeenCalled()
   })
 
+  it('retires the AI session if a duplicated tab changes workspace before opening a socket', async () => {
+    let rotate!: () => void
+    vi.stubGlobal('BroadcastChannel', class {
+      onmessage?: (event: { data: object }) => void
+      postMessage(value: { type: string; instanceId: string; workspaceId: string }) {
+        if (value.type === 'probe') rotate = () => this.onmessage?.({ data: {
+          type: 'conflict', instanceId: 'other', workspaceId: value.workspaceId, targetInstanceId: value.instanceId
+        } })
+      }
+    })
+    const { ai } = await setup()
+    const identity = await import('./workspaceIdentity')
+    const before = identity.getWorkspaceId()
+    const fetcher = vi.fn(async () => Response.json(ready))
+    vi.stubGlobal('fetch', fetcher)
+    ai.setLocalAiSessionAccess(token)
+    const authority = ai.localAiApi.authority!.value
+    await vi.waitFor(() => expect(rotate).toBeTypeOf('function'))
+    rotate()
+    expect(identity.getWorkspaceId()).not.toBe(before)
+    expect.soft(ai.localAiApi.authority!.value).not.toBe(authority)
+    await expect(ai.getLocalAiCapabilities()).rejects.toThrow('local_ai_unavailable')
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
   it('has no credential after module reload or pagehide', async () => {
     const { ai } = await setup()
     ai.setLocalAiSessionAccess(token)

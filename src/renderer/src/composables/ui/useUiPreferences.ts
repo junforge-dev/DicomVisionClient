@@ -1,8 +1,10 @@
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
+import { PACS_PROFILE_LIMIT, pacsProfileForStorage, patchPacsProfile, safePacsEndpoints } from '../pacs/pacsProfileUtils'
 import { imagingModeController, type ImagingMode } from '../../rendering/modes/imagingMode'
 import { PSEUDOCOLOR_PRESET_OPTIONS } from '../../constants/pseudocolor'
 import { DEFAULT_CUSTOM_PNG_LONG_EDGE, isPngLongEdge, normalizePngSizePreset, type PngSizePreset } from '../../constants/pngExportSize'
 import { loadUiPreferencesFromStorage, saveUiPreferencesToStorage } from '../../platform/preferencesStorage'
+import { hasValidWindow, readWindowNumber, type WindowValues } from '../../utils/windowValue'
 import {
   DEFAULT_MPR_LAYOUT_KEY,
   isMprLayoutKey,
@@ -54,8 +56,8 @@ const DICOM_DEIDENTIFY_FIELD_KEY_SET = new Set(DICOM_DEIDENTIFY_FIELD_KEYS)
 export interface WindowTemplatePreset {
   id: string
   source: 'system' | 'custom'
-  ww: number
-  wl: number
+  ww: number | null
+  wl: number | null
   accent: string
   labels: {
     'zh-CN': string
@@ -163,6 +165,8 @@ export interface PacsDicomwebProfile {
   authType: PacsAuthType
   username: string
   password: string
+  // Confirmed only in the current session for this account and endpoint.
+  allowEmptyPassword?: boolean
   bearerToken: string
   host: string
   port: number
@@ -195,8 +199,8 @@ export interface QaWaterMetricPreference {
 
 interface StoredCustomWindowPreset {
   id: string
-  ww: number
-  wl: number
+  ww: number | null
+  wl: number | null
   accent: string
   labels: WindowTemplatePreset['labels']
 }
@@ -265,7 +269,7 @@ const PREVIOUS_DEFAULT_VIEWPORT_CORNER_INFO_PREFERENCE: ViewportCornerInfoPrefer
   customLightColor: '#182334'
 }
 
-const systemWindowPresets: WindowTemplatePreset[] = [
+const systemWindowPresets: (WindowTemplatePreset & WindowValues)[] = [
   {
     id: 'lung',
     source: 'system',
@@ -754,8 +758,9 @@ function normalizeDimseQueryModel(value: unknown): DimseQueryModel {
 }
 
 function normalizePacsPath(value: unknown, fallback: string): string {
-  const normalized = typeof value === 'string' && value.trim() ? value.trim() : fallback
-  return normalized.startsWith('/') ? normalized : `/${normalized}`
+  const normalized = typeof value === 'string' ? value.trim() : fallback
+  return !normalized || normalized.startsWith('/') || /^[a-z][a-z0-9.+-]*:/i.test(normalized)
+    ? normalized : `/${normalized}`
 }
 
 function normalizeAeTitle(value: unknown, fallback: string): string {
@@ -764,7 +769,7 @@ function normalizeAeTitle(value: unknown, fallback: string): string {
 }
 
 function normalizePacsHost(value: unknown, fallback: string): string {
-  return typeof value === 'string' && value.trim() ? value.trim().slice(0, 255) : fallback
+  return typeof value === 'string' ? value.trim().slice(0, 255) : fallback
 }
 
 function normalizePacsPort(value: unknown, fallback: number): number {
@@ -772,25 +777,27 @@ function normalizePacsPort(value: unknown, fallback: number): number {
   return Math.min(65535, Math.max(1, port))
 }
 
-function normalizePacsProfile(value: unknown, index: number): PacsDicomwebProfile {
+function normalizePacsProfile(value: unknown, index: number, fromStorage: boolean): PacsDicomwebProfile {
   const defaults = createDefaultPacsPreference().profiles[0]!
   const record = value && typeof value === 'object' ? (value as Partial<PacsDicomwebProfile>) : {}
   const fallbackId = index === 0 ? defaults.id : `pacs-${index + 1}`
   const id = typeof record.id === 'string' && record.id.trim() ? record.id.trim() : fallbackId
-  return {
+  const baseUrl = typeof record.baseUrl === 'string' ? record.baseUrl.trim() : defaults.baseUrl
+  const profile: PacsDicomwebProfile = {
     id,
     name: typeof record.name === 'string' && record.name.trim() ? record.name.trim().slice(0, 48) : `PACS ${index + 1}`,
     enabled: typeof record.enabled === 'boolean' ? record.enabled : true,
     protocol: normalizePacsProtocol(record.protocol),
     preset: normalizePacsProfilePreset(record.preset),
-    baseUrl:
-      typeof record.baseUrl === 'string' && record.baseUrl.trim() ? record.baseUrl.trim().replace(/\/+$/, '') : defaults.baseUrl,
-    qidoPath: normalizePacsPath(record.qidoPath, defaults.qidoPath),
-    wadoPath: normalizePacsPath(record.wadoPath, defaults.wadoPath),
+    // Preserve intermediate edits such as "https://" until the user finishes typing.
+    baseUrl: fromStorage ? baseUrl.replace(/\/+$/, '') : baseUrl,
+    qidoPath: !fromStorage && typeof record.qidoPath === 'string' ? record.qidoPath.trim() : normalizePacsPath(record.qidoPath, defaults.qidoPath),
+    wadoPath: !fromStorage && typeof record.wadoPath === 'string' ? record.wadoPath.trim() : normalizePacsPath(record.wadoPath, defaults.wadoPath),
     authType: normalizePacsAuthType(record.authType),
-    username: typeof record.username === 'string' ? record.username.slice(0, 128) : '',
-    password: typeof record.password === 'string' ? record.password.slice(0, 256) : '',
-    bearerToken: typeof record.bearerToken === 'string' ? record.bearerToken.slice(0, 512) : '',
+    username: typeof record.username === 'string' ? record.username : '',
+    password: typeof record.password === 'string' ? record.password : '',
+    ...(!fromStorage && record.allowEmptyPassword === true ? { allowEmptyPassword: true } : {}),
+    bearerToken: typeof record.bearerToken === 'string' ? record.bearerToken : '',
     host: normalizePacsHost(record.host, defaults.host),
     port: normalizePacsPort(record.port, defaults.port),
     calledAeTitle: normalizeAeTitle(record.calledAeTitle, defaults.calledAeTitle),
@@ -798,15 +805,16 @@ function normalizePacsProfile(value: unknown, index: number): PacsDicomwebProfil
     queryModel: normalizeDimseQueryModel(record.queryModel),
     timeoutSeconds: Math.min(60, Math.max(1, normalizeNumber(record.timeoutSeconds, defaults.timeoutSeconds)))
   }
+  return patchPacsProfile(profile, fromStorage ? safePacsEndpoints(profile) : {})
 }
 
-function normalizePacsPreference(value: unknown): PacsPreference {
+function normalizePacsPreference(value: unknown, fromStorage = false): PacsPreference {
   const defaults = createDefaultPacsPreference()
   const record = value && typeof value === 'object' ? (value as Partial<PacsPreference>) : null
   const parsedProfiles = Array.isArray(record?.profiles) ? record.profiles : defaults.profiles
   const profileMap = new Map<string, PacsDicomwebProfile>()
-  parsedProfiles.slice(0, 12).forEach((item, index) => {
-    const profile = normalizePacsProfile(item, index)
+  parsedProfiles.slice(0, PACS_PROFILE_LIMIT).forEach((item, index) => {
+    const profile = normalizePacsProfile(item, index, fromStorage)
     profileMap.set(profile.id, profile)
   })
   const profiles = [...profileMap.values()]
@@ -1043,8 +1051,8 @@ function normalizeCustomWindowPresets(value: unknown): StoredCustomWindowPreset[
 
   return value.slice(0, MAX_CUSTOM_WINDOW_PRESETS).map((item, index) => ({
     id: typeof item?.id === 'string' && item.id.trim() ? item.id : `custom-loaded-${index}`,
-    ww: normalizeNumber(item?.ww, 400),
-    wl: normalizeNumber(item?.wl, 40),
+    ww: readWindowNumber(item?.ww),
+    wl: readWindowNumber(item?.wl),
     accent: normalizeAccent(item?.accent),
     labels: {
       'zh-CN': normalizeLabel(item?.labels?.['zh-CN'], '自定义窗模板'),
@@ -1059,7 +1067,7 @@ function normalizeWindowPresetId(value: unknown, customWindowPresets: StoredCust
   }
 
   const isKnownSystemPreset = systemWindowPresets.some((preset) => preset.id === value)
-  const isKnownCustomPreset = customWindowPresets.some((preset) => preset.id === value)
+  const isKnownCustomPreset = customWindowPresets.some((preset) => preset.id === value && hasValidWindow(preset))
   return isKnownSystemPreset || isKnownCustomPreset ? value : DEFAULT_WINDOW_PRESET_ID
 }
 
@@ -1169,7 +1177,7 @@ function serializeState(): UiPreferencesState {
       localSourceEnabled: state.pacsPreference.localSourceEnabled,
       enabled: state.pacsPreference.enabled,
       activeProfileId: state.pacsPreference.activeProfileId,
-      profiles: state.pacsPreference.profiles.map((item) => ({ ...item }))
+      profiles: state.pacsPreference.profiles.map(pacsProfileForStorage)
     },
     exportPreference: {
       locationMode: state.exportPreference.locationMode,
@@ -1204,15 +1212,32 @@ function serializeState(): UiPreferencesState {
   }
 }
 
-async function persistState(): Promise<void> {
-  if (!hasHydrated) {
-    return
-  }
+const pendingPacsMigration = ref(false)
+const preferenceStorageIssue = ref<'read' | 'write' | null>(null)
+let saving = false
+let savePending = false
 
+async function persistState(): Promise<void> {
+  // Never replace unreadable settings with the in-memory defaults.
+  if (!hasHydrated || preferenceStorageIssue.value === 'read') return
+  savePending = true
+  if (saving) return
+
+  // Electron writes asynchronously. Only the latest pending snapshot matters.
+  saving = true
   try {
-    await saveUiPreferencesToStorage(serializeState())
-  } catch (error) {
-    console.error('Failed to save UI preferences.', error)
+    while (savePending) {
+      savePending = false
+      try {
+        await saveUiPreferencesToStorage(serializeState())
+        preferenceStorageIssue.value = null
+        pendingPacsMigration.value = false
+      } catch {
+        preferenceStorageIssue.value = 'write'
+      }
+    }
+  } finally {
+    saving = false
   }
 }
 
@@ -1227,14 +1252,17 @@ async function hydrateState(): Promise<void> {
   hydrationPromise = (async () => {
     try {
       const raw = await loadUiPreferencesFromStorage()
-      if (!raw || typeof raw !== 'object') {
+      if (raw === null) return
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        preferenceStorageIssue.value = 'read'
         return
       }
 
-      const parsed = raw as Partial<UiPreferencesState> | null
-      if (!parsed) {
-        return
-      }
+      const parsed = raw as Partial<UiPreferencesState>
+      pendingPacsMigration.value = Array.isArray(parsed.pacsPreference?.profiles) &&
+        parsed.pacsPreference.profiles.some(profile => Boolean(profile?.password || profile?.bearerToken) ||
+          [profile?.baseUrl, profile?.qidoPath, profile?.wadoPath, profile?.host]
+            .some(address => typeof address === 'string' && /[@?#]/.test(address)))
 
       const storedVersion = Math.floor(normalizeNumber(parsed.version, 0))
       const hasExplicitInitialLocaleFlag = typeof parsed.hasSelectedInitialLocale === 'boolean'
@@ -1281,7 +1309,7 @@ async function hydrateState(): Promise<void> {
         dicomTagEditSavePreference: normalizeDicomTagEditSavePreference(parsed.dicomTagEditSavePreference),
         dicomDeidentifyPreference: normalizeDicomDeidentifyPreference(parsed.dicomDeidentifyPreference),
         hangingProtocolRules: normalizeHangingProtocolRules(parsed.hangingProtocolRules),
-        pacsPreference: normalizePacsPreference(parsed.pacsPreference),
+        pacsPreference: normalizePacsPreference(parsed.pacsPreference, true),
         exportPreference: normalizeExportPreference(parsed.exportPreference),
         qaWaterMetrics: normalizeQaWaterMetrics(parsed.qaWaterMetrics),
         mtfFrequencyUnit: parsed.mtfFrequencyUnit === 'lp/cm' ? 'lp/cm' : 'lp/mm',
@@ -1289,8 +1317,8 @@ async function hydrateState(): Promise<void> {
         roiStatOptions: normalizeRoiStatOptions(parsed.roiStatOptions),
         customWindowPresets
       })
-    } catch (error) {
-      console.error('Failed to load UI preferences.', error)
+    } catch {
+      preferenceStorageIssue.value = 'read'
     } finally {
       hasHydrated = true
     }
@@ -1444,17 +1472,15 @@ export function useUiPreferences() {
     wl: number
     accent?: string
   }): string {
-    if (state.customWindowPresets.length >= MAX_CUSTOM_WINDOW_PRESETS) {
-      return state.customWindowPresets[state.customWindowPresets.length - 1]?.id ?? DEFAULT_WINDOW_PRESET_ID
-    }
+    if (!hasValidWindow(input) || state.customWindowPresets.length >= MAX_CUSTOM_WINDOW_PRESETS) return ''
 
     const presetId = createCustomPresetId()
     state.customWindowPresets = [
       ...state.customWindowPresets,
       {
         id: presetId,
-        ww: normalizeNumber(input.ww, 400),
-        wl: normalizeNumber(input.wl, 40),
+        ww: input.ww,
+        wl: input.wl,
         accent: normalizeAccent(input.accent),
         labels: {
           'zh-CN': normalizeLabel(input.zhName, '自定义窗模板'),
@@ -1595,6 +1621,9 @@ export function useUiPreferences() {
   }
 
   return {
+    pendingPacsMigration: computed(() => pendingPacsMigration.value),
+    preferenceStorageIssue: computed(() => preferenceStorageIssue.value),
+    retryPreferenceSave: persistState,
     customWindowPresets: computed(() => state.customWindowPresets),
     crosshairConfigs: computed(() => state.crosshairConfigs),
     dicomDeidentifyPreference: computed(() => state.dicomDeidentifyPreference),

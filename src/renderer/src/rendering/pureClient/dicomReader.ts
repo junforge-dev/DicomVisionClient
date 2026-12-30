@@ -54,7 +54,6 @@ interface ParsedTags {
   sopClassUid: string | null
   imageType: string[]
   multiEnergyCt: boolean
-  hasDerivation: boolean
   hasRescaleSlope: boolean
   hasRescaleIntercept: boolean
   transferSyntaxUid: string
@@ -96,6 +95,12 @@ function parseDsList(raw: string): number[] | null {
   return parts.every(Number.isFinite) ? parts : null
 }
 
+function singleDecimal(raw: string): number | null {
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?$/.test(raw)) return null
+  const value = Number(raw)
+  return Number.isFinite(value) ? value : null
+}
+
 function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
   const bytes = new Uint8Array(buffer)
   if (bytes.byteLength < 132 || readAscii(bytes, 128, 4) !== 'DICM') {
@@ -108,7 +113,6 @@ function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
     sopClassUid: null,
     imageType: [],
     multiEnergyCt: false,
-    hasDerivation: false,
     hasRescaleSlope: false,
     hasRescaleIntercept: false,
     transferSyntaxUid: '1.2.840.10008.1.2.1',
@@ -195,7 +199,6 @@ function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
     if (group === 0x0028 && element === 0x3000) {
       throw new PureClientError('unsupported-modality-lut', 'Modality LUT requires server decoding')
     }
-    if (group === 0x0008 && [0x2111, 0x2112, 0x9215].includes(element)) tags.hasDerivation = true
     if (length === 0xffffffff) {
       if (group === 0x7fe0 && element === 0x0010) {
         if (!UNCOMPRESSED_TRANSFER_SYNTAXES.has(tags.transferSyntaxUid)) {
@@ -313,17 +316,17 @@ function parseDicomTags(buffer: ArrayBuffer): ParsedTags {
         break
       }
       case '0028,1052': {
-        const vals = parseDsList(asText())
-        if (vals?.length) {
-          tags.rescaleIntercept = vals[0]
+        const value = singleDecimal(asText())
+        if (value !== null) {
+          tags.rescaleIntercept = value
           tags.hasRescaleIntercept = true
         }
         break
       }
       case '0028,1053': {
-        const vals = parseDsList(asText())
-        if (vals?.length) {
-          tags.rescaleSlope = vals[0]
+        const value = singleDecimal(asText())
+        if (value !== null) {
+          tags.rescaleSlope = value
           tags.hasRescaleSlope = true
         }
         break
@@ -385,16 +388,25 @@ function buildPureClientGeometry(tags: ParsedTags): {
   }
 }
 
+function usesStoredCtValues(tags: ParsedTags): boolean {
+  return tags.modality === 'CT' &&
+    (!tags.hasRescaleSlope || !tags.hasRescaleIntercept || tags.rescaleSlope === 0)
+}
+
 function scalarUnit(tags: ParsedTags): string | null {
+  if (!tags.modality) return null
   const type = tags.rescaleType?.toUpperCase()
   if (tags.modality === 'CT') {
-    if (type) return ({ HU:'HU', MGML:'mg/mL', US:'a.u.', UNSPECIFIED:'a.u.' })[type] ?? tags.rescaleType
-    if (tags.sopClassUid !== '1.2.840.10008.5.1.4.1.1.2' || tags.multiEnergyCt) return 'a.u.'
-    if (tags.imageType.length) {
-      return tags.imageType[0] === 'ORIGINAL' && tags.imageType[2] &&
-        !['LOCALIZER','SCOUT'].includes(tags.imageType[2]) ? 'HU' : 'a.u.'
+    if (usesStoredCtValues(tags)) return 'a.u.'
+    if (type) {
+      const units: Record<string, string> = { HU: 'HU', MGML: 'mg/mL', PCT: '%', US: 'a.u.', UNSPECIFIED: 'a.u.' }
+      return units[type] ?? tags.rescaleType
     }
-    return !tags.hasDerivation && tags.hasRescaleSlope && tags.hasRescaleIntercept && tags.rescaleSlope !== 0 ? 'HU' : 'a.u.'
+    // A valid rescale pair alone doesn't establish HU. Match the classic CT server path.
+    const [origin, , kind] = tags.imageType
+    const original = tags.sopClassUid === '1.2.840.10008.5.1.4.1.1.2' && !tags.multiEnergyCt &&
+      origin === 'ORIGINAL' && kind && !['LOCALIZER', 'SCOUT'].includes(kind)
+    return original ? 'HU' : 'a.u.'
   }
   if (tags.modality === 'MR' && (!type || type === 'US' || type === 'UNSPECIFIED')) return 'a.u.'
   return tags.rescaleType
@@ -459,8 +471,9 @@ export function parsePureClientDicom(
 
   const view = new DataView(buffer, tags.pixelDataOffset, pixelCount * bytesPerSample)
   const values = new Float32Array(pixelCount)
-  const slope = tags.rescaleSlope
-  const intercept = tags.rescaleIntercept
+  const useStored = usesStoredCtValues(tags)
+  const slope = useStored ? 1 : tags.rescaleSlope
+  const intercept = useStored ? 0 : tags.rescaleIntercept
   const storedBits = tags.bitsStored ?? tags.bitsAllocated
   const highBit = tags.highBit ?? storedBits - 1
   if (storedBits < 1 || storedBits > tags.bitsAllocated || highBit < storedBits - 1 ||

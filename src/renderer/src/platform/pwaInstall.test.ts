@@ -130,8 +130,13 @@ describe('pwaInstall', () => {
 
   it('clears stale DicomVision service workers and caches in development mode', async () => {
     const unregister = vi.fn(() => Promise.resolve(true))
-    const getRegistrations = vi.fn(() => Promise.resolve([{ unregister }]))
-    const keys = vi.fn(() => Promise.resolve(['dicomvision-web-shell-v1', 'third-party-cache']))
+    const unrelated = vi.fn()
+    const { origin } = window.location
+    const getRegistrations = vi.fn(() => Promise.resolve([
+      { scope: origin + '/', active: { scriptURL: origin + '/sw.js' }, unregister },
+      { scope: origin + '/portal/', active: { scriptURL: origin + '/portal/sw.js' }, unregister: unrelated },
+      { scope: origin + '/', active: { scriptURL: origin + '/other.js' }, unregister: unrelated }
+    ]))
     const deleteCache = vi.fn(() => Promise.resolve(true))
 
     Object.defineProperty(navigator, 'serviceWorker', {
@@ -140,14 +145,15 @@ describe('pwaInstall', () => {
     })
     Object.defineProperty(window, 'caches', {
       configurable: true,
-      value: { keys, delete: deleteCache }
+      value: { delete: deleteCache }
     })
 
     await expect(registerPwaServiceWorker()).resolves.toBeNull()
 
     expect(getRegistrations).toHaveBeenCalledTimes(1)
     expect(unregister).toHaveBeenCalledTimes(1)
-    expect(keys).toHaveBeenCalledTimes(1)
+    expect(unrelated).not.toHaveBeenCalled()
+    expect(deleteCache).toHaveBeenCalledTimes(1)
     expect(deleteCache).toHaveBeenCalledWith('dicomvision-web-shell-v1')
     expect(deleteCache).not.toHaveBeenCalledWith('third-party-cache')
   })

@@ -1,7 +1,9 @@
+import { registerPresentedExportPane } from '../../rendering/presentedExportFrame'
 import { mount } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { nextTick, ref } from 'vue'
 import { describe, expect, it } from 'vitest'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
+import type { MobileViewportDrag } from './mobileViewportGesture'
 import MobileVolumeViewport from './MobileVolumeViewport.vue'
 import type { ViewerTabItem } from '../../types/viewer'
 
@@ -27,10 +29,11 @@ function createVolumeTab(): ViewerTabItem {
   } as ViewerTabItem
 }
 
-function mountVolumeViewport(activeOperation: string) {
+function mountVolumeViewport(activeOperation: string, canStartGesture = () => true) {
   return mount(MobileVolumeViewport, {
     props: {
       activeOperation,
+      canStartGesture,
       activeTab: createVolumeTab()
     },
     global: {
@@ -81,6 +84,156 @@ async function dispatchPointerEvent(
 }
 
 describe('MobileVolumeViewport', () => {
+  it.each(['pan', 'zoom', 'rotate3d', 'window'])('does not start a %s drag until the first actual displacement', async opType => {
+    const wrapper = mountVolumeViewport(STACK_OPERATION_PREFIX + opType)
+    const stage = wrapper.get('[data-testid="volume-stage"]').element
+    installStageRect(stage)
+    const point = { clientX: 30, clientY: 60, pointerId: 1 }
+    for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointerdown', 'pointercancel']) {
+      await dispatchPointerEvent(stage, type, point)
+    }
+    expect(wrapper.emitted('viewportDrag')).toBeUndefined()
+    expect(wrapper.emitted('activeViewportChange')).toContainEqual(['volume'])
+    // Some touch devices report the first displacement only on release.
+    await dispatchPointerEvent(stage, 'pointerdown', point)
+    await dispatchPointerEvent(stage, 'pointerup', { ...point, clientX: 32, clientY: 57 })
+    const out = wrapper.emitted('viewportDrag')!.map(([event]) => event as MobileViewportDrag)
+    expect(out[0]).toMatchObject({ phase: 'start', opType })
+    if (opType === 'rotate3d') {
+      expect(out[0]).toMatchObject({ canvasX: 30, canvasY: 60 })
+      expect(out.at(-1)).toMatchObject({ phase: 'end', opType, canvasX: 32, canvasY: 57, interactionId: out[0].interactionId })
+    } else {
+      expect(out.at(-1)).toMatchObject({ phase: 'end', opType, deltaX: 2, deltaY: -3 })
+    }
+    wrapper.unmount()
+  })
+
+  it.each([1, 2])('discards %i held pointer(s) across a reconnect, even in the same tick', async fingers => {
+    const online = ref(true)
+    const wrapper = mountVolumeViewport('rotate3d', () => online.value)
+    const stage = wrapper.get('[data-testid="volume-stage"]').element
+    installStageRect(stage)
+    const point = { clientX: 10, clientY: 15, pointerId: 1 }
+    const second = { ...point, pointerId: 2, clientX: 60, isPrimary: false }
+    await dispatchPointerEvent(stage, 'pointerdown', point)
+    if (fingers === 2) await dispatchPointerEvent(stage, 'pointerdown', second)
+    const before = wrapper.emitted('viewportDrag')?.length ?? 0
+    online.value = false
+    online.value = true
+    await dispatchPointerEvent(stage, 'pointermove', { ...point, clientX: 22 })
+    if (fingers === 2) await dispatchPointerEvent(stage, 'pointerup', second)
+    await dispatchPointerEvent(stage, 'pointerup', { ...point, clientX: 22 })
+    online.value = false
+    await dispatchPointerEvent(stage, 'pointerdown', point)
+    online.value = true
+    await dispatchPointerEvent(stage, 'pointerup', { ...point, clientX: 23 })
+    expect(wrapper.emitted('viewportDrag')?.length ?? 0).toBe(before)
+    await dispatchPointerEvent(stage, 'pointerdown', point)
+    await dispatchPointerEvent(stage, 'pointerup', { ...point, clientX: 25 })
+    expect(wrapper.emitted('viewportDrag')?.at(-1)?.[0]).toMatchObject({ phase: 'end', opType: 'rotate3d', canvasX: 25 })
+    wrapper.unmount()
+  })
+
+  it('ignores held fingers when the page is hidden before the pinch starts', async () => {
+    const wrapper = mountVolumeViewport('rotate3d')
+    const stage = wrapper.get('[data-testid="volume-stage"]').element
+    installStageRect(stage)
+    const first = { clientX: 10, clientY: 20, pointerId: 1 }
+    const second = { ...first, pointerId: 2, clientX: 60, isPrimary: false }
+    await dispatchPointerEvent(stage, 'pointerdown', first)
+    await dispatchPointerEvent(stage, 'pointerdown', second)
+    window.dispatchEvent(new Event('pagehide'))
+    await dispatchPointerEvent(stage, 'pointermove', { ...second, clientX: 70 })
+    await dispatchPointerEvent(stage, 'pointerup', first)
+    await dispatchPointerEvent(stage, 'pointerup', second)
+    expect(wrapper.emitted('viewportDrag')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('ends a real rotation before zooming, then releases both contacts on cancel', async () => {
+    const wrapper = mountVolumeViewport('rotate3d')
+    const stage = wrapper.get('[data-testid="volume-stage"]').element
+    installStageRect(stage)
+    const first = { clientX: 10, clientY: 20, pointerId: 1 }
+    const second = { ...first, pointerId: 2, clientX: 60, isPrimary: false }
+    await dispatchPointerEvent(stage, 'pointerdown', first)
+    await dispatchPointerEvent(stage, 'pointermove', { ...first, clientX: 20 })
+    await dispatchPointerEvent(stage, 'pointerdown', second)
+    await dispatchPointerEvent(stage, 'pointermove', { ...first, clientX: 12 })
+    await dispatchPointerEvent(stage, 'pointermove', { ...second, clientX: 68 })
+    await dispatchPointerEvent(stage, 'pointercancel', second)
+    await dispatchPointerEvent(stage, 'pointermove', { ...first, clientX: 15 })
+    await dispatchPointerEvent(stage, 'pointerup', first)
+    const events = wrapper.emitted('viewportDrag')!.map(([event]) => event as MobileViewportDrag)
+    expect(events.filter(e => e.phase !== 'move').map(e => [e.opType, e.phase])).toEqual([
+      ['rotate3d', 'start'], ['rotate3d', 'end'], ['zoom', 'start'], ['zoom', 'end']
+    ])
+    expect(events[0]).toMatchObject({ canvasX: 10 })
+    expect(events[2]).toMatchObject({ canvasX: 20, interactionId: events[0].interactionId })
+    wrapper.unmount()
+  })
+
+  it.each(['pan', 'zoom'])('commits the full %s displacement including the final pointer position', async opType => {
+    const wrapper = mountVolumeViewport(STACK_OPERATION_PREFIX + opType)
+    const stage = wrapper.get('[data-testid="volume-stage"]')
+    installStageRect(stage.element)
+    await dispatchPointerEvent(stage.element, 'pointerdown', { clientX: 30, clientY: 60, pointerId: 1 })
+    await dispatchPointerEvent(stage.element, 'pointermove', { clientX: 38, clientY: 42, pointerId: 1 })
+    await dispatchPointerEvent(stage.element, 'pointerup', { clientX: 44, clientY: 37, pointerId: 1 })
+    expect(wrapper.emitted('viewportDrag')?.at(-1)?.[0]).toMatchObject({ phase: 'end', opType, deltaX: 14, deltaY: -23 })
+    wrapper.unmount()
+  })
+
+  it.each([
+    { opType: 'pan', x1: 34, x2: 74, deltaX: 14, deltaY: 0 },
+    { opType: 'zoom', x1: 6, x2: 74, deltaX: 0, deltaY: -Math.log(68 / 40) * 100 / 3.2 }
+  ])('locks a two-finger $opType gesture to one interaction', async ({ opType, x1, x2, deltaX, deltaY }) => {
+    const wrapper = mountVolumeViewport(STACK_OPERATION_PREFIX + 'rotate3d')
+    const stage = wrapper.get('[data-testid="volume-stage"]')
+    installStageRect(stage.element)
+    for (const [type, a, b] of [['pointerdown', 20, 60], ['pointermove', x1, x2], ['pointerup', x1, x2]] as const) {
+      await dispatchPointerEvent(stage.element, type, { clientX: a, clientY: 40, pointerId: 1 })
+      await dispatchPointerEvent(stage.element, type, { clientX: b, clientY: 40, pointerId: 2, isPrimary: false })
+    }
+    const events = wrapper.emitted('viewportDrag')!.map(([event]) => event as { phase: string; opType: string })
+    expect(events.every(event => event.opType === opType)).toBe(true)
+    expect(events.filter(event => event.phase === 'start').map(event => event.opType)).toEqual([opType])
+    const last = events.at(-1) as { phase: string; opType: string; deltaY: number }
+    expect(last).toMatchObject({ phase: 'end', opType, deltaX })
+    expect(last.deltaY).toBeCloseTo(deltaY, 9)
+    if (opType === 'zoom') {
+      expect(last).toMatchObject({ canvasHeight: 100, canvasWidth: 100, anchorX: 40, anchorY: 40 })
+    }
+    wrapper.unmount()
+  })
+
+  it('waits for the second finger on each undecided horizontal pan step', async () => {
+    const wrapper = mountVolumeViewport(STACK_OPERATION_PREFIX + 'rotate3d')
+    const stage = wrapper.get('[data-testid="volume-stage"]')
+    installStageRect(stage.element)
+    for (const [type, dx] of [['pointerdown', 0], ['pointermove', 5], ['pointermove', 10], ['pointerup', 10]] as const) {
+      await dispatchPointerEvent(stage.element, type, { clientX: 20 + dx, clientY: 40, pointerId: 1 })
+      await dispatchPointerEvent(stage.element, type, { clientX: 60 + dx, clientY: 40, pointerId: 2, isPrimary: false })
+    }
+    expect(wrapper.emitted('viewportDrag')!.at(-1)![0]).toMatchObject({ phase: 'end', opType: 'pan', deltaX: 10, deltaY: 0 })
+    wrapper.unmount()
+  })
+
+  it.each(['pan', 'rotate3d', 'volumeClip:inside'])('abandons %s when the source view changes under a finger', async opType => {
+    const wrapper = mountVolumeViewport(STACK_OPERATION_PREFIX + opType)
+    const stage = wrapper.get('[data-testid="volume-stage"]')
+    installStageRect(stage.element)
+    await dispatchPointerEvent(stage.element, 'pointerdown', { clientX: 20, clientY: 20, pointerId: 1 })
+    await dispatchPointerEvent(stage.element, 'pointermove', { clientX: 70, clientY: 20, pointerId: 1 })
+    const count = wrapper.emitted('viewportDrag')?.length ?? 0
+    await wrapper.setProps({ activeTab: { ...createVolumeTab(), key: 'other', viewId: 'other' } })
+    await dispatchPointerEvent(stage.element, 'pointermove', { clientX: 70, clientY: 80, pointerId: 1 })
+    await dispatchPointerEvent(stage.element, 'pointerup', { clientX: 20, clientY: 80, pointerId: 1 })
+    expect(wrapper.emitted('viewportDrag')?.length ?? 0).toBe(count)
+    expect(wrapper.emitted('volumeClip')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('emits one-finger 3D rotate canvas coordinates without mobile sensitivity scaling', async () => {
     const wrapper = mountVolumeViewport(`${STACK_OPERATION_PREFIX}${VIEW_OPERATION_TYPES.rotate3d}`)
     const stage = wrapper.get('[data-testid="volume-stage"]')
@@ -124,6 +277,44 @@ describe('MobileVolumeViewport', () => {
     })
   })
 
+  it.each([
+    ['unchanged', 50, 100, [50]],
+    ['changed on release', 70, 100, [50, 70]],
+    ['back to the start', 10, 100, [50, 10]],
+    ['resized before release', 50, 120, [50, 50]]
+  ] as const)('flushes only distinct rotation positions when %s', async (_label, releaseX, width, xs) => {
+    const wrapper = mountVolumeViewport(`${STACK_OPERATION_PREFIX}${VIEW_OPERATION_TYPES.rotate3d}`)
+    const stage = wrapper.get('[data-testid="volume-stage"]').element
+    installStageRect(stage)
+    await dispatchPointerEvent(stage, 'pointerdown', { clientX: 10, clientY: 10, pointerId: 1 })
+    await dispatchPointerEvent(stage, 'pointermove', { clientX: 50, clientY: 10, pointerId: 1 })
+    await new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()))
+    expect(wrapper.emitted('viewportDrag')).toHaveLength(2)
+    Object.defineProperty(stage, 'getBoundingClientRect', {
+      configurable: true, value: () => ({ left: 0, top: 0, width, height: 100 })
+    })
+    await dispatchPointerEvent(stage, 'pointerup', { clientX: releaseX, clientY: 10, pointerId: 1 })
+    const out = wrapper.emitted('viewportDrag')?.map(([event]) => event as MobileViewportDrag) ?? []
+    expect(out.filter(e => e.phase === 'move').map(e => e.canvasX)).toEqual(xs)
+    expect(out.at(-1)).toMatchObject({ phase: 'end', canvasX: releaseX, canvasWidth: width, interactionId: out[0].interactionId })
+    wrapper.unmount()
+  })
+
+  it('does not lose a coalesced rotation or suppress the same location in a later gesture', async () => {
+    const wrapper = mountVolumeViewport(`${STACK_OPERATION_PREFIX}${VIEW_OPERATION_TYPES.rotate3d}`)
+    const stage = wrapper.get('[data-testid="volume-stage"]').element
+    installStageRect(stage)
+    for (const pointerId of [1, 2]) {
+      await dispatchPointerEvent(stage, 'pointerdown', { clientX: 10, clientY: 10, pointerId })
+      await dispatchPointerEvent(stage, 'pointermove', { clientX: 50, clientY: 10, pointerId })
+      await dispatchPointerEvent(stage, 'pointerup', { clientX: 50, clientY: 10, pointerId })
+    }
+    const out = wrapper.emitted('viewportDrag')?.map(([event]) => event as MobileViewportDrag) ?? []
+    expect(out.map(e => e.phase)).toEqual(['start', 'move', 'end', 'start', 'move', 'end'])
+    expect(out[1].interactionId).not.toBe(out[4].interactionId)
+    wrapper.unmount()
+  })
+
   it('keeps explicit 3D zoom deltas at full strength', async () => {
     const wrapper = mountVolumeViewport(`${STACK_OPERATION_PREFIX}${VIEW_OPERATION_TYPES.zoom}`)
     const stage = wrapper.get('[data-testid="volume-stage"]')
@@ -160,22 +351,48 @@ describe('MobileVolumeViewport', () => {
     const rotatePayloads = payloads.filter((payload) => payload.opType === VIEW_OPERATION_TYPES.rotate3d)
     const rotateStarts = rotatePayloads.filter((payload) => payload.phase === 'start')
 
-    expect(rotateStarts).toHaveLength(2)
+    expect(rotateStarts).toHaveLength(1)
+    expect(rotateStarts[0]).toMatchObject({ canvasX: 10, canvasY: 10 })
     expect(rotateStarts[0].interactionId).toBeTruthy()
-    expect(rotateStarts[1].interactionId).toBeTruthy()
-    expect(rotateStarts[1].interactionId).not.toBe(rotateStarts[0].interactionId)
     expect(rotatePayloads).toContainEqual(expect.objectContaining({
       phase: 'move',
       canvasX: 25,
       canvasY: 25,
-      interactionId: rotateStarts[1].interactionId
+      interactionId: rotateStarts[0].interactionId
     }))
     expect(rotatePayloads.at(-1)).toMatchObject({
       phase: 'end',
       canvasX: 25,
       canvasY: 25,
-      interactionId: rotateStarts[1].interactionId
+      interactionId: rotateStarts[0].interactionId
     })
+  })
+
+  it('keeps a gesture invalid after a different camera is briefly presented under the same frame ID', async () => {
+    const wrapper = mountVolumeViewport(`${STACK_OPERATION_PREFIX}volumeClip:inside`)
+    const stage = wrapper.get('[data-testid="volume-stage"]')
+    installStageRect(stage.element)
+    let token = 'a'.repeat(64)
+    const remove = registerPresentedExportPane({
+      matches: (id, key) => id === 'volume-view' && key === 'volume',
+      readIdentity: () => ({ mode: 'remote', frameId: 'f', dataVersion: 'data', volumeClipToken: token }),
+      read: () => null, readNumericCorners: () => null
+    })
+    try {
+      for (const changed of [false, true]) {
+        await dispatchPointerEvent(stage.element, 'pointerdown', { clientX: 20, clientY: 20, pointerId: 11 })
+        if (changed) token = 'b'.repeat(64)
+        await dispatchPointerEvent(stage.element, 'pointermove', { clientX: 80, clientY: 25, pointerId: 11 })
+        token = 'a'.repeat(64)
+        await dispatchPointerEvent(stage.element, 'pointermove', { clientX: 65, clientY: 70, pointerId: 11 })
+        await dispatchPointerEvent(stage.element, 'pointerup', { clientX: 25, clientY: 65, pointerId: 11 })
+      }
+      expect(wrapper.emitted('volumeClip')?.[0]?.[0]).toMatchObject({ origin: { token, frameId: 'f' } })
+      expect(wrapper.emitted('volumeClip')?.[1]?.[0]).toMatchObject({ origin: null })
+    } finally {
+      remove()
+      wrapper.unmount()
+    }
   })
 
   it('submits a closed freeform volume clip polygon with one-finger drawing', async () => {

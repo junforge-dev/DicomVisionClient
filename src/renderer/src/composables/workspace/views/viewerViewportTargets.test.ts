@@ -217,6 +217,28 @@ describe('viewer viewport targets', () => {
     expect(resolveCompareOperationViewIds(tab, 'compare-b', VIEW_OPERATION_TYPES.pan)).toEqual(['pet-view', 'ct-view'])
   })
 
+  it.each([
+    ['CT', 'ct', true],
+    ['PT', ' pet ', true],
+    ['CT', 'PT', false],
+    ['', 'PT', false],
+    ['CT', ' ', false]
+  ] as const)('uses modality for palettes but not as calibration for window sync (%s and %s)', (a, b, sync) => {
+    const tab = createTab({
+      viewType: 'CompareStack',
+      compareSyncWindow: true,
+      compareSyncPseudocolor: true,
+      compareSeriesModalities: { 'compare-a': a, 'compare-b': b },
+      compareViewIds: { 'compare-a': 'left', 'compare-b': 'right' }
+    })
+    expect(resolveCompareOperationViewIds(tab, 'compare-a', VIEW_OPERATION_TYPES.window)).toEqual(['left'])
+    expect(resolveCompareOperationViewIds(tab, 'compare-b', VIEW_OPERATION_TYPES.window)).toEqual(['right'])
+    expect(resolveCompareOperationViewIds(tab, 'compare-a', VIEW_OPERATION_TYPES.pseudocolor)).toEqual(sync ? ['left', 'right'] : ['left'])
+    expect(resolveCompareOperationViewIds(tab, 'compare-b', VIEW_OPERATION_TYPES.pseudocolor)).toEqual(sync ? ['right', 'left'] : ['right'])
+    expect(resolveCompareOperationViewIds(tab, 'compare-a', VIEW_OPERATION_TYPES.scroll)).toEqual(['left', 'right'])
+    expect(resolveCompareOperationViewIds(tab, 'compare-b', VIEW_OPERATION_TYPES.pan)).toEqual(['right', 'left'])
+  })
+
   it('uses compare reset sync to decide whether reset targets one pane or both panes', () => {
     const tab = createTab({
       compareViewIds: {

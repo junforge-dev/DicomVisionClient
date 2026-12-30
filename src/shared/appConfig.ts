@@ -6,8 +6,7 @@ export const APP_BACKEND_CONFIG = {
     devPort: 8200
   },
   web: {
-    devOrigin: 'http://127.0.0.1:8200',
-    prodOrigin: 'https://dicomvisionserver.onrender.com'
+    devOrigin: 'http://127.0.0.1:8200'
   }
 } as const
 
@@ -19,3 +18,6 @@ export const DESKTOP_DEV_BACKEND_ORIGIN = buildHttpOrigin(
   APP_BACKEND_CONFIG.desktop.devHost,
   APP_BACKEND_CONFIG.desktop.devPort
 )
+
+// Covers the entire launch, including retries of processes that exit early.
+export const DESKTOP_STARTUP_TIMEOUT_MS = 90_000

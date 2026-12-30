@@ -252,4 +252,109 @@ describe('threeDWebRtcTransport', () => {
     transport.closeAllThreeDWebRtcTransports()
     expect(transport.shouldShowThreeDFinalStill('view-b')).toBe(false)
   })
+
+  it.each(['rejected', 'stale answer', 'late error'] as const)(
+    'ignores %s from an old negotiation after reconnect',
+    async (outcome) => {
+      const transport = await import('./threeDWebRtcTransport')
+      let finish!: (response: unknown) => void
+      let fail!: (reason: Error) => void
+      socketMocks.sendWebRtc3DOffer.mockImplementationOnce(
+        () => new Promise((resolve, reject) => {
+          finish = resolve
+          fail = reject
+        })
+      )
+      const view = 'reopened-volume'
+      await transport.initializeThreeDTransport()
+      transport.acquireThreeDWebRtcTransport(view)
+      await flushPromises()
+      expect(socketMocks.sendWebRtc3DOffer).toHaveBeenCalledOnce()
+
+      transport.restartThreeDWebRtcTransports()
+      await flushPromises()
+      expect(socketMocks.sendWebRtc3DOffer).toHaveBeenCalledTimes(2)
+      const stream = transport.getThreeDWebRtcStream(view)
+      expect(stream).toBeTruthy()
+      const binds = socketMocks.bindView.mock.calls.length
+      if (outcome === 'late error') fail(new Error('expired signaling session'))
+      else finish(outcome === 'rejected' ? { ok: false } : { ok: true, type: 'answer', sdp: 'previous' })
+      await flushPromises()
+      expect(transport.getThreeDWebRtcState(view)).toBe('connected')
+      expect(transport.getThreeDWebRtcStream(view)).toBe(stream)
+      expect(socketMocks.closeWebRtc3DTransport).not.toHaveBeenCalled()
+      expect(socketMocks.bindView).toHaveBeenCalledTimes(binds)
+      transport.releaseThreeDWebRtcTransport(view)
+    }
+  )
+
+  it('does not send an old local offer after the view is closed and reopened', async () => {
+    const transport = await import('./threeDWebRtcTransport')
+    let finish!: (description: RTCSessionDescriptionInit) => void
+    const delayed = vi.spyOn(FakePeerConnection.prototype, 'createOffer').mockImplementationOnce(
+      () => new Promise((resolve) => { finish = resolve })
+    )
+    const view = 'reopened-volume'
+    try {
+      await transport.initializeThreeDTransport()
+      transport.acquireThreeDWebRtcTransport(view)
+      await flushPromises()
+      expect(delayed).toHaveBeenCalledOnce()
+      transport.releaseThreeDWebRtcTransport(view)
+      transport.acquireThreeDWebRtcTransport(view)
+      await flushPromises()
+      expect(socketMocks.sendWebRtc3DOffer).toHaveBeenCalledOnce()
+      finish({ type: 'offer', sdp: 'obsolete' })
+      await flushPromises()
+      expect(socketMocks.sendWebRtc3DOffer).toHaveBeenCalledOnce()
+      expect(transport.getThreeDWebRtcState(view)).toBe('connected')
+      expect(socketMocks.closeWebRtc3DTransport).toHaveBeenCalledOnce()
+    } finally {
+      delayed.mockRestore()
+      transport.releaseThreeDWebRtcTransport(view)
+    }
+  })
+
+  it('leaves a released view idle when its pending offer fails', async () => {
+    const transport = await import('./threeDWebRtcTransport')
+    let fail!: (reason: Error) => void
+    socketMocks.sendWebRtc3DOffer.mockImplementationOnce(
+      () => new Promise((_, reject) => { fail = reject })
+    )
+    const view = 'closed-volume'
+    await transport.initializeThreeDTransport()
+    transport.acquireThreeDWebRtcTransport(view)
+    await flushPromises()
+    expect(socketMocks.sendWebRtc3DOffer).toHaveBeenCalledOnce()
+    transport.releaseThreeDWebRtcTransport(view)
+    fail(new Error('session closed'))
+    await flushPromises()
+    expect(transport.getThreeDWebRtcState(view)).toBe('idle')
+    expect(socketMocks.closeWebRtc3DTransport).toHaveBeenCalledOnce()
+    expect(socketMocks.bindView).not.toHaveBeenCalled()
+  })
+
+  it('cannot count a video callback from the previous peer towards a new preview', async () => {
+    const t = await import('./threeDWebRtcTransport')
+    const viewId = 'volume'
+    await t.initializeThreeDTransport()
+    t.acquireThreeDWebRtcTransport(viewId)
+    await flushPromises()
+    const preview = () => {
+      t.applyThreeDFrameTransportUpdate({ viewId, imageTransport: 'webp-final' })
+      t.applyThreeDFrameTransportUpdate({ viewId, imageTransport: 'webrtc', fastPreview: true })
+      return t.getPendingThreeDVideoFrameGeneration(viewId)!
+    }
+    const stale = preview()
+    expect(stale).not.toBeNull()
+    t.restartThreeDWebRtcTransports()
+    await flushPromises()
+    const current = preview()
+    expect(t.acknowledgeThreeDVideoFrame(viewId, stale)).toBe(false)
+    expect(t.acknowledgeThreeDVideoFrame(viewId, current)).toBe(false)
+    expect(t.shouldShowThreeDFinalStill(viewId)).toBe(true)
+    expect(t.acknowledgeThreeDVideoFrame(viewId, current)).toBe(true)
+    expect(t.shouldShowThreeDFinalStill(viewId)).toBe(false)
+    t.releaseThreeDWebRtcTransport(viewId)
+  })
 })

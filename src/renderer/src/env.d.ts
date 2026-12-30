@@ -5,7 +5,9 @@ interface ImportMetaEnv {
   readonly VITE_BACKEND_PORT?: string
   readonly VITE_MOBILE_DEV_SAMPLE_DICOM_PATH?: string
   readonly VITE_MOBILE_SAMPLE_MODE?: 'local-path' | 'server-sample'
+  readonly VITE_WEB_ICP_LABEL?: string
   readonly VITE_WEB_APP_MODE?: 'demo-web' | 'web'
+  readonly VITE_WEB_PACS_ENABLED?: string
   readonly VITE_WEB_FOLDER_PROMPT?: string
   readonly VITE_WEB_USE_SERVER_SAMPLE?: string
 }

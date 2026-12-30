@@ -1,5 +1,8 @@
 ﻿<script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
+import { getSliceViewport, subscribeStackNavigation } from '../../../rendering/slice/runtime'
+import { numericStackId } from '../../../composables/workspace/slices/numericStackPlayback'
+import { usePaintedStack } from '../../../composables/workspace/slices/usePaintedStack'
 import AppIcon from '../../AppIcon.vue'
 import ViewerCanvasStage from './ViewerCanvasStage.vue'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
@@ -31,6 +34,9 @@ const props = defineProps<{
   qaWaterAnalysis?: QaWaterAnalysis | null
   selectedMtfId?: string | null
   isCurrentSliceStarred?: boolean
+  checkingStar?: boolean
+  starSourceIndex?: number | null
+  openStarredSlice?: (sliceIndex: number) => void
   starredSliceCount?: number
   starredSliceIndexes?: number[]
 }>()
@@ -61,8 +67,8 @@ const emit = defineEmits<{
   viewportWheel: [payload: { viewportKey: string; deltaY: number; exact?: boolean; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }]
 }>()
 
-const sliceInfo = computed(() => {
-  const raw = props.activeTab.sliceLabel.trim()
+function parseSliceInfo(label: string) {
+  const raw = label.trim()
   const match = raw.match(/^(\d+)\s*\/\s*(\d+)$/)
   if (!match) {
     return { current: 1, total: 1 }
@@ -74,11 +80,47 @@ const sliceInfo = computed(() => {
     current: Number.isFinite(current) && current > 0 ? current : 1,
     total: Number.isFinite(total) && total > 0 ? total : 1
   }
-})
+}
 
+const numericSource = computed(() => numericStackId(props.activeTab))
+const { paintedLabel, starIndex } = usePaintedStack()
+const visibleLabel = computed(() => paintedLabel(numericSource.value, props.activeTab.sliceLabel))
+const sliceInfo = computed(() => parseSliceInfo(visibleLabel.value))
+// Canvas metadata belongs to the arriving frame. Stars and labels refer to
+// the frame the user can currently see, which can be one paint behind.
+const incomingIndex = computed(() => parseSliceInfo(props.activeTab.sliceLabel).current - 1)
 const sliderValue = ref(1)
 const isSliceSliderActive = ref(false)
 const currentSliceIndex = computed(() => Math.max(0, sliceInfo.value.current - 1))
+const visibleStarIndex = computed(() => {
+  const index = starIndex(props.activeTab)
+  return props.starSourceIndex === undefined || index === props.starSourceIndex ? index : null
+})
+const isVisibleSliceStarred = computed(() => visibleStarIndex.value != null && (
+  numericSource.value && props.starredSliceIndexes
+    ? props.starredSliceIndexes.includes(visibleStarIndex.value)
+    : props.isCurrentSliceStarred
+))
+const displayedValue = computed(() => !numericSource.value && isSliceSliderActive.value ? sliderValue.value : sliceInfo.value.current)
+
+// The runtime accumulates relative scrolls against the latest requested layer.
+// The slider and key-slice buttons select an absolute destination instead.
+function requestedLayer(): number | undefined {
+  const requested = numericSource.value ? getSliceViewport(numericSource.value)?.requestedIndex : undefined
+  return requested == null ? undefined : requested + 1
+}
+
+function navigationBase(): number {
+  return requestedLayer() ?? sliderValue.value
+}
+
+// A cancelled or failed jump can leave the painted layer unchanged.
+onScopeDispose(subscribeStackNavigation(id => {
+  if (props.activeTab.viewId === id && sliderValue.value !== requestedLayer()) {
+    sliderValue.value = sliceInfo.value.current
+  }
+}))
+
 const presentedSliceIndex = ref<number | null>(currentSliceIndex.value)
 const sortedStarredSliceIndexes = computed(() =>
   [...new Set(props.starredSliceIndexes ?? [])]
@@ -102,7 +144,10 @@ function clampSliceValue(value: number, total = sliceInfo.value.total): number {
 watch(
   sliceInfo,
   (value) => {
-    if (!isSliceSliderActive.value) {
+    // Preserve a newer explicit destination. A failed jump may restore
+    // a decoded layer on the next paint while the pointer is still down.
+    const requested = requestedLayer()
+    if ((!isSliceSliderActive.value || requested === value.current) && sliderValue.value !== requested) {
       sliderValue.value = clampSliceValue(value.current, value.total)
     }
   },
@@ -110,7 +155,7 @@ watch(
 )
 
 watch(
-  () => props.activeTab.key,
+  [() => props.activeTab.key, () => props.activeTab.viewId, numericSource],
   () => {
     isSliceSliderActive.value = false
     sliderValue.value = clampSliceValue(sliceInfo.value.current, sliceInfo.value.total)
@@ -129,7 +174,7 @@ function beginSliceSliderDrag(): void {
 }
 
 function endSliceSliderDrag(): void {
-  sliderValue.value = clampSliceValue(sliderValue.value)
+  sliderValue.value = clampSliceValue(navigationBase())
   isSliceSliderActive.value = false
 }
 
@@ -145,7 +190,7 @@ function handleSliceSliderInput(event: Event): void {
     return
   }
   const nextValue = clampSliceValue(rawValue)
-  const previousValue = sliderValue.value
+  const previousValue = navigationBase()
   sliderValue.value = nextValue
   const delta = nextValue - previousValue
   if (!Number.isFinite(delta) || delta === 0) {
@@ -160,9 +205,10 @@ function handleSliceSliderInput(event: Event): void {
 }
 
 function toggleCurrentSliceStar(): void {
+  if (visibleStarIndex.value == null) return
   emit('toggleSliceStar', {
     viewportKey: 'single',
-    sliceIndex: currentSliceIndex.value
+    sliceIndex: visibleStarIndex.value
   })
 }
 
@@ -170,8 +216,9 @@ function jumpToStarredSlice(sliceIndex: number | null): void {
   if (sliceIndex === null) {
     return
   }
+  if (props.openStarredSlice) return props.openStarredSlice(sliceIndex)
   const targetValue = clampSliceValue(sliceIndex + 1)
-  const delta = targetValue - sliderValue.value
+  const delta = targetValue - navigationBase()
   if (delta === 0) {
     return
   }
@@ -199,7 +246,7 @@ function jumpToStarredSlice(sliceIndex: number | null): void {
       :label-view-id="props.activeTab.viewId ?? undefined"
       :export-view-id="props.activeTab.viewId"
       :render-revision="props.activeTab.viewId ? props.activeTab.imageUpdateRevisions?.[props.activeTab.viewId] ?? null : null"
-      :source-slice-index="currentSliceIndex"
+      :source-slice-index="incomingIndex"
       :is-loading="Boolean(props.activeTab.viewId) && !props.activeTab.imageSrc"
       :loading-label="viewerCopy.loadingStackView"
       :alt="props.activeTab.viewType"
@@ -253,17 +300,20 @@ function jumpToStarredSlice(sliceIndex: number | null): void {
 
     <div v-if="showSliceSlider" class="stack-slice-panel flex min-h-0 flex-col items-center px-1.5 py-2.5">
       <span class="stack-slice-label grid min-h-8 w-full place-items-center break-all text-center text-[10px] font-semibold uppercase leading-[1.12] tracking-[0.16em] text-[var(--theme-text-secondary)]">{{ viewerCopy.slice }}</span>
-      <span class="mt-1 text-[10px] font-semibold text-[var(--theme-text-muted)]">{{ sliderValue }}</span>
+      <span class="mt-1 text-[10px] font-semibold text-[var(--theme-text-muted)]">{{ displayedValue }}</span>
       <div class="stack-slice-star-tools mt-2 flex flex-col items-center gap-1">
         <button
           class="stack-slice-star-button"
           type="button"
-          :class="{ 'stack-slice-star-button--active': props.isCurrentSliceStarred }"
-          :title="props.isCurrentSliceStarred ? viewerCopy.unmarkKeySlice : viewerCopy.markKeySlice"
-          :aria-pressed="props.isCurrentSliceStarred ? 'true' : 'false'"
+          :disabled="visibleStarIndex == null"
+          :class="{ 'stack-slice-star-button--active': isVisibleSliceStarred }"
+          :title="checkingStar ? viewerCopy.checkingKeySlice : isVisibleSliceStarred ? viewerCopy.unmarkKeySlice : viewerCopy.markKeySlice"
+          :aria-busy="checkingStar || undefined"
+          :aria-pressed="isVisibleSliceStarred ? 'true' : 'false'"
           @click="toggleCurrentSliceStar"
         >
-          <AppIcon :name="props.isCurrentSliceStarred ? 'star' : 'star-outline'" :size="15" />
+          <AppIcon v-if="checkingStar" name="loading" :size="15" class="motion-safe:animate-spin" />
+          <AppIcon v-else :name="isVisibleSliceStarred ? 'star' : 'star-outline'" :size="15" />
         </button>
         <span
           class="stack-slice-star-count"
@@ -281,6 +331,7 @@ function jumpToStarredSlice(sliceIndex: number | null): void {
           :value="sliderValue"
           orient="vertical"
           :aria-label="viewerCopy.switchSlice"
+          :aria-valuetext="displayedValue === sliderValue ? undefined : `${viewerCopy.slice} ${displayedValue} → ${sliderValue}`"
           @pointerdown="beginSliceSliderDrag"
           @pointerup="endSliceSliderDrag"
           @pointercancel="endSliceSliderDrag"
@@ -407,7 +458,7 @@ function jumpToStarredSlice(sliceIndex: number | null): void {
   visibility: hidden;
 }
 
-.stack-slice-star-button:hover,
+.stack-slice-star-button:hover:not(:disabled),
 .stack-slice-star-nav:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--theme-accent) 62%, var(--theme-border-strong));
   color: var(--theme-text-primary);
@@ -429,6 +480,7 @@ function jumpToStarredSlice(sliceIndex: number | null): void {
   min-height: 48px;
 }
 
+.stack-slice-star-button:disabled,
 .stack-slice-star-nav:disabled {
   cursor: not-allowed;
   opacity: 0.4;

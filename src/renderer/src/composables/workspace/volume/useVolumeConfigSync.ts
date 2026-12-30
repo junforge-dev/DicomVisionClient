@@ -50,6 +50,10 @@ export function useVolumeConfigSync<TConfig>(options: VolumeConfigSyncOptions<TC
     )
   }
 
+  function discardAllPendingVolumeConfig(): void {
+    for (const viewId of pendingVolumeConfigByViewId.keys()) clearPendingVolumeConfig(viewId)
+  }
+
   function flushAllPendingVolumeConfig(): void {
     for (const viewId of Array.from(pendingVolumeConfigByViewId.keys())) {
       flushVolumeConfig(viewId)
@@ -58,6 +62,7 @@ export function useVolumeConfigSync<TConfig>(options: VolumeConfigSyncOptions<TC
 
   return {
     clearPendingVolumeConfig,
+    discardAllPendingVolumeConfig,
     flushAllPendingVolumeConfig,
     flushVolumeConfig,
     scheduleVolumeConfigEmit

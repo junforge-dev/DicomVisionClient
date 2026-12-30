@@ -1,0 +1,91 @@
+name: Validate installed Windows desktop
+
+on:
+  push:
+    branches: [codex/verify-dv361-standard-20261230]
+    paths-ignore:
+      - .github/workflows/verify-web-linux.yml
+      - scripts/*web_linux*
+  workflow_dispatch:
+    inputs:
+      server_sha:
+        description: Full reviewed DicomVisionServer commit for the 3.6.1 pair
+        type: string
+        required: true
+        default: 'a026cf17b55fa99b7832886fdce8081077636a06'
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    if: github.repository == 'junforge-dev/DicomVisionClient' && github.ref_type == 'branch' && github.ref_name != 'main'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      SERVER_SHA: ${{ inputs.server_sha || 'a026cf17b55fa99b7832886fdce8081077636a06' }}
+      UV_FROZEN: '1'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      ELECTRON_MIRROR: https://github.com/electron/electron/releases/download/
+      npm_config_electron_mirror: https://github.com/electron/electron/releases/download/
+    steps:
+      - name: Require an immutable pair on a disposable host
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+              $env:SERVER_SHA -cnotmatch '\A[0-9a-f]{40}\z') {
+            throw 'Use a hosted runner and two full lowercase commit IDs'
+          }
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: DicomVisionClient
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: junforge-dev/DicomVisionServer
+          path: DicomVisionServer
+          ref: ${{ env.SERVER_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Verify checkouts, package versions and Isotome pins
+        working-directory: DicomVisionClient
+        run: python scripts/verify_windows_desktop.py check
+
+      - name: Install the frozen desktop dependencies
+        working-directory: DicomVisionServer
+        run: |
+          python -m pip install --disable-pip-version-check uv==0.11.26
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv sync --frozen --python 3.13
+
+      - name: Install client dependencies
+        working-directory: DicomVisionClient
+        run: npm ci --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
+
+      - name: Test the installer checks and embedded reader probe
+        working-directory: DicomVisionClient
+        run: |
+          ..\DicomVisionServer\.venv\Scripts\python.exe -m unittest discover -s scripts -p 'test_*windows*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test scripts/test_windows_reader.mjs
+
+      # release-win.ps1 ends at electron-builder --publish never. The installer
+      # remains on this runner. No signing credentials or distribution steps.
+      - name: Build the paired x64 NSIS installer
+        working-directory: DicomVisionClient
+        run: npm run release:win
+
+      - name: Check 3.6.0 installation, upgrade, restart, rollback and uninstall
+        working-directory: DicomVisionClient
+        run: ..\DicomVisionServer\.venv\Scripts\python.exe -u scripts/verify_windows_desktop.py exercise

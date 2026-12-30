@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { getDicomJobProgress, type BackgroundJob } from './dicomJobTask'
+import { describe, expect, it, vi } from 'vitest'
+import { waitForDicomJob, getDicomJobProgress, type BackgroundJob } from './dicomJobTask'
 
 const copy = {
   packaging: 'Packaging',
@@ -84,5 +84,29 @@ describe('dicom job progress', () => {
 
     expect(progress.percent).toBe(30)
     expect(progress.label).toBe('3/10 30%')
+  })
+})
+
+describe('DICOM job status polling', () => {
+  it('does not swallow a rejected terminal receipt or retry a source mismatch as a network error', async () => {
+    for (const status of ['running', 'succeeded'] as const) {
+      const getJob = vi.fn(async (): Promise<BackgroundJob> => ({ jobId: 'other', status }))
+      await expect(waitForDicomJob<BackgroundJob>({ jobId: 'current', status: 'pending' }, getJob, {
+        intervalMs: 0, maxPolls: 3, timeoutMessage: 'timed out',
+        onProgress: job => { if (job.jobId !== 'current') throw new Error('source mismatch') }
+      })).rejects.toThrow('source mismatch')
+      expect(getJob).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('still retries a failed fetch before processing the first returned receipt', async () => {
+    const getJob = vi.fn(async (): Promise<BackgroundJob> => ({ jobId: 'current', status: 'succeeded' }))
+      .mockRejectedValueOnce(new Error('interrupted'))
+    const progress = vi.fn()
+    const result = await waitForDicomJob<BackgroundJob>({ jobId: 'current', status: 'pending' }, getJob, {
+      intervalMs: 0, maxPolls: 3, timeoutMessage: 'timed out', onProgress: progress
+    })
+    expect(result.status).toBe('succeeded')
+    expect(progress.mock.calls.map(([job]) => job.status)).toEqual(['pending', 'succeeded'])
   })
 })

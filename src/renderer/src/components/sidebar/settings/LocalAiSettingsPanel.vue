@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { BACKEND_RESTART } from '../../../composables/workspace/core/backendRestart'
+import { getWorkspaceId } from '../../../services/workspaceIdentity'
 import AppIcon from '../../AppIcon.vue'
 import ManagedInstallStatus from './ManagedInstallStatus.vue'
 import { parseInstallProgress, type ManagedInstallProgress, type ManagedTool } from '@shared/localAi'
-import { getBackendOrigin } from '../../../services/apiBase'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
 import { ctAiEnabled, setCtAiEnabled } from '../../../composables/ui/ctAiPreference'
 import { reasonLabel } from '../../../composables/segmentation/localAiPresentation'
@@ -31,10 +32,10 @@ let disposed = false
 let aiGeneration = 0
 const progress = shallowRef<{ tool:ManagedTool; event:ManagedInstallProgress } | null>(null)
 const cancelling = ref<ManagedTool | null>(null)
-let nativeOperation: { tool:ManagedTool; retired:boolean; origin:string } | null = null
+let nativeOperation: { tool:ManagedTool; retired:boolean; scope?:string; workspace:string } | null = null
 async function runNative(tool: ManagedTool, operation: (emit:(p:ManagedInstallProgress)=>void) => Promise<boolean>,
   onCancelled?: () => void): Promise<boolean> {
-  const owner = { tool, retired:false, origin:getBackendOrigin() }
+  const owner = { tool, retired:false, scope:localAiApi.scope?.(), workspace:getWorkspaceId() }
   const authority = localAiApi.authority!.value
   nativeOperation = owner
   progress.value = null; cancelling.value = null
@@ -83,6 +84,7 @@ watch(ctAiEnabled, enabled => {
   detector.value = null; detectorReason.value = null
 }, { flush: 'sync' })
 const native = !!viewerRuntime.localAi
+const restartBlocked = inject(BACKEND_RESTART, null)?.blocked ?? computed(() => false)
 function toggleCtAi(event: Event) {
   const input = event.target as HTMLInputElement
   setCtAiEnabled(input.checked)
@@ -92,23 +94,27 @@ watch(localAiApi.authority!, () => {
   // An approved native restart changes the backend origin before its installer returns.
   // Drop old progress in either case; only that trusted completion may reconnect.
   progress.value = null
-  if (nativeOperation && nativeOperation.origin === getBackendOrigin() && !nativeOperation.retired) void cancelInstall(nativeOperation.tool)
+  if (nativeOperation && !nativeOperation.retired &&
+      (nativeOperation.scope === localAiApi.scope?.() || nativeOperation.workspace !== getWorkspaceId())) {
+    void cancelInstall(nativeOperation.tool)
+  }
   connectionError.value = null
   caps.value = null; reason.value = 'local_ai_unavailable'; radio.value = null; radioReason.value = null
   detector.value = null; detectorReason.value = null
 }, { flush: 'sync' })
 async function checkRadio(configure: boolean | 'install') {
-  if (panelBusy.value) return
+  if (panelBusy.value || (configure && restartBlocked.value)) return
   radioBusy.value = true
   try {
     if (configure) {
       const bridge = viewerRuntime.localAi
       if (!bridge) return
       installing.value = configure === 'install'
-      const changed = installing.value ? await installManaged('radiomics') : await bridge.configureRadiomics?.()
+      const changed = installing.value ? await installManaged('radiomics') :
+        await runNative('radiomics', async () => (await bridge.configureRadiomics?.()) === true)
       installing.value = false
       if (!changed || disposed) return
-      await connectLocalAiDesktop(bridge)
+      await connectLocalAiDesktop(bridge, { preserveIfUnchanged: true })
     }
     if (disposed) return
     radio.value = null; radioReason.value = null
@@ -122,7 +128,7 @@ async function checkRadio(configure: boolean | 'install') {
   } finally { installing.value = false; if (!disposed) radioBusy.value = false }
 }
 async function checkDetector(install: boolean) {
-  if (panelBusy.value || !ctAiEnabled.value) return
+  if (panelBusy.value || !ctAiEnabled.value || (install && restartBlocked.value)) return
   const generation = aiGeneration
   detector.value = null; detectorReason.value = null
   let session = localAiApi.authority!.value
@@ -133,7 +139,7 @@ async function checkDetector(install: boolean) {
       detectorPhase.value = 'install'
       if (!await installManaged('nodules') || !currentAi(generation)) return
       detectorPhase.value = 'connect'
-      await connectLocalAiDesktop(bridge)
+      await connectLocalAiDesktop(bridge, { preserveIfUnchanged: true })
       session = localAiApi.authority!.value
       if (!currentAi(generation)) return
       reason.value = 'not_probed'
@@ -166,6 +172,7 @@ async function cancelInstall(tool: ManagedTool) {
   }
 }
 async function run(action: TotalAction): Promise<void> {
+  if ((action === 'install' || action === 'configure') && restartBlocked.value) return
   if (panelBusy.value || (action !== 'connect' && !ctAiEnabled.value)) return
   const generation = aiGeneration
   totalAction.value = action
@@ -178,13 +185,14 @@ async function run(action: TotalAction): Promise<void> {
       if (!currentAi(generation)) return
       installingTotal.value = false
       if (!installed) return
-      await connectLocalAiDesktop(bridge)
+      await connectLocalAiDesktop(bridge, { preserveIfUnchanged: true })
     } else if (action === 'configure' && viewerRuntime.localAi) {
-      setLocalAiSessionAccess(null)
       const bridge = viewerRuntime.localAi
-      if (!await runNative('totalseg', async () => { await bridge.configureEnvironment(); return true })) return
+      // The current host returns false on cancellation. Legacy bridges used
+      // a void result, so only an explicit rejection ends the operation here.
+      if (!await runNative('totalseg', async () => (await bridge.configureEnvironment()) !== false)) return
       if (!currentAi(generation)) return
-      await connectLocalAiDesktop(viewerRuntime.localAi)
+      await connectLocalAiDesktop(viewerRuntime.localAi, { preserveIfUnchanged: true })
     } else if (action === 'connect') {
       connectionError.value = null
       if (viewerRuntime.localAi) await connectLocalAiDesktop(viewerRuntime.localAi)
@@ -216,6 +224,10 @@ onBeforeUnmount(() => {
 <template>
   <section class="local-ai-settings" data-testid="local-ai-settings" :aria-busy="panelBusy">
     <h3>{{ zh ? '本地 AI 环境' : 'Local AI Environment' }}</h3>
+    <p v-if="native && restartBlocked" role="status" data-testid="restart-blocked">{{
+      zh ? '更换环境会重启本地服务。请先保存或取消编辑，等待当前任务完成或将其停止。'
+        : 'Changing environments restarts the local service. Save or cancel edits and finish or stop active tasks first.'
+    }}</p>
     <label class="ct-ai-toggle"><input data-testid="ct-ai-enabled" type="checkbox" :checked="ctAiEnabled"
       @change="toggleCtAi" />{{ zh ? '启用 CT AI' : 'Enable CT AI' }}</label>
     <form v-if="!native" class="access-row" @submit.prevent="run('connect')">
@@ -227,9 +239,9 @@ onBeforeUnmount(() => {
     <h4>TotalSegmentator</h4>
     <div class="actions">
       <button v-if="native" type="button" data-testid="ai-connect" :disabled="panelBusy" @click="run('connect')"><AppIcon name="sync" :size="16" />{{ zh ? '连接' : 'Connect' }}</button>
-      <button v-if="canInstall('totalseg') && !installingTotal" type="button" data-testid="totalseg-install" :disabled="!ctAiEnabled || panelBusy" @click="run('install')"><AppIcon name="settings" :size="16" />{{ zh ? '安装或修复' : 'Install or repair' }}</button>
+      <button v-if="canInstall('totalseg') && !installingTotal" type="button" data-testid="totalseg-install" :disabled="!ctAiEnabled || panelBusy || restartBlocked" @click="run('install')"><AppIcon name="settings" :size="16" />{{ zh ? '安装或修复' : 'Install or repair' }}</button>
       <button v-if="installingTotal && viewerRuntime.localAi?.cancelManagedInstall" type="button" data-testid="totalseg-cancel" :disabled="cancelling === 'totalseg'" @click="cancelInstall('totalseg')"><AppIcon name="close" :size="16" />{{ zh ? '取消安装' : 'Cancel installation' }}</button>
-      <button v-if="native" type="button" data-testid="ai-configure" :disabled="!ctAiEnabled || panelBusy" @click="run('configure')"><AppIcon name="settings" :size="16" />{{ zh ? '选择分割环境' : 'Choose segmentation environment' }}</button>
+      <button v-if="native" type="button" data-testid="ai-configure" :disabled="!ctAiEnabled || panelBusy || restartBlocked" @click="run('configure')"><AppIcon name="settings" :size="16" />{{ zh ? '选择分割环境' : 'Choose segmentation environment' }}</button>
       <button type="button" data-testid="ai-probe" :disabled="!ctAiEnabled || panelBusy" @click="run('probe')"><AppIcon name="sync" :size="16" />{{ zh ? '检查分割环境' : 'Check segmentation environment' }}</button>
     </div>
     <ManagedInstallStatus v-if="progress?.tool === 'totalseg'" data-testid="totalseg-progress" :event="progress.event" :zh="zh" />
@@ -242,13 +254,13 @@ onBeforeUnmount(() => {
     </dl>
     <h4>PyRadiomics</h4>
     <div class="actions">
-      <button v-if="canInstall('radiomics') && !installing" type="button" data-testid="radiomics-install" :disabled="panelBusy" @click="checkRadio('install')">
+      <button v-if="canInstall('radiomics') && !installing" type="button" data-testid="radiomics-install" :disabled="panelBusy || restartBlocked" @click="checkRadio('install')">
         <AppIcon name="settings" :size="16" />{{ zh ? '安装或修复' : 'Install or repair' }}
       </button>
       <button v-if="installing && viewerRuntime.localAi?.cancelManagedInstall" type="button" data-testid="radiomics-cancel" :disabled="cancelling === 'radiomics'" @click="cancelInstall('radiomics')">
         <AppIcon name="close" :size="16" />{{ zh ? '取消安装' : 'Cancel installation' }}
       </button>
-      <button v-if="viewerRuntime.localAi?.configureRadiomics" type="button" data-testid="radiomics-configure" :disabled="panelBusy" @click="checkRadio(true)">
+      <button v-if="viewerRuntime.localAi?.configureRadiomics" type="button" data-testid="radiomics-configure" :disabled="panelBusy || restartBlocked" @click="checkRadio(true)">
         <AppIcon name="settings" :size="16" />{{ zh ? '选择解释器' : 'Choose interpreter' }}
       </button>
       <button type="button" data-testid="radiomics-probe" :disabled="panelBusy" @click="checkRadio(false)">
@@ -261,7 +273,7 @@ onBeforeUnmount(() => {
     <h4>{{ zh ? 'MONAI 肺结节检测器' : 'MONAI lung nodule detector' }}</h4>
     <div class="actions">
       <button v-if="canInstall('nodules') && detectorPhase !== 'install'" type="button" data-testid="nodules-install"
-        :disabled="!ctAiEnabled || panelBusy" @click="checkDetector(true)">
+        :disabled="!ctAiEnabled || panelBusy || restartBlocked" @click="checkDetector(true)">
         <AppIcon name="settings" :size="16" />{{ zh ? '安装或修复' : 'Install or repair' }}
       </button>
       <button v-if="detectorPhase === 'install' && viewerRuntime.localAi?.cancelManagedInstall" type="button" data-testid="nodules-cancel"

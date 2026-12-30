@@ -1,10 +1,13 @@
 import { computed, ref, shallowRef, watch, type Ref } from 'vue'
+import { checkedClipToken, clipOrigin, type ClipOrigin, type ClipStroke } from '../workspace/volume/volumeClipFrame'
+import { watchStackDrawing } from '../workspace/slices/watchStackDrawing'
 import throttle from 'lodash/throttle'
+import { drawingPoint, drawingRect, remoteBuffer, renderedRect as getRenderedImageRect, visibleRaster } from '../../rendering/bitmapCoordinates'
 import { invertDisplay, project2 } from '../../rendering/slice/geometry'
 import { clearStackWorkspaceMeasurementDraft, editStackMeasurementGeometry } from '../../rendering/slice/runtime'
 import { useUiPreferences } from '../ui/useUiPreferences'
 import { captureLinkedGeometryEdit, type LinkedShapeDraft } from './linkedStackGeometryEdit'
-import { matchesMtfPlane } from '../workspace/core/mtfAnalysisState'
+import { bitmapMtfPlane, matchesMtfPlane } from '../workspace/core/mtfAnalysisState'
 import { DRAG_ACTION_TYPES, STACK_DRAG_OPERATIONS, type ViewOperationType, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
 import type {
   DraftMeasurementMode,
@@ -85,6 +88,7 @@ interface PointerComposableOptions {
     points: MeasurementDraftPoint[]
   }) => void
   emitMeasurementCreate: (payload: {
+    onUnconfirmed?: () => void
     freeformMode?: MeasurementDraft['freeformMode']
     viewportKey: string
     toolType: MeasurementToolType
@@ -103,11 +107,7 @@ interface PointerComposableOptions {
   emitMtfDelete: (payload: { mtfId: string }) => void
   emitMtfSelect: (payload: { mtfId: string | null }) => void
   emitMprCrosshair: (payload: MprCrosshairInteractionPayload) => void
-  emitVolumeClip?: (payload: {
-    viewportKey: string
-    mode: VolumeClipMode
-    points: MeasurementDraftPoint[]
-  }) => void
+  emitVolumeClip?: (payload: ClipStroke) => void
   emitViewportDrag: (payload: {
     deltaX: number
     deltaY: number
@@ -385,6 +385,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
   const crosshairDragMode = ref<'move' | 'rotate'>('move')
   const crosshairRotationLine = ref<CrosshairLineTarget | null>(null)
   const isViewportDragging = ref(false)
+  let clipStart: ClipOrigin | null = null
   const volumeClipViewportKey = ref('')
   const volumeClipMode = ref<VolumeClipMode | null>(null)
   const activePointerId = ref<number | null>(null)
@@ -404,16 +405,25 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
   const { linkMeasurementLabelToShape } = useUiPreferences()
   const linkedEdit = shallowRef<ReturnType<typeof captureLinkedGeometryEdit>>(null)
   // A selection (or a linked shape preview) has no independent live metrics.
-  // Follow its current numeric presentation, including on panes without label drag.
-  const confirmedNumericLabels = computed(() => {
+  // Follow the confirmed result even when a selected draft hides the underlying overlay.
+  const confirmedMeasurementLabels = computed(() => {
     const state = measurementInteraction.value
     if (state.kind === 'idle' || state.kind === 'creating' || (state.kind !== 'selected' && !linkedEdit.value)) return
     const key = state.viewportKey, tab = options.activeTab.value
-    if (!hasNumericMeasurementSource(tab, key)) return
     const record = options.getCommittedMeasurements(key).find(row => row.measurementId === state.measurementId)
-    return record && { key, id: record.measurementId, lines: record.labelLines }
+    if (!record) return
+    if (!hasNumericMeasurementSource(tab, key)) {
+      // The remote image can still carry the previous contour for this ID.
+      // Allow only roundoff from the patient-to-viewport transform.
+      const draft = draftMeasurements.value[key]
+      if (!draft || draft.measurementId !== record.measurementId || draft.toolType !== record.toolType ||
+          draft.points.length !== record.points.length ||
+          !record.points.every((point, i) => Math.abs(point.x - draft.points[i].x) <= 1e-7 &&
+            Math.abs(point.y - draft.points[i].y) <= 1e-7)) return
+    }
+    return { key, id: record.measurementId, lines: record.labelLines }
   })
-  watch(confirmedNumericLabels, confirmed => {
+  watch(confirmedMeasurementLabels, confirmed => {
     if (!confirmed) return
     const draft = draftMeasurements.value[confirmed.key]
     if (draft?.measurementId !== confirmed.id || (draft.labelLines?.length === confirmed.lines.length &&
@@ -467,6 +477,22 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
   mtfInteractionController.subscribe((state) => {
     mtfInteraction.value = state
   })
+
+  watchStackDrawing(() => options.activeTab.value, measurementInteraction, (key, sameRemoteFrame) => {
+    if (sameRemoteFrame && measurementInteraction.value.kind === 'selected' && confirmedMeasurementLabels.value?.key === key) return
+    if (measurementInteraction.value.kind !== 'selected') releasePointerCapture()
+    emitThrottledMeasurementDraft.cancel()
+    clearDraftMeasurement(key)
+    resetMeasurementInteraction()
+    clearViewportCursor(key)
+    roiResizeStart = null
+  }, 'measurement')
+  watchStackDrawing(() => options.activeTab.value, mtfInteraction, key => {
+    if (mtfInteraction.value.kind !== 'selected') releasePointerCapture()
+    clearMtfDraft(key)
+    mtfInteractionController.reset()
+    clearViewportCursor(key)
+  }, 'mtf')
 
   const emitViewportDragMoves = createLatestFrameEmitter<{
     deltaX: number
@@ -824,8 +850,11 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
       return null
     }
 
-    const image = container.querySelector('.viewer-numeric-slice, .viewer-image')
-    return image instanceof HTMLImageElement || image instanceof HTMLCanvasElement ? image : null
+    return visibleRaster(container)
+  }
+
+  function getMeasurementPoint(event: PointerEvent, surface = resolveViewportImageElement(event)) {
+    return remoteBuffer(surface) ? drawingPoint(event, surface) : getNormalizedContainerPoint(event)
   }
 
   function getNormalizedContainerPoint(event: PointerEvent): { x: number; y: number } | null {
@@ -868,29 +897,6 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     }
   }
 
-  function getRenderedImageRect(imageElement: HTMLImageElement | HTMLCanvasElement): DOMRect {
-    const rect = imageElement.getBoundingClientRect()
-    if (imageElement instanceof HTMLCanvasElement) return rect
-    const naturalWidth = imageElement.naturalWidth
-    const naturalHeight = imageElement.naturalHeight
-    if (!naturalWidth || !naturalHeight || !rect.width || !rect.height) {
-      return rect
-    }
-
-    const elementAspectRatio = rect.width / rect.height
-    const imageAspectRatio = naturalWidth / naturalHeight
-
-    if (elementAspectRatio > imageAspectRatio) {
-      const renderedWidth = rect.height * imageAspectRatio
-      const offsetX = (rect.width - renderedWidth) / 2
-      return new DOMRect(rect.left + offsetX, rect.top, renderedWidth, rect.height)
-    }
-
-    const renderedHeight = rect.width / imageAspectRatio
-    const offsetY = (rect.height - renderedHeight) / 2
-    return new DOMRect(rect.left, rect.top + offsetY, rect.width, renderedHeight)
-  }
-
   function getNormalizedViewportPoint(event: PointerEvent): { x: number; y: number } | null {
     const imageElement = resolveViewportImageElement(event)
     if (!imageElement) {
@@ -915,6 +921,13 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     event: PointerEvent
   ): { x: number; y: number; canvasX: number; canvasY: number; canvasWidth?: number; canvasHeight?: number } | null {
     const imageElement = resolveViewportImageElement(event)
+    if (remoteBuffer(imageElement)) {
+      const rect = drawingRect(imageElement)
+      const point = drawingPoint(event, imageElement, rect)
+      if (!point) return null
+      return { ...point, canvasX: point.x * rect.width, canvasY: point.y * rect.height,
+        canvasWidth: rect.width, canvasHeight: rect.height }
+    }
     const stageElement = imageElement?.parentElement instanceof HTMLElement ? imageElement.parentElement : resolvePointerContainer(event)
     const stageRect = stageElement?.getBoundingClientRect()
     if (!stageRect?.width || !stageRect.height) {
@@ -944,7 +957,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     }
 
     const imageElement = resolveViewportImageElement(event)
-    const point = getNormalizedContainerPoint(event)
+    const point = getMeasurementPoint(event, imageElement)
     if (!imageElement || !point) {
       return null
     }
@@ -972,8 +985,11 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
       return null
     }
 
-    const plane = options.activeTab.value?.mtfPlane
-    if (plane) {
+    const current = options.activeTab.value?.mtfPlane
+    if (current) {
+      const plane = remoteBuffer(imageElement)
+        ? bitmapMtfPlane(current, imageElement.naturalWidth, imageElement.naturalHeight)
+        : current
       const [x,y] = project2(invertDisplay(plane.matrix), [point.x,point.y])
       const rect = getRenderedImageRect(imageElement)
       const [a,b,c,d] = plane.matrix
@@ -1039,7 +1055,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
       return 'none'
     }
     const rect = container.getBoundingClientRect()
-    const imageRect = getRenderedImageRect(imageElement)
+    const imageRect = drawingRect(imageElement)
     if (!rect.width || !rect.height || !imageRect.width || !imageRect.height) {
       return 'none'
     }
@@ -1142,6 +1158,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     if (volumeClipViewportKey.value) {
       clearDraftMeasurement(volumeClipViewportKey.value)
     }
+    clipStart = null
     volumeClipViewportKey.value = ''
     volumeClipMode.value = null
   }
@@ -1171,6 +1188,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     event.preventDefault()
     setActiveViewport(viewportKey)
     clearVolumeClipDraft()
+    clipStart = clipOrigin(options.activeTab.value, viewportKey)
     volumeClipViewportKey.value = viewportKey
     volumeClipMode.value = mode
     updateDraftMeasurement(viewportKey, createMeasurementDraft('freeform', [point]))
@@ -1188,6 +1206,9 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     if (!point) {
       return true
     }
+    if (clipStart?.token && !checkedClipToken(clipStart, clipOrigin(options.activeTab.value, viewportKey))) {
+      clipStart = null
+    }
     appendVolumeClipPoint(viewportKey, point)
     return true
   }
@@ -1203,6 +1224,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     const finalizedPoints = getFinalizedVolumeClipPoints(points)
     if (finalizedPoints.length >= 3) {
       options.emitVolumeClip?.({
+        origin: clipStart,
         viewportKey,
         mode,
         points: finalizedPoints
@@ -1263,7 +1285,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     toolType?: MeasurementToolType
   ): void {
     const draft = draftMeasurements.value[viewportKey]
-    if (!draft || (toolType && draft.toolType !== toolType) || confirmedNumericLabels.value?.key === viewportKey) {
+    if (!draft || (toolType && draft.toolType !== toolType) || confirmedMeasurementLabels.value?.key === viewportKey) {
       return
     }
 
@@ -1335,6 +1357,23 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     }
   }
 
+  // A copied or edited contour remains selected while the remote write is
+  // pending. A late refusal must not dismiss a newer edit of the same ID.
+  function remoteEditGuard(key: string, id: string) {
+    const draft = getDraftMeasurement(key)
+    if (draft?.measurementId !== id || hasNumericMeasurementSource(options.activeTab.value, key)) return {}
+    return {
+      onUnconfirmed() {
+        const state = measurementInteraction.value
+        if (state.kind !== 'selected' || state.viewportKey !== key || state.measurementId !== id ||
+            getDraftMeasurement(key)?.points !== draft.points) return
+        clearDraftMeasurement(key)
+        resetMeasurementInteraction()
+        clearViewportCursor(key)
+      }
+    }
+  }
+
   function copySelectedMeasurement(viewportKey?: string): boolean {
     const selected = resolveSelectedMeasurementDraft(viewportKey)
     if (!selected) {
@@ -1370,6 +1409,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     updateDraftMeasurement(selected.viewportKey, nextDraft)
     setSelectedMeasurementState(selected.viewportKey, copiedMeasurementId)
     options.emitMeasurementCreate({
+      ...remoteEditGuard(selected.viewportKey, copiedMeasurementId),
       viewportKey: selected.viewportKey,
       toolType: nextDraft.toolType,
       points: nextDraft.points,
@@ -1594,7 +1634,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
       return
     }
 
-    const point = getNormalizedContainerPoint(event)
+    const point = getMeasurementPoint(event)
     const pointerTarget = resolvePointerContainer(event)
     if (!point || !pointerTarget) {
       clearViewportCursor(viewportKey)
@@ -1789,6 +1829,7 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     emitThrottledMeasurementDraft.flush()
     const measurementId = draft.measurementId ?? generateMeasurementId()
     options.emitMeasurementCreate({
+      ...remoteEditGuard(viewportKey, measurementId),
       viewportKey,
       toolType,
       points: draft.points,
@@ -2034,7 +2075,8 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
     if (toolType === 'angle') {
       const vertexPoint = existingDraft.points[1]
       if (existingDraft.points.length < 3) {
-        if (vertexPoint && !isValidMeasurement('line', [anchorPoint, vertexPoint])) {
+        // A tap has no hover event to move the draft vertex away from the origin.
+        if (!isValidMeasurement('line', [anchorPoint, point])) {
           clearDraftMeasurement(viewportKey)
           resetMeasurementInteraction()
           return true
@@ -2489,42 +2531,6 @@ export function useViewerWorkspacePointer(options: PointerComposableOptions): Po
       existingDraft = { ...existingDraft!, points: record.points, labelLines: record.labelLines, pixelToViewport: record.pixelToViewport }
       updateDraftMeasurement(viewportKey, existingDraft)
     }
-    if (
-      toolType === 'angle' &&
-      existingDraft &&
-      !existingDraft.measurementId &&
-      existingDraft.toolType === toolType &&
-      existingDraft.points.length
-    ) {
-      const anchorPoint = existingDraft.points[0]
-      const vertexPoint = existingDraft.points[1]
-      measurementInteractionController.startCreate(viewportKey, toolType)
-
-      if (anchorPoint && existingDraft.points.length < 3) {
-        if (vertexPoint && !isValidMeasurement('line', [anchorPoint, vertexPoint])) {
-          clearDraftMeasurement(viewportKey)
-          resetMeasurementInteraction()
-          return true
-        }
-
-        const nextDraft = {
-          ...createMeasurementDraft(toolType, [anchorPoint, context.point, context.point]),
-          labelLines: existingDraft.labelLines
-        }
-        updateDraftMeasurement(viewportKey, nextDraft)
-        emitMeasurementDraftPhase(viewportKey, toolType, DRAG_ACTION_TYPES.end, [anchorPoint, context.point])
-        return true
-      }
-
-      if (anchorPoint && vertexPoint) {
-        commitMeasurementDraftFromClick(viewportKey, toolType, {
-          ...createMeasurementDraft(toolType, [anchorPoint, vertexPoint, context.point]),
-          labelLines: existingDraft.labelLines
-        })
-        return true
-      }
-    }
-
     if (finishSelectedPointSequenceDraftOnDoubleClick(viewportKey, toolType, context.point, existingDraft, event)) {
       return true
     }

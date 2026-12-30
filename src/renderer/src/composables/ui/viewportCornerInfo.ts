@@ -1,4 +1,5 @@
-import type { CornerInfo, CornerPosition } from '../../types/viewer'
+import { formatMprProjection, type CornerInfo, type CornerPosition, type MprProjectionFrame } from '../../types/viewer'
+import { isCoordinateLine } from './viewportCoordinates'
 
 export type ViewportCornerInfoItemKey =
   | 'manufacturerModel'
@@ -568,15 +569,11 @@ function isViewportLocationLine(line: string): boolean {
 }
 
 function isWindowLine(line: string): boolean {
-  return /^(?:W|WW|窗宽)\s*:?\s*-?\d+(?:\.\d+)?\s*(?:\/|\s+|，|,)*\s*(?:L|WL|窗位)\s*:?\s*-?\d+(?:\.\d+)?/i.test(line)
+  return /^(?:W|WW|窗宽)\s*:?\s*-?\d+(?:\.\d+)?(?:e[+-]?\d+)?\s*(?:\/|\s+|，|,)*\s*(?:L|WL|窗位)\s*:?\s*-?\d+(?:\.\d+)?/i.test(line)
 }
 
 function isZoomLine(line: string): boolean {
   return /^Zoom:\s*/i.test(line)
-}
-
-function isCoordinateLine(line: string): boolean {
-  return /^(?:Cursor\s+)?X:\s*(?:-?\d+|--)\s+Y:\s*(?:-?\d+|--)(?:\s+.+)?$/i.test(line)
 }
 
 function isTransform2dStateLine(line: string): boolean {
@@ -589,6 +586,28 @@ function isTechniqueLine(line: string): boolean {
 
 function isSliceThicknessLine(line: string): boolean {
   return /^\d+(?:\.\d+)?\s*mm$/i.test(line)
+}
+
+/** Keep the acquisition tag separate from the slab that produced this frame. */
+export function describeMprThickness(
+  cornerInfo: CornerInfo,
+  frame: MprProjectionFrame | null | undefined,
+  source: string,
+  zh: boolean
+): CornerInfo {
+  if (!frame || !source || frame.source !== source) return cornerInfo
+  const acquired = cornerInfo.tags?.sliceThickness?.length
+    ? cornerInfo.tags.sliceThickness
+    : cornerInfo.bottomLeft.filter(isSliceThicknessLine)
+  const projection = formatMprProjection(frame)
+  if (!projection && !acquired.length) return cornerInfo
+  const sliceThickness = [
+    ...(projection ? [projection] : []),
+    ...acquired.map(value => `${zh ? '源层厚' : 'Source'} ${value}`)
+  ]
+  // Overlay preferences and the PNG snapshot resolve tags on the presented
+  // frame. Never write translated labels back to the series or source tags.
+  return { ...cornerInfo, tags: { ...cornerInfo.tags, sliceThickness } }
 }
 
 function isDateTimeLine(line: string): boolean {

@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
@@ -20,6 +21,7 @@ async function enter(p: Page, url: string, files: string[]) {
   await p.getByRole('button', { name: 'Upload DICOM', exact: true }).click()
   const [picker] = await Promise.all([p.waitForEvent('filechooser'), p.getByRole('button', { name: /^Upload Files/i }).click()])
   await picker.setFiles(files)
+  await confirmWebUpload(p)
   await expect(p.locator('.series-list-card')).toHaveCount(1, { timeout: 30_000 })
   await expect(tabs(p)).toHaveCount(0)
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from 'vue'
 import { WATER_CIRCLE } from '../../../composables/qa/waterCircle'
+import { protectBackendWork } from '../../../composables/workspace/core/backendRestart'
 import type { WaterGeometryEditor } from '../../../composables/qa/waterPhantomQa'
 import AppIcon from '../../AppIcon.vue'
 
@@ -26,6 +27,7 @@ const dirty = computed(() =>
   water.value !== (props.editor.settings?.waterDiameterMm ?? '') ||
   noise.value !== (props.editor.settings?.noiseDiameterMm ?? '') ||
   (clearance.value === '' ? 10 : clearance.value) !== (props.editor.settings?.edgeClearanceMm ?? 10))
+protectBackendWork(() => dirty.value || circle?.snapshotState.value === 'modified')
 function load() {
   water.value = props.editor.settings?.waterDiameterMm ?? ''
   noise.value = props.editor.settings?.noiseDiameterMm ?? ''

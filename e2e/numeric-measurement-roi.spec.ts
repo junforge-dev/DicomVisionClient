@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
@@ -12,6 +13,7 @@ test('mobile numeric Stack exports a touch-drawn ROI from the active slice', asy
   const choose=page.waitForEvent('filechooser')
   await page.getByTestId('mobile-load-local').click()
   await (await choose).setFiles(fixturePath('e2e-water-series'))
+  await confirmWebUpload(page)
   const canvas=page.locator('canvas.viewer-numeric-slice').first()
   await expect(canvas).toBeVisible()
   const close=page.locator('.mobile-shell__sheet-close')
@@ -45,6 +47,7 @@ test('a numeric ROI handle can be resized through an overlapping measurement lab
   const choose = page.waitForEvent('filechooser')
   await page.getByRole('button', { name: /^上传文件 / }).click()
   await (await choose).setFiles(fixturePath('e2e-water-series', 'IM0001.dcm'))
+  await confirmWebUpload(page)
   await page.locator('.series-list-card > button').first().dblclick()
   const canvas = page.locator('canvas.viewer-numeric-slice').first()
   await expect(canvas).toBeVisible()
@@ -95,6 +98,7 @@ for (const [tool, title] of [['RECT','矩形'], ['ELLIPSE','椭圆']]) {
     const chooser = page.waitForEvent('filechooser')
     await page.getByRole('button', { name: /^上传文件 / }).click()
     await (await chooser).setFiles({ name:'phantom.dcm', mimeType:'application/dicom', buffer })
+    await confirmWebUpload(page)
     await page.locator('.series-list-card > button').first().dblclick()
     const canvas = page.locator('canvas.viewer-numeric-slice').first()
     await expect(canvas).toBeVisible()
@@ -152,6 +156,17 @@ print(json.dumps(dict(Area=m.area_mm2,mean=m.mean,sd=m.std,min=m.minimum,max=m.m
         return {x:r.x+px*r.width/v.width,y:r.y+py*r.height/v.height}
       })
     },m.pixelPoints)
+    // The SVG can update before the rotated canvas paints. The drawing guard
+    // rejects pointerdown until the current frame is actually on screen.
+    await expect.poll(() => canvas.evaluate(async (el: HTMLCanvasElement) => {
+      const { getSliceViewport } = await import('/src/rendering/slice/runtime.ts')
+      const { getPresentedNumericCorners } = await import('/src/rendering/presentedExportFrame.ts')
+      const view = getSliceViewport(el.dataset.viewId!)!
+      const { viewId, frameId, dataVersion, metadata } = view.frame.header
+      const { rotation, flipX } = view.display.transform
+      return rotation === 37 && flipX && view.requestedIndex === metadata.slice_info?.current &&
+        getPresentedNumericCorners(viewId, 'single', frameId, dataVersion) !== null
+    }), { message: 'Rotated slice and overlays are presented before selecting the ROI' }).toBe(true)
     const shape = page.locator(`svg g[transform^="matrix"] > ${tool==='RECT'?'rect':'ellipse'}[vector-effect]`).first()
     await expect(shape).toBeVisible()
     const screenCorners = () => shape.evaluate((s:SVGGraphicsElement) =>

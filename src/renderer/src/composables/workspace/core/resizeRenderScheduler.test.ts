@@ -28,6 +28,43 @@ describe('resize render scheduler', () => {
     vi.useRealTimers()
   })
 
+  it('keeps the readiness signal blocked across deferred and overlapping resize requests', async () => {
+    let finish = () => {}
+    const renderTab = vi.fn(() => new Promise<void>(resolve => { finish = resolve }))
+    const scheduler = createResizeRenderScheduler({
+      getActiveTab: () => createTab(), isViewLoading: () => false, renderTab, debounceMs: 20
+    })
+    expect(scheduler.busy.value).toBe(false)
+    scheduler.schedule()
+    expect(scheduler.busy.value).toBe(true)
+    await vi.advanceTimersByTimeAsync(20)
+    expect(scheduler.busy.value).toBe(true)
+    scheduler.schedule()
+    finish()
+    await vi.advanceTimersByTimeAsync(15)
+    expect(scheduler.busy.value).toBe(true)
+    await vi.advanceTimersByTimeAsync(5)
+    expect(renderTab).toHaveBeenCalledTimes(2)
+    finish()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(scheduler.busy.value).toBe(false)
+  })
+
+  it('does not reschedule a late rejection once a resize has been cancelled', async () => {
+    let fail = () => {}
+    const renderTab = vi.fn(() => new Promise<void>((_resolve, reject) => { fail = () => reject(new Error()) }))
+    const scheduler = createResizeRenderScheduler({
+      getActiveTab: () => createTab(), isViewLoading: () => false, renderTab, debounceMs: 20
+    })
+    scheduler.schedule()
+    await vi.advanceTimersByTimeAsync(20)
+    scheduler.cancel()
+    fail()
+    await vi.advanceTimersByTimeAsync(200)
+    expect(renderTab).toHaveBeenCalledTimes(1)
+    expect(scheduler.busy.value).toBe(false)
+  })
+
   it('detects renderable layout slots as render targets', () => {
     expect(hasRenderableTabView(createTab({ viewId: undefined, layoutSlots: [{ id: 'slot-1', viewId: 'layout-view' }] as ViewerTabItem['layoutSlots'] }))).toBe(true)
   })

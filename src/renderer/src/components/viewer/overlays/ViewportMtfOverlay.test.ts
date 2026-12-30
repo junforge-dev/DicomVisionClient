@@ -54,12 +54,24 @@ describe('ViewportMtfOverlay', () => {
     expect(wrapper.text()).not.toContain('FWHM')
     expect(wrapper.text()).not.toContain('0.510')
 
+    const buttons = wrapper.findAll('button')
+    for (const button of buttons) {
+      // WebKit does not synthesize a touch click after a cancelled pointerdown.
+      const pressed = new Event('pointerdown', { bubbles: true, cancelable: true })
+      expect(button.element.dispatchEvent(pressed)).toBe(true)
+      await button.trigger('pointercancel')
+    }
+    expect(wrapper.emitted('copy')).toBeUndefined()
+    expect(wrapper.emitted('clear')).toBeUndefined()
     await wrapper.get('[aria-label="Copy MTF ROI"]').trigger('click')
     await wrapper.get('[aria-label="Delete MTF ROI"]').trigger('click')
 
     expect(wrapper.emitted('copy')).toHaveLength(1)
     expect(wrapper.emitted('clear')).toHaveLength(1)
     expect(wrapper.emitted('openCurve')).toBeUndefined()
+    const next = { ...mtfItem, mtfId: 'next-roi' }
+    await wrapper.setProps({ mtfItems: [next], selectedMtfId: next.mtfId })
+    expect(wrapper.findAll('button')[1]?.element).not.toBe(buttons[1]!.element)
     wrapper.unmount()
   })
 

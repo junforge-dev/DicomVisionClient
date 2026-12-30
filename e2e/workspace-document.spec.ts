@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
@@ -27,13 +28,14 @@ async function importFiles(page: Page, files: string[], expectedSeriesCount: num
     page.getByRole('button', { name: /^Upload Files/i }).click()
   ])
   await chooser.setFiles(files)
+  await confirmWebUpload(page)
   await expect(page.locator('.series-list-card')).toHaveCount(expectedSeriesCount, { timeout: 30_000 })
 }
 
 async function openTag(page: Page, source: Source, number: number) {
   await page.locator('.series-list-card').getByText(source.title, { exact: true }).click()
   await page.getByRole('button', { name: 'DICOM Tags', exact: true }).click()
-  await tag(page).getByRole('navigation').getByRole('button', { name: String(number), exact: true }).click()
+  await tag(page).getByRole('navigation').getByRole('button', { name: `Series item ${number}`, exact: true }).click()
   await expectInstance(page, source, number)
 }
 
@@ -52,6 +54,47 @@ async function openDocument(page: Page, path: string) {
   ])
   expect(await chooser.element().getAttribute('data-testid')).toBe('workspace-file-input')
   await chooser.setFiles(path)
+}
+
+for (const launch of ['new window', 'duplicate tab'] as const) {
+  test(`workspace isolation: ${launch} can receive its own first image`, async ({ page, context, baseURL, isMobile }, info) => {
+    test.skip(isMobile, 'Desktop workspace')
+    const { sources: [first, second] }: Fixture = JSON.parse(execFileSync(
+      resolve(server, '.venv/bin/python'), [resolve(here, 'prepare-workspace-fixture.py'), info.outputPath('dicom')],
+      { cwd: server, encoding: 'utf8' }
+    ))
+    const id = (p: Page) => p.evaluate(() => sessionStorage.getItem('dicomVision.workspaceId'))
+    const image = (p: Page) => p.locator('img.viewer-image-buffer--active:visible, canvas.viewer-numeric-slice:visible').first()
+    const show = async (p: Page, source: Source) => {
+      await importFiles(p, source.files, 1)
+      await expect(p.locator('.series-list-card')).toContainText(source.title)
+      await p.locator('.series-list-card > button').first().dblclick()
+      await expect(image(p)).toBeVisible()
+    }
+    await enter(page, baseURL!)
+    await show(page, first)
+    const original = await id(page)
+    expect(original).toBeTruthy()
+    let copy: Page
+    if (launch === 'new window') {
+      const popup = page.waitForEvent('popup')
+      await page.evaluate(() => { window.open('/', '_blank') })
+      copy = await popup
+    } else {
+      // A duplicated tab inherits session storage but has no opener.
+      copy = await context.newPage()
+      await copy.addInitScript(value => sessionStorage.setItem('dicomVision.workspaceId', value), original!)
+      await copy.goto(baseURL!)
+    }
+    await expect(copy.getByRole('button', { name: 'Upload DICOM', exact: true })).toBeVisible()
+    await expect.poll(() => id(copy)).not.toBe(original)
+    await show(copy, second)
+    expect(await id(page)).toBe(original)
+    await expect(page.locator('.series-list-card')).toHaveCount(1)
+    await expect(page.locator('.series-list-card')).toContainText(first.title)
+    await expect(image(page)).toBeVisible()
+    await copy.close()
+  })
 }
 
 for (const mode of ['round trip', 'locate originals', 'changed bytes', 'no sidebar selection'] as const) {
@@ -117,6 +160,7 @@ for (const mode of ['round trip', 'locate originals', 'changed bytes', 'no sideb
           ])
           expect(await picker.element().getAttribute('webkitdirectory')).not.toBeNull()
           await picker.setFiles(info.outputPath('dicom/originals'))
+          await confirmWebUpload(target)
           await expect(target.locator('.series-list-card')).toHaveCount(2, { timeout: 30_000 })
           await target.getByTestId('workspace-file-retry').click()
         }

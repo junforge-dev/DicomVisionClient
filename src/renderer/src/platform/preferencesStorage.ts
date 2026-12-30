@@ -11,13 +11,11 @@ export async function loadUiPreferencesFromStorage(): Promise<unknown | null> {
     return null
   }
 
-  try {
-    const raw = window.localStorage.getItem(WEB_STORAGE_KEY)
-    return raw ? (JSON.parse(raw) as unknown) : null
-  } catch (error) {
-    console.error('Failed to load UI preferences from web storage.', error)
-    return null
-  }
+  const raw = window.localStorage.getItem(WEB_STORAGE_KEY)
+  if (raw === null) return null
+  const parsed: unknown = JSON.parse(raw)
+  if (parsed === null) throw new Error('Invalid settings')
+  return parsed
 }
 
 export async function saveUiPreferencesToStorage(payload: unknown): Promise<void> {

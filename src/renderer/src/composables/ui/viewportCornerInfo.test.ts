@@ -3,12 +3,48 @@ import {
   SAMPLE_VIEWPORT_CORNER_INFO,
   applyViewportCornerInfoPreference,
   createDefaultViewportCornerInfoPreference,
+  describeMprThickness,
   filterViewportCornerInfoCatalog,
   normalizeViewportCornerInfoPreference,
   stripVolumeCornerInfo
 } from './viewportCornerInfo'
 
 describe('viewportCornerInfo', () => {
+  it('retains a small positive window in a legacy corner without explicit tags', () => {
+    const line = 'W: 1.47e-8 L: -1.01e-9'
+    const info = { topRight: [], bottomRight: [], topLeft: [], bottomLeft: [line] }
+    expect(applyViewportCornerInfoPreference(info, createDefaultViewportCornerInfoPreference()).bottomLeft).toContain(line)
+  })
+
+  it('distinguishes actual projection thickness from the acquired source slice', () => {
+    const source = 'slice:cor'
+    const original = { topRight: [], bottomRight: [], topLeft: ['COR'], bottomLeft: ['1mm', 'W: 400 L: 40'] }
+    const preference = createDefaultViewportCornerInfoPreference()
+    const projected = { source, algorithm: 'maximum' as const, thickness: 20 }
+    const tagged = describeMprThickness(original, projected, source, true)
+    expect(applyViewportCornerInfoPreference(tagged, preference).bottomLeft).toEqual([
+      'MIP 20 mm', '源层厚 1mm', 'W: 400 L: 40'
+    ])
+    expect(describeMprThickness(original, projected, 'slice:ax', false)).toBe(original)
+    expect(describeMprThickness(original, null, source, false)).toBe(original)
+    expect(original.bottomLeft).toEqual(['1mm', 'W: 400 L: 40'])
+    const single = describeMprThickness(original, { source, algorithm: 'slice', thickness: 0 }, source, false)
+    expect(applyViewportCornerInfoPreference(single, preference).bottomLeft).toEqual(['Source 1mm', 'W: 400 L: 40'])
+    const hidden = { ...preference, bottomLeft: ['windowLevel' as const] }
+    expect(applyViewportCornerInfoPreference(tagged, hidden).bottomLeft).toEqual(['W: 400 L: 40'])
+  })
+
+  it('retains quantitative tags and never invents an acquisition thickness', () => {
+    const source = 'blob:ax'
+    const original = { topRight: [], bottomRight: [], topLeft: [], bottomLeft: [], tags: { modality: ['CT'] } }
+    const tagged = describeMprThickness(original, { source, algorithm: 'minimum', thickness: 12 }, source, false)
+    expect(tagged.tags).toEqual({ modality: ['CT'], sliceThickness: ['MinIP 12 mm'] })
+    expect(original.tags).toEqual({ modality: ['CT'] })
+    const acquired = { ...original, tags: { sliceThickness: ['0.75 mm'] } }
+    const avg = describeMprThickness(acquired, { source, algorithm: 'average', thickness: 6 }, source, false)
+    expect(avg.tags?.sliceThickness).toEqual(['Avg 6 mm', 'Source 0.75 mm'])
+  })
+
   it('keeps the current system corner layout by default', () => {
     expect(applyViewportCornerInfoPreference(SAMPLE_VIEWPORT_CORNER_INFO, createDefaultViewportCornerInfoPreference())).toEqual(
       {

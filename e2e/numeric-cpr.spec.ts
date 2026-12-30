@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
@@ -9,6 +10,7 @@ async function openVolume(page: Page, folder: string) {
   const chooser = page.waitForEvent('filechooser')
   await page.getByRole('button', { name: /上传文件夹/ }).click()
   await (await chooser).setFiles(folder)
+  await confirmWebUpload(page)
   await page.locator('.series-list-card > button').first().dblclick()
   await expect(page.locator('canvas.viewer-numeric-slice').first()).toBeVisible()
   await page.getByRole('button', { name: 'MPR', exact: true }).click()

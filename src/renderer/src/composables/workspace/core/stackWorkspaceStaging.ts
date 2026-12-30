@@ -6,7 +6,8 @@ import {
   acceptSlice, applyStackWorkspace, captureStackWorkspace, getSliceViewport, releaseSliceViewport, resizeSliceViewport, slicePresentation, workspaceImageLayer
 } from '../../../rendering/slice/runtime'
 import type { StackWorkspaceEntry } from '../../../rendering/workspace/workspaceDocument'
-import { WORKSPACE_HEADER } from '../../../services/workspaceIdentity'
+import { workspaceHeaders } from '../../../services/workspaceIdentity'
+import { randomUuid } from '../../../utils/randomUuid'
 import type { FolderSeriesItem, ViewerTabItem } from '../../../types/viewer'
 import { isPetSeries } from '../views/seriesViewSupport'
 import { createTab, normalizeCornerInfo, normalizeOrientationInfo, normalizeScaleBarInfo } from '../views/viewerWorkspaceTabs'
@@ -71,7 +72,7 @@ async function measuredPacket(response: Response, budget: SamplingBudget, curren
 // its rollback request, must always address the server and workspace that issued it.
 async function post(owner: Owner, path: string, body: unknown, signal?: AbortSignal) {
   const response = await fetch(owner.origin + '/api/v1/' + path, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', [WORKSPACE_HEADER]: owner.workspace },
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...workspaceHeaders(owner.workspace, owner.origin) },
     body: JSON.stringify(body), signal, redirect: 'error'
   })
   check(response.ok, 'workspace-unavailable')
@@ -107,6 +108,14 @@ export function createStackWorkspaceStaging(options: Options) {
   const budgets = new WeakMap<AbortSignal, SamplingBudget>()
   const captureBudgets = new WeakMap<AbortSignal, Map<string, SamplingBudget>>()
   const disposers = new Map<string, () => Promise<void>>()
+  let revision = 0
+  function retire(): void {
+    revision++
+    for (const id of disposers.keys()) if (owners.has(id)) releaseSliceViewport(id)
+    disposers.clear()
+    owners.clear()
+    annotated.clear()
+  }
   // Server annotations can be image-scoped: an empty current overlay is not
   // evidence that earlier frames are clean after an edit.
   const annotated = new Set<string>()
@@ -178,9 +187,10 @@ export function createStackWorkspaceStaging(options: Options) {
   }
 
   async function stageStack(series: FolderSeriesItem, entry: StackWorkspaceEntry, signal: AbortSignal) {
+    const issued = revision
     const owner = { ...options.owner() }
     const current = () => {
-      check(!signal.aborted && options.enabled() && sameOwner(owner, options.owner()) && !options.tabs().length &&
+      check(issued === revision && !signal.aborted && options.enabled() && sameOwner(owner, options.owner()) && !options.tabs().length &&
         options.series().includes(series))
     }
     current()
@@ -216,11 +226,13 @@ export function createStackWorkspaceStaging(options: Options) {
     let timeout: ReturnType<typeof setTimeout> | undefined
     const allocation = (async () => {
       const created: ViewCreateResponse = await (await post(owner, 'view/create', { seriesId: series.seriesId, viewType: type })).json()
+      check(issued === revision)
       const id = created.viewId
       check(typeof id === 'string' && id.trim() && !owners.has(id) && !disposers.has(id) && !getSliceViewport(id) &&
         !options.tabs().some(t => t.viewId === id))
       let closing: Promise<void> | undefined
       const dispose = () => closing ??= (async () => {
+        if (issued !== revision) return
         const ctrl = new AbortController()
         const timer = setTimeout(() => ctrl.abort(), 10_000)
         try {
@@ -232,7 +244,7 @@ export function createStackWorkspaceStaging(options: Options) {
           forget(id)
           try {
             await post(owner, 'view/close', { viewId: id }, ctrl.signal)
-            disposers.delete(id)
+            if (issued === revision) disposers.delete(id)
           } finally { clearTimeout(timer) }
         }
       })().catch(error => { closing = undefined; throw error })
@@ -258,7 +270,7 @@ export function createStackWorkspaceStaging(options: Options) {
       const generation = 1
       async function sample(index: number, expected: string) {
         current()
-        const requestId = crypto.randomUUID()
+        const requestId = randomUuid()
         const response = await post(owner, 'view/slice', {
           protocol: 'slice-v1', viewId: id, requestId, generation, sliceIndex: index
         }, signal)
@@ -342,7 +354,7 @@ export function createStackWorkspaceStaging(options: Options) {
       throw error
     }
   }
-  return { stageStack, captureStack, observeFrame, noteAnnotation, forget,
+  return { stageStack, captureStack, observeFrame, noteAnnotation, forget, retire,
     disposer: (id: string) => disposers.get(id),
     disposeAll: () => Promise.allSettled(Array.from(disposers.values(), dispose => dispose())) }
 }

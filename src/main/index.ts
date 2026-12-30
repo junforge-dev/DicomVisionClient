@@ -1,26 +1,25 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { createWriteStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { dirname, join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron'
 import type { IpcMainInvokeEvent, OpenDialogOptions } from 'electron'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
-import { APP_BACKEND_CONFIG, DESKTOP_DEV_BACKEND_ORIGIN, buildHttpOrigin } from '../shared/appConfig'
+import { checkPackagedReader } from './startupCheck'
+import { externalOrigin, isBackendReady, waitForOwnedBackend } from './backendReadiness'
+import { APP_BACKEND_CONFIG, DESKTOP_DEV_BACKEND_ORIGIN, DESKTOP_STARTUP_TIMEOUT_MS, buildHttpOrigin } from '../shared/appConfig'
 import { LOCAL_AI_IPC, type ManagedTool } from '../shared/localAi'
 import { LocalAiHost, loadLocalAiSettings, noduleEnvironment, saveLocalAiSettings, stopOwnedBackend } from './localAi'
 import { saveExportFile, type ExportFilePayload } from './saveExportFile'
 import { installManagedTool, matchesInstallCancellation, noduleBundleFor } from './managedRadiomics'
 import { installProgressRequest, progressForFrame } from './managedInstallProgress'
+import { readPreferenceFile, writePreferenceFile } from './preferenceFile'
 import { registerWorkspaceDirectoryPicker } from './workspaceDirectoryPicker'
 
 const DEFAULT_BACKEND_HOST = APP_BACKEND_CONFIG.desktop.devHost
 const DEFAULT_BACKEND_PORT = APP_BACKEND_CONFIG.desktop.devPort
 const DEFAULT_BACKEND_ORIGIN = DESKTOP_DEV_BACKEND_ORIGIN
-const BACKEND_READY_TIMEOUT_MS = 20000
-const BACKEND_READY_POLL_INTERVAL_MS = 400
 
 type RendererStatusToastTone = 'info' | 'success' | 'warning' | 'error'
 type DesktopSourcePickMode = 'files' | 'folder' | 'archive' | 'mixed'
@@ -40,7 +39,8 @@ interface BackendStatusPayload {
   starting: boolean
 }
 
-let backendOrigin = process.env.DICOM_VISION_SERVER_ORIGIN?.trim() || DEFAULT_BACKEND_ORIGIN
+const externalBackend = externalOrigin(app.isPackaged, process.env.DICOM_VISION_SERVER_ORIGIN)
+let backendOrigin = externalBackend ?? DEFAULT_BACKEND_ORIGIN
 let backendProcess: ChildProcessWithoutNullStreams | null = null
 let pendingStartupStatusToast: RendererStatusToastPayload | null = null
 let pendingOpenFilePaths: string[] = []
@@ -61,6 +61,10 @@ if (configuredUserDataDir) {
   mkdirSync(configuredUserDataDir, { recursive: true })
   app.setPath('userData', configuredUserDataDir)
 }
+
+// The package verifier supplies a private profile and requests a hidden first run.
+const verifyStartup = process.platform === 'darwin' && app.isPackaged && !!configuredUserDataDir &&
+  process.env.DICOM_VISION_DESKTOP_SMOKE === '1' && process.argv.includes('--smoke-test')
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 if (!hasSingleInstanceLock) {
@@ -280,23 +284,6 @@ function focusExistingWindow(): void {
   targetWindow.focus()
 }
 
-async function loadUiPreferences(): Promise<unknown | null> {
-  try {
-    const fileContent = await readFile(resolveUiPreferencesPath(), 'utf-8')
-    return JSON.parse(fileContent) as unknown
-  } catch (error) {
-    if (typeof error === 'object' && error && 'code' in error && error.code === 'ENOENT') {
-      return null
-    }
-
-    throw error
-  }
-}
-
-async function saveUiPreferences(payload: unknown): Promise<void> {
-  await writeFile(resolveUiPreferencesPath(), JSON.stringify(payload, null, 2), 'utf-8')
-}
-
 function getWindowFromIpcEvent(event: IpcMainInvokeEvent): BrowserWindow | undefined {
   return BrowserWindow.fromWebContents(event.sender) ?? BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? undefined
 }
@@ -416,27 +403,6 @@ async function resolveEmbeddedBackendPort(): Promise<number> {
   return findAvailablePort(DEFAULT_BACKEND_HOST)
 }
 
-async function isBackendReady(origin: string): Promise<boolean> {
-  try {
-    const response = await fetch(`${origin}/health`)
-    return response.ok
-  } catch {
-    return false
-  }
-}
-
-async function waitForBackendReady(origin: string, timeoutMs: number): Promise<boolean> {
-  const startedAt = Date.now()
-  while (Date.now() - startedAt < timeoutMs) {
-    if (await isBackendReady(origin)) {
-      return true
-    }
-    await delay(BACKEND_READY_POLL_INTERVAL_MS)
-  }
-
-  return false
-}
-
 async function ensureBackendRunning(forceOwned = false): Promise<void> {
   if (shuttingDown) throw new Error('local_ai_unavailable')
   backendStarting = true
@@ -461,7 +427,8 @@ async function ensureBackendRunning(forceOwned = false): Promise<void> {
     throw new Error(backendStartupError)
   }
 
-  if (!forceOwned && await isBackendReady(backendOrigin)) {
+  if (!forceOwned && externalBackend && await isBackendReady(externalBackend)) {
+    backendOrigin = externalBackend
     localAiHost.revoke()
     markBackendReady()
     return
@@ -476,10 +443,12 @@ async function ensureBackendRunning(forceOwned = false): Promise<void> {
     return
   }
 
-  const startupAttempts = app.isPackaged ? 3 : 1
+  const startupAttempts = 3
+  const deadline = performance.now() + DESKTOP_STARTUP_TIMEOUT_MS
   let lastError: Error | null = null
 
   for (let attempt = 1; attempt <= startupAttempts; attempt += 1) {
+    if (performance.now() >= deadline) break
     const backendPort = await resolveEmbeddedBackendPort()
     if (shuttingDown) throw new Error('local_ai_unavailable')
     const nextBackendOrigin = buildBackendOrigin(DEFAULT_BACKEND_HOST, backendPort)
@@ -524,13 +493,14 @@ async function ensureBackendRunning(forceOwned = false): Promise<void> {
     ownedProcess.once('error', () => localAiHost.revoke(aiAccess))
     pipeBackendLogs(backendProcess)
 
-    const ready = await waitForBackendReady(nextBackendOrigin, BACKEND_READY_TIMEOUT_MS)
+    const ready = await waitForOwnedBackend(nextBackendOrigin, ownedProcess, deadline)
     if (ready && backendProcess === ownedProcess && ownedProcess.exitCode === null && ownedProcess.signalCode === null && !shuttingDown) {
       localAiHost.markReady(aiAccess)
       markBackendReady()
       return
     }
 
+    if (shuttingDown || backendProcess !== ownedProcess) throw new Error('local_ai_unavailable')
     const exitCode = ownedProcess.exitCode
     await stopBackendProcess()
     if (shuttingDown) throw new Error('local_ai_unavailable')
@@ -559,6 +529,7 @@ async function stopBackendProcess(revoke = true): Promise<void> {
 function createWindow(): BrowserWindow {
   const isMacOS = process.platform === 'darwin'
   const win = new BrowserWindow({
+    show: !verifyStartup,
     width: 1600,
     height: 960,
     minWidth: 1280,
@@ -580,7 +551,7 @@ function createWindow(): BrowserWindow {
   })
 
   win.on('ready-to-show', () => {
-    win.show()
+    if (!verifyStartup) win.show()
   })
 
   // did-finish-load can fire while isLoading() still blocks pending file delivery.
@@ -611,7 +582,7 @@ function createWindow(): BrowserWindow {
 }
 
 app.on('second-instance', (_event, argv) => {
-  if (!hasSingleInstanceLock) {
+  if (!hasSingleInstanceLock || verifyStartup) {
     return
   }
 
@@ -621,15 +592,20 @@ app.on('second-instance', (_event, argv) => {
 
 app.on('open-file', (event, path) => {
   event.preventDefault()
-  enqueueOpenFilePaths([path])
+  if (!verifyStartup) enqueueOpenFilePaths([path])
 })
 
 if (hasSingleInstanceLock) {
 app.whenReady().then(() => {
+  if (verifyStartup) app.dock?.hide()
   electronApp.setAppUserModelId('com.dicomvision.app')
   if (app.isPackaged) {
-    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://127.0.0.1/*'] }, (details, done) => {
+    session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://127.0.0.1/*', 'ws://127.0.0.1/*'] }, (details, done) => {
       const headers = details.requestHeaders
+      if (details.resourceType === 'webSocket' && details.method === 'GET' && details.webContents && details.frame) {
+        return done({ requestHeaders: localAiHost.nativeSocketHeaders(
+          { sender: details.webContents, senderFrame: details.frame }, details.url, headers) })
+      }
       if (details.resourceType !== 'xhr' || !details.webContents || !details.frame ||
           !['GET', 'POST'].includes(details.method)) return done({requestHeaders: headers})
       return done({requestHeaders: localAiHost.nativeRequestHeaders(
@@ -755,8 +731,8 @@ app.whenReady().then(() => {
         if (kind !== 'python' && !active) {
           const confirmation = await dialog.showMessageBox(owner, { type: 'warning', defaultId: 0, cancelId: 0,
             buttons: zh ? ['取消', '重启本地服务'] : ['Cancel', 'Restart local service'],
-            message: zh ? '更换环境会重启本地服务，未保存的工作可能丢失。继续？' :
-              'Changing this environment restarts the local service. Unsaved work may be lost. Continue?' })
+            message: zh ? '重启本地服务将关闭所有已打开的影像，未保存的更改会丢失。请先保存工作区并导出所需结果。现在重启吗？' :
+              'Restarting the local service closes all open images and discards unsaved changes. Save your workspace and export any results first. Restart now?' })
           if (confirmation.response !== 1) return null
         }
         return selected
@@ -851,13 +827,39 @@ app.whenReady().then(() => {
       return false
     }
   )
-  ipcMain.handle('viewer:load-ui-preferences', () => loadUiPreferences())
-  ipcMain.handle('viewer:save-ui-preferences', (_, payload: unknown) => saveUiPreferences(payload))
+  ipcMain.handle('viewer:load-ui-preferences', () => readPreferenceFile(resolveUiPreferencesPath()))
+  ipcMain.handle('viewer:save-ui-preferences', (_, payload: unknown) => writePreferenceFile(resolveUiPreferencesPath(), payload))
 
-  createWindow()
-  enqueueOpenFilePaths(collectOpenFileArgs(process.argv))
+  const mainWindow = createWindow()
+  if (verifyStartup) {
+    checkPackagedReader({
+      failed: () => !!backendStartupError && !backendStarting,
+      owned: () => backendReady && backendProcess?.exitCode === null && !backendProcess.signalCode ? backendOrigin : null,
+      async renderer() {
+        const contents = mainWindow.webContents
+        if (contents.isLoading() || !contents.getURL().startsWith('file:')) return
+        return contents.executeJavaScript(`
+          document.querySelector('#app[data-v-app] .app-main-layout')
+            ? window.viewerApi.getBackendStatus().then(s => s.ready && !s.error ? s.origin : undefined)
+            : undefined
+        `)
+      },
+      finish(ok) {
+        if (ok) {
+          app.once('will-quit', () => {
+            if (shutdownComplete) {
+              writeFileSync(join(app.getPath('userData'), 'reader-startup.ok'), app.getVersion(), { flag: 'wx' })
+            }
+          })
+        }
+        app.quit()
+      }
+    })
+  } else {
+    enqueueOpenFilePaths(collectOpenFileArgs(process.argv))
+  }
 
-  void ensureBackendRunning()
+  void ensureBackendRunning(verifyStartup)
     .catch((error: unknown) => {
       const message = resolveBackendStartupFailureMessage(error)
       backendReady = false
@@ -877,7 +879,7 @@ app.whenReady().then(() => {
     })
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
+    if (!verifyStartup && BrowserWindow.getAllWindows().length === 0) {
       createWindow()
     }
   })

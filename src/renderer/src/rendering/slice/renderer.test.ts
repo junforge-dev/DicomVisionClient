@@ -19,7 +19,8 @@ function frame(mode: 'scalar' | 'rgb' | 'fusion' = 'scalar'): SliceFrame {
   }, values.buffer)
 }
 
-// Independent reference retains the original per-sample arithmetic and invalid-pixel rules.
+// Apply nearest-cell coverage to PET and keep the reference interpolation
+// independent of the production sampler, including CT and RGB neighbors.
 function referenceColor(frame: SliceFrame, display: SliceDisplay, x: number, y: number): number[] {
   let color = [0, 0, 0]
   const { width, height } = frame.header.geometry
@@ -27,6 +28,7 @@ function referenceColor(frame: SliceFrame, display: SliceDisplay, x: number, y: 
   frame.layers.forEach(({ values, descriptor }, layerIndex) => {
     const pixel = (px: number, py: number, channel: number) => values[
       (Math.max(0, Math.min(height - 1, py)) * width + Math.max(0, Math.min(width - 1, px))) * descriptor.channels + channel]
+    if (descriptor.key === 'pet' && !Number.isFinite(pixel(Math.floor(x + .5), Math.floor(y + .5), 0))) return
     const sample = Array.from({ length: descriptor.channels }, (_, channel) => {
       if (display.interpolation === 'nearest') return pixel(Math.floor(x + .5), Math.floor(y + .5), channel)
       const ix = Math.floor(x), iy = Math.floor(y), dx = x - ix, dy = y - iy
@@ -36,6 +38,8 @@ function referenceColor(frame: SliceFrame, display: SliceDisplay, x: number, y: 
       samples.forEach((value, index) => {
         if (Number.isFinite(value)) { sum += value * weights[index]; weight += weights[index] }
       })
+      // Match the bitmap's validity mask before applying the palette.
+      if (descriptor.key !== 'pet' && descriptor.channels === 1 && weight < .99999) return NaN
       return weight > 1e-12 ? sum / weight : NaN
     })
     if (!sample.every(Number.isFinite)) return
@@ -52,6 +56,35 @@ function referenceColor(frame: SliceFrame, display: SliceDisplay, x: number, y: 
 afterEach(() => vi.restoreAllMocks())
 
 describe('allocation-free canvas sampling', () => {
+  it.each(['scalar', 'rgb', 'fusion'] as const)('uses the base %s palette only outside the image', mode => {
+    const input = frame(mode), display = initialDisplay(input)
+    display.layers.image.preset = 'rainbow'
+    if (mode === 'fusion') display.layers.pet.preset = 'bwinverse'
+    const margin = mode === 'rgb' ? [0, 0, 0] : [51, 0, 102]
+    const sample = createSliceColorSampler(input, display)
+    expect(sample(-.51, 0)).toEqual(margin)
+    expect(sample(2.5, 0)).toEqual(margin)
+    if (mode === 'scalar') expect(sample(2, 0)).toEqual([0, 0, 0]) // An in-frame NaN
+
+    const context = {
+      createImageData: (width: number, height: number) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
+      putImageData: vi.fn()
+    }
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D)
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 35
+    for (const rotation of [0, 90, 23]) {
+      display.transform.rotation = rotation
+      drawCanvasSlice(input, display, canvas, 35, 35, 1)
+      const image = context.putImageData.mock.lastCall![0] as ImageData
+      expect([...image.data.slice(0, 4)]).toEqual([...margin, 255])
+      if (mode === 'scalar' && rotation === 0) {
+        const offset = (8 * 35 + 24) * 4
+        expect([...image.data.slice(offset, offset + 4)]).toEqual([0, 0, 0, 255])
+      }
+    }
+  })
+
   it.each(['scalar', 'rgb', 'fusion'] as const)('preserves %s pixels, interpolation, boundaries and small windows', mode => {
     const input = frame(mode), display = initialDisplay(input)
     for (const interpolation of ['nearest', 'linear'] as const) for (const invert of [false, true]) {
@@ -143,6 +176,21 @@ describe('bounded shared GPU textures', () => {
     cache.clear()
     expect(cache.byteLength).toBe(0)
     expect(gl.deleteTexture).toHaveBeenCalledTimes(3)
+  })
+
+  it('frees inactive planes on close without uploading a surviving peer again', () => {
+    const gl = fakeGl(), cache = new SliceTextureCache(gl as unknown as WebGL2RenderingContext, 72)
+    const closed = frame(), kept = frame()
+    const removedTexture = cache.prepare(closed)[0]
+    const keptTexture = cache.prepare(kept)[0]
+    cache.retain([kept])
+    expect(cache.byteLength).toBe(24)
+    expect(gl.deleteTexture).toHaveBeenCalledTimes(1)
+    expect(gl.deleteTexture).toHaveBeenCalledWith(removedTexture)
+    expect(cache.prepare(kept)[0]).toBe(keptTexture)
+    expect(gl.texImage2D).toHaveBeenCalledTimes(2)
+    cache.retain([])
+    expect(cache.byteLength).toBe(0)
   })
 
   it('evicts the least recently used texture and protects both layers until a fusion draw completes', () => {

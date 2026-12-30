@@ -126,6 +126,14 @@ export function resolveWebBackendOriginForPage(
 ): string {
   const normalizedConfiguredOrigin = normalizeOrigin(configuredOrigin)
   const configuredMode = normalizedConfiguredOrigin.toLowerCase()
+  if (!configuredMode || ['same-origin', 'self', 'auto'].includes(configuredMode)) {
+    // Never redirect a self-hosted viewer to a demo service, even if opened
+    // from a file or opaque frame that has no usable HTTP(S) origin.
+    if (!sameOrigin || !/^https?:\/\//i.test(sameOrigin)) {
+      throw new Error('Serve the web viewer over HTTP(S) or configure VITE_BACKEND_ORIGIN.')
+    }
+    return normalizeOrigin(sameOrigin)
+  }
   if (
     configuredMode === 'page-host' ||
     configuredMode === 'same-host' ||
@@ -154,14 +162,6 @@ function resolveWebBackendOrigin(): string {
   const configuredOrigin = getTrimmedEnvValue(import.meta.env.VITE_BACKEND_ORIGIN)
   const backendPort = parseBackendPort(import.meta.env.VITE_BACKEND_PORT)
   if (configuredOrigin) {
-    const normalizedConfiguredOrigin = configuredOrigin.toLowerCase()
-    if (
-      normalizedConfiguredOrigin === 'same-origin' ||
-      normalizedConfiguredOrigin === 'self' ||
-      normalizedConfiguredOrigin === 'auto'
-    ) {
-      return resolveSameOriginBackendOrigin() ?? APP_BACKEND_CONFIG.web.prodOrigin
-    }
     return resolveWebBackendOriginForPage(
       configuredOrigin,
       resolveSameOriginBackendOrigin(),
@@ -181,7 +181,7 @@ function resolveWebBackendOrigin(): string {
     )
   }
 
-  return APP_BACKEND_CONFIG.web.prodOrigin
+  return resolveWebBackendOriginForPage('same-origin', resolveSameOriginBackendOrigin(), undefined)
 }
 
 function resolveWebAppMode(): WebAppMode {
@@ -216,17 +216,22 @@ function joinUploadPath(...parts: string[]): string {
 }
 
 const NON_DICOM_UPLOAD_SUFFIXES = new Set([
-  '.bz2', '.csv', '.db', '.gz', '.html', '.htm', '.json', '.log', '.md',
-  '.pdf', '.tar', '.tgz', '.txt', '.webp', '.xml', '.xz', '.yaml', '.yml',
-  '.zst'
+  '.bmp', '.bz2', '.csv', '.db', '.doc', '.docx', '.gif', '.gz', '.heic', '.html', '.htm',
+  '.jpeg', '.jpg', '.json', '.kdbx', '.key', '.log', '.md', '.odt', '.p12', '.pdf', '.pem',
+  '.pfx', '.png', '.ppt', '.pptx', '.rtf', '.tar', '.tgz', '.txt', '.webp', '.xls', '.xlsx',
+  '.xml', '.xz', '.yaml', '.yml', '.zst'
 ])
 
+function hiddenUploadPath(path: string): boolean {
+  return path.split('/').some(part => part.startsWith('.') || part === '__MACOSX')
+}
+
 export function isDicomUploadCandidate(file: File, relativePath = getFileRelativePath(file)): boolean {
-  const fileName = relativePath.split('/').pop()?.trim() ?? ''
+  const path = normalizeRelativeUploadPath(relativePath)
+  const fileName = path.split('/').pop() ?? ''
   const extensionIndex = fileName.lastIndexOf('.')
   const suffix = extensionIndex > 0 ? fileName.slice(extensionIndex).toLowerCase() : ''
-  const pathSegments = relativePath.split('/').filter(Boolean)
-  return Boolean(file && file.size > 0 && fileName && !fileName.startsWith('.') && !pathSegments.includes('__MACOSX') && !NON_DICOM_UPLOAD_SUFFIXES.has(suffix))
+  return Boolean(file && file.size > 0 && fileName && !hiddenUploadPath(path) && !NON_DICOM_UPLOAD_SUFFIXES.has(suffix))
 }
 
 export function toUploadItems(files: File[]): DicomUploadItem[] {
@@ -239,13 +244,13 @@ export function toUploadItems(files: File[]): DicomUploadItem[] {
 }
 
 function readFileSystemFile(entry: WebFileSystemFileEntry, parentPath: string): Promise<DicomUploadItem | null> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     entry.file(
       (file) => {
         const relativePath = normalizeRelativeUploadPath(entry.fullPath) || joinUploadPath(parentPath, entry.name || file.name)
         resolve(isDicomUploadCandidate(file, relativePath) ? { file, relativePath: relativePath || file.name || 'dicom-file' } : null)
       },
-      () => resolve(null)
+      reject
     )
   })
 }
@@ -255,8 +260,8 @@ async function readAllDirectoryEntries(entry: WebFileSystemDirectoryEntry): Prom
   const entries: WebFileSystemEntry[] = []
 
   while (true) {
-    const batch = await new Promise<WebFileSystemEntry[]>((resolve) => {
-      reader.readEntries(resolve, () => resolve([]))
+    const batch = await new Promise<WebFileSystemEntry[]>((resolve, reject) => {
+      reader.readEntries(resolve, reject)
     })
     if (!batch.length) {
       break
@@ -279,29 +284,33 @@ async function readFileSystemEntry(entry: WebFileSystemEntry, parentPath = ''): 
 
   const directoryEntry = entry as WebFileSystemDirectoryEntry
   const directoryPath = normalizeRelativeUploadPath(directoryEntry.fullPath) || joinUploadPath(parentPath, directoryEntry.name)
+  if (hiddenUploadPath(directoryPath)) return []
   const childEntries = await readAllDirectoryEntries(directoryEntry)
   const nestedItems = await Promise.all(childEntries.map((childEntry) => readFileSystemEntry(childEntry, directoryPath)))
   return nestedItems.flat()
 }
 
-function getDroppedFileSystemEntries(dataTransfer: DataTransfer | null | undefined): WebFileSystemEntry[] {
+async function resolveWebDroppedUploadItems(drop: DicomDropInput): Promise<DicomUploadItem[]> {
   const entries: WebFileSystemEntry[] = []
-  for (const item of Array.from(dataTransfer?.items ?? [])) {
+  const flatFiles: File[] = []
+  for (const item of Array.from(drop.dataTransfer?.items ?? [])) {
     const entry = (item as DataTransferItemWithEntry).webkitGetAsEntry?.()
     if (entry) {
       entries.push(entry as WebFileSystemEntry)
+    } else if (item.kind === 'file' && typeof item.webkitGetAsEntry === 'function') {
+      // A browser-created File can be readable without a filesystem entry. Never
+      // flatten a partial directory drop and thereby lose hidden-path information.
+      const file = item.getAsFile?.()
+      if (!file) return []
+      flatFiles.push(file)
     }
   }
-  return entries
-}
-
-async function resolveWebDroppedUploadItems(drop: DicomDropInput): Promise<DicomUploadItem[]> {
-  const entries = getDroppedFileSystemEntries(drop.dataTransfer)
+  if (flatFiles.length) {
+    if (entries.length || flatFiles.length !== drop.files.length) return []
+    return toUploadItems(flatFiles)
+  }
   if (entries.length) {
-    const uploadItems = (await Promise.all(entries.map((entry) => readFileSystemEntry(entry)))).flat()
-    if (uploadItems.length) {
-      return uploadItems
-    }
+    return (await Promise.all(entries.map((entry) => readFileSystemEntry(entry)))).flat()
   }
 
   return toUploadItems(drop.files)
@@ -335,6 +344,10 @@ function pickFilesFromBrowser(options: { directory: boolean; archivesOnly?: bool
       { once: true }
     )
 
+    input.addEventListener('cancel', () => {
+      cleanup()
+      resolve(null)
+    }, { once: true })
     document.body.appendChild(input)
     input.click()
   })
@@ -444,7 +457,8 @@ function createWebRuntime(): ViewerRuntimeApi {
     }),
     resolveDicomPathSources: async () => [],
     resolveDroppedDicomSources: async (drop) => {
-      const uploadItems = await resolveWebDroppedUploadItems(drop)
+      // An unreadable entry must not silently turn a study into a partial upload.
+      const uploadItems = await resolveWebDroppedUploadItems(drop).catch(() => [])
       return uploadItems.length ? [{ kind: 'files', files: uploadItems }] : []
     }
   }

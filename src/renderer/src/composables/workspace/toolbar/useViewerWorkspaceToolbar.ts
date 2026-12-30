@@ -1,4 +1,9 @@
-import { formatWindowNumber } from '../../../utils/windowValue'
+import { boundedZoom, fittedScale, zoomRange } from '../views/zoomRange'
+import { mprSegmentationSource } from '../../measurements/mprSegmentationThreshold'
+import { formatWindowNumber, hasValidWindow, parseWindowPresetValue } from '../../../utils/windowValue'
+import { getSliceViewport } from '../../../rendering/slice/runtime'
+import { cancelPlaybackStep, numericStackId, tickNumericPlayback, type SlicePlaybackTarget } from '../slices/numericStackPlayback'
+import { canRemoveVolumeBed, isMrVolumeModality, resolveLayoutSlotForViewport, resolveOperationTargets, resolveVolumeTarget } from '../views/viewerViewportTargets'
 import { computed, onBeforeUnmount, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
 import { EXTERNAL_AIR_OPERATION } from '../../qa/qaOperations'
@@ -9,7 +14,8 @@ import {
 } from '../../../constants/pseudocolor'
 import { useUiLocale } from '../../ui/useUiLocale'
 import { useUiPreferences } from '../../ui/useUiPreferences'
-import { VOLUME_PRESET_OPTIONS, createDefaultVolumeRenderConfig, normalizeVolumePresetKey } from '../volume/volumeRenderConfig'
+import { VOLUME_PRESET_OPTIONS, createDefaultVolumeRenderConfig } from '../volume/volumeRenderConfig'
+import type { VolumePresentation } from '../volume/useVolumePresentation'
 import { createDefaultSurfaceRenderConfig } from '../volume/surfaceRenderConfig'
 import {
   DEFAULT_VOLUME_ORIENTATION_FACE,
@@ -47,7 +53,11 @@ import {
   FUSION_PET_CORONAL_MIP_PANE_KEY,
   isFusionPaneKey
 } from '../views/viewerWorkspaceTabs'
-import { getViewSyncEnabled, VIEW_SYNC_OPTION_CONFIGS } from '../sync/viewSyncConfig'
+import { fusionNavigationLabel } from '../views/fusionReading'
+import { resolveTagSource } from '../views/tagSource'
+import { createWindowPresetMemory, windowTarget } from '../views/windowSelection'
+import { getViewSyncEnabled, VIEW_SYNC_OPTION_CONFIGS, ZH_SYNC_COPY } from '../sync/viewSyncConfig'
+import { resetsLinkedWindows } from '../sync/windowSync'
 import type { ViewerDisplayOverlayKey, ViewerToolbarActionPayload } from '../operations/viewActionTypes'
 import {
   createDefaultMprMipConfig,
@@ -119,12 +129,8 @@ const ZH_TOOL_LABELS: Record<string, string> = {
 const PREVIEW_PNG_ACTION = 'preview:png'
 const ZH_OPTION_COPY: Record<string, Partial<StackToolOption>> = {
   [PREVIEW_PNG_ACTION]: { label: '预览 PNG' },
-  'compare-sync:pseudocolor': { label: '伪彩', description: '同步伪彩方案' },
-  'compare-sync:reset': { label: '重置', description: '将重置操作同步到当前布局中的所有视图' },
-  'compare-sync:scroll': { label: '翻页', description: '同步切片滚动' },
-  'compare-sync:transform': { label: '旋转 / 镜像', description: '同步 90° 旋转和镜像翻转' },
-  'compare-sync:view': { label: '缩放 / 平移', description: '同步缩放和平移' },
-  'compare-sync:window': { label: '窗宽窗位', description: '同步 WW / WL 调整' },
+  ...ZH_SYNC_COPY,
+  dicom: { description: '当前画面二次采集，可能含患者信息' },
   'dicom-gsps': { description: '保存标注和测量，供支持 GSPS 的 Viewer 叠加显示' },
   'dicom-sr': { description: '结构化测量报告' },
   'measurement-csv': { label:'当前切片测量 CSV' },
@@ -175,6 +181,7 @@ const ZH_OPTION_COPY: Record<string, Partial<StackToolOption>> = {
   },
   'render3dMode:surface': { label: '表面', description: '骨表面网格' },
   'render3dMode:volume': { label: 'VR', description: '体渲染' },
+  'volumeBlendMode:mip': { label: 'PET MIP', description: '最大强度投影' },
   'reset:all': { label: '全部重置', description: '重置视图并清除测量、MTF 和标注。' },
   'reset:annotations': { label: '清除标注', description: '移除当前视图中的所有标注。' },
   'reset:measurements': { label: '清除测量', description: '移除当前视图中的所有测量。' },
@@ -467,7 +474,7 @@ const exportTool: StackTool = {
   options: [
     { value: 'png', label: 'PNG', icon: 'export' },
     { value: PREVIEW_PNG_ACTION, label: 'Preview PNG', icon: 'export' },
-    { value: 'dicom', label: 'DICOM', icon: 'export' },
+    { value: 'dicom', label: 'DICOM SC', icon: 'export', description: 'Secondary capture of this view. May contain patient data.' },
     { value: 'dicom-sr', label: 'DICOM SR', icon: 'export', description: 'Structured measurement report' },
     { value: 'measurement-csv', label: 'Current slice measurements (CSV)', icon:'export' },
     { value: 'dicom-gsps', label: 'DICOM GSPS', icon: 'export', description: 'Save annotations and measurements as a GSPS overlay' }
@@ -503,13 +510,6 @@ const transformResetDockOptions: StackToolOption[] = [
     icon: 'reset'
   }
 ]
-
-// PET can be reconstructed on a very small matrix.  Its physical fit zoom in
-// a desktop viewport may therefore exceed the former 10x cap.
-const ZOOM_RANGE_MIN = 0.01
-const ZOOM_RANGE_MAX = 64
-const ZOOM_RANGE_STEP = 0.01
-const ZOOM_RANGE_TICKS = [0.1, 1, 2, 5, 10, 20, 40, 64].map((value) => ({ value, label: `${value}x` }))
 
 const zoomDockOptions: StackToolOption[] = transformResetDockOptions
 
@@ -1018,7 +1018,7 @@ const segmentationTool: StackTool = {
       value: 'segmentation:threshold',
       label: '阈值分割',
       icon: 'segmentation-threshold',
-      description: 'Preview a HU threshold mask'
+      description: 'Preview a threshold mask'
     },
     {
       value: 'segmentation:voi',
@@ -1156,13 +1156,17 @@ const mprWithVolumeTools: StackTool[] = genericToolsWithCrosshair.flatMap((tool)
 })
 
 interface ViewerWorkspaceToolbarOptions {
+  displayedVolumeQuaternion: {
+    (viewId: string, viewport: string): [number, number, number, number] | null
+    frame?: (viewId: string, viewport: string) => VolumePresentation | null
+  }
   activeOperation: ComputedRef<string>
   activeTab: ComputedRef<ViewerTabItem | null>
   emitSetActiveOperation: (value: string) => void
   emitTriggerViewAction: (payload: ViewerToolbarActionPayload) => void
   emitCompareSyncChange: (payload: { tabKey: string; key: CompareSyncSettingKey; value: boolean }) => void
   emitOpenLayoutView: (template: ViewerLayoutTemplate) => void | Promise<void>
-  emitViewportWheel: (payload: { viewportKey: string; deltaY: number; exact?: boolean; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }) => void
+  emitViewportWheel: (payload: { viewportKey: string; deltaY: number; exact?: boolean; compareSlice?: number; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }) => void
   emitOpenSeriesView: (
     seriesId: string,
     viewType: 'Tag' | 'Montage',
@@ -1234,14 +1238,14 @@ export function resolveViewerToolCapabilityProfile(
       const slot = (tab.layoutSlots ?? []).find((item) => item.id === activeViewportKey && item.viewId)
         ?? (tab.layoutSlots ?? []).find((item) => Boolean(item.viewId))
       if (slot?.viewType === '3D' || slot?.sourceViewType === '3D') {
-        return slot.petInfo ? 'volume-pet' : 'volume-ct'
+        return slot.petInfo || isPetModality(slot.seriesModality) ? 'volume-pet' : 'volume-ct'
       }
       return slot?.petInfo ? 'layout-pet' : 'layout-ct'
     }
     case 'MPR':
-      return tabIsPet ? 'mpr-pet' : 'mpr-ct'
+      return tabIsPet || isPetModality(tab.seriesModality) ? 'mpr-pet' : 'mpr-ct'
     case '3D':
-      return tabIsPet ? 'volume-pet' : 'volume-ct'
+      return tabIsPet || isPetModality(tab.seriesModality) ? 'volume-pet' : 'volume-ct'
     case '4D':
       return tabIsPet ? 'four-d-pet-unsupported' : 'four-d-ct'
     case 'PETCTFusion':
@@ -1291,7 +1295,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     reset: 'reset:view'
   })
   const toolbarStateByTabKey = new Map<string, StoredToolbarState>()
-  const explicitWindowSelectionByTargetKey = new Map<string, string>()
+  const explicitWindows = createWindowPresetMemory()
   const pendingTransientCallback = ref<(() => void) | null>(null)
 
   const toolbarIconSize = 22
@@ -1300,17 +1304,10 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
   const isZh = computed(() => locale.value === 'zh-CN')
 
   let playbackTimer: ReturnType<typeof window.setInterval> | null = null
-  let playbackTarget: { current: number; total: number; viewportKey: string } | null = null
+  let playbackTarget: SlicePlaybackTarget | null = null
 
   function formatWindowPresetValue(ww: number, wl: number): string {
     return `${ww}|${wl}`
-  }
-
-  function parseWindowPresetValue(value: string | null | undefined): { ww: number; wl: number } | null {
-    const [wwRaw, wlRaw] = String(value ?? '').split('|')
-    const ww = Number.parseFloat(wwRaw)
-    const wl = Number.parseFloat(wlRaw)
-    return Number.isFinite(ww) && ww > 0 && Number.isFinite(wl) ? { ww, wl } : null
   }
 
   function clampStackPlaybackFps(value: number | null | undefined): number {
@@ -1347,7 +1344,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     kind: 'mode',
     optionSelectionMode: 'single',
     showSelectedOptionIcon: false,
-    options: windowPresets.value.map((preset) => ({
+    options: windowPresets.value.filter(hasValidWindow).map((preset) => ({
       value: formatWindowPresetValue(preset.ww, preset.wl),
       label: getWindowPresetLabel(preset),
       icon: 'contrast',
@@ -1537,7 +1534,14 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       : tab?.viewType === 'Layout'
         ? tab.layoutSlots?.find(slot => slot.id === key)?.seriesModality
         : tab?.seriesModality
-    if (modality?.toUpperCase() === 'MR') {
+    const volume = tab?.viewType === '3D' || tab?.viewType === 'MPR' || (tab?.viewType === 'Layout' && isActiveLayoutVolumeSlot())
+    if (tab?.viewType === 'MPR' && !mprSegmentationSource(tab)) {
+      tools = tools.filter(tool => tool.key !== 'segmentation')
+    }
+    if (volume && !canRemoveVolumeBed(volumeSource.value, options.activeViewportKey.value)) {
+      tools = tools.filter(tool => tool.key !== 'volumeRemoveBed')
+    }
+    if (modality?.trim().toUpperCase() === 'MR' || (volume && isMrVolumeModality(modality))) {
       return tools.filter(tool => !['qa', 'mtf', 'segmentation', 'volumeRemoveBed', 'render3dMode'].includes(tool.key))
         .map(tool => tool.key === 'window' ? { ...windowTool.value, options: [
           { value: 'window:reset', label: isZh.value ? '初始窗' : 'Initial Window', icon: 'reset' }
@@ -1688,15 +1692,31 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       return null
     }
     if (tab.viewType === 'Layout') {
-      return getActiveLayoutSlot(tab)?.orientation?.volumeQuaternion ?? tab.orientation.volumeQuaternion ?? null
+      const slot = getActiveLayoutSlot(tab)
+      return slot?.viewId ? options.displayedVolumeQuaternion(slot.viewId, slot.id) : null
     }
-    return tab.orientation.volumeQuaternion ?? null
+    return options.displayedVolumeQuaternion(tab.viewId, 'volume')
   }
 
-  function getActiveVolumeOrientationFace(): VolumeOrientationFace | null {
-    const quaternion = getActiveVolumeQuaternion()
-    return quaternion ? resolveVolumeOrientationFace(quaternion) : DEFAULT_VOLUME_ORIENTATION_FACE
-  }
+  const volumeSource = computed(() => {
+    const tab = options.activeTab.value
+    return tab ? resolveVolumeTarget(tab, options.activeViewportKey.value).source : null
+  })
+
+  // Keep the checked option and tool palette tied to the same front buffer as
+  // the orientation cube. A socket response can arrive before image decoding.
+  const visibleVolume = computed(() => {
+    const tab = options.activeTab.value
+    const source = volumeSource.value
+    const frame = options.displayedVolumeQuaternion.frame
+    if (!frame) return {
+      render3dMode: source?.render3dMode, blendMode: source?.volumeRenderConfig?.blendMode,
+      volumePreset: source?.volumeRenderConfig?.preset ?? source?.volumePreset?.replace(/^volumePreset:/, ''),
+      surfacePreset: source?.surfaceRenderConfig?.preset
+    }
+    if (!tab || !source?.viewId) return null
+    return frame(source.viewId, 'id' in source ? source.id : 'volume')
+  })
 
   function withRenderModeTools(tools: StackTool[]): StackTool[] {
     const tab = options.activeTab.value
@@ -1704,7 +1724,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     if (profile === 'volume-pet' || profile === 'mpr-pet') {
       return tools
     }
-    if (!tab || tab.render3dMode !== 'surface' || !isActiveRender3dViewport()) {
+    if (!tab || visibleVolume.value?.render3dMode !== 'surface' || !isActiveRender3dViewport()) {
       return tools
     }
     return tools
@@ -1721,12 +1741,18 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
   }
 
   function withDynamicVolumeToolState(tool: StackTool): StackTool {
+    if (tool.key === 'render3dMode' && visibleVolume.value?.blendMode === 'mip' &&
+        !tool.options?.some(option => option.value === 'volumeBlendMode:mip')) {
+      return { ...tool, options: tool.options?.map(option => option.value === 'render3dMode:volume'
+        ? { ...option, icon: 'mip', label: 'MIP', description: isZh.value ? '最大强度投影' : 'Maximum intensity projection' }
+        : option) }
+    }
     if (tool.key !== 'volumeRemoveBed' || !isActiveRender3dViewport()) {
       return tool
     }
-    const removeBedEnabled = options.activeTab.value?.volumeRenderOptions?.removeBed === true
+    const removeBedEnabled = volumeSource.value?.volumeRenderOptions?.removeBed === true
     const label = removeBedEnabled
-      ? (isZh.value ? '已去床板' : 'Bed Hidden')
+      ? (isZh.value ? '去床已开' : 'Bed filter on')
       : (isZh.value ? '去床板' : 'Remove Bed')
     return {
       ...tool,
@@ -1745,14 +1771,14 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     if (tool.key !== 'volumeOrientation' || !isActiveRender3dViewport()) {
       return tool
     }
-    const face = getActiveVolumeOrientationFace()
+    const quaternion = getActiveVolumeQuaternion()
+    const face = resolveVolumeOrientationFace(quaternion)
     const faceLabel = face ?? (isZh.value ? '自由' : 'Oblique')
     return {
       ...tool,
       icon: getVolumeOrientationIcon(face),
-      label: isZh.value
-        ? `朝向 · ${faceLabel}`
-        : `Orientation · ${faceLabel}`,
+      label: !quaternion ? (isZh.value ? '朝向' : 'Orientation')
+        : isZh.value ? `朝向 · ${faceLabel}` : `Orientation · ${faceLabel}`,
       options: tool.options?.map((option) => ({
         ...option,
         label: option.value.startsWith('volumeOrientation:')
@@ -1803,6 +1829,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
 
   const activeTools = computed(() => {
     const viewType = options.activeTab.value?.viewType
+    const exportPane = getSelectedExportTargetForActiveTab() ?? options.activeViewportKey.value
     return withDisplayTool(
       withDynamicExportTool(
         withDynamicWindowTool(withRenderModeTools(withMprCrosshairModeTool(getBaseToolsForActiveTab()))),
@@ -1813,7 +1840,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       )
     )
       .map((tool) => withActiveZoomRangeControl(tool))
-      .map((tool) => withSupportedExportOptions(tool, options.activeTab.value, options.activeViewportKey.value))
+      .map((tool) => withSupportedExportOptions(tool, options.activeTab.value, exportPane))
       .map((tool) => withSupportedAlignmentMeasurementOptions(tool, viewType))
       .map(tool => tool.key === 'qa' && viewType === 'Stack' ? {...tool, options:[...(tool.options ?? []),
         {value:'qa:ramp', label:'Wire ramp thickness', icon:'qa' as const, group:'Slice thickness'}
@@ -1822,6 +1849,9 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       .map((tool) => withDynamicVolumeToolState(tool))
       .map((tool) => withDynamicVolumeOrientationToolState(tool))
       .map((tool) => withActivePetToolContext(tool))
+      .map(tool => tool.key === 'tag' && !getActiveSeriesIdForTab(options.activeTab.value)
+        ? { ...tool, disabled: true }
+        : tool)
   })
 
   const areToolbarActionsDisabled = computed(
@@ -1830,16 +1860,28 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       Boolean(options.activeTab.value?.viewType === '4D' && options.activeTab.value.fourDIsPlaying)
   )
 
+  const activeVolumeViewId = computed(() => {
+    const source = volumeSource.value
+    if (!source || ('id' in source && source.id !== options.activeViewportKey.value)) return null
+    return source.viewId || null
+  })
+  const activeVolumeValueUnit = computed(() => activeVolumeViewId.value ? volumeSource.value?.volumeValueUnit ?? null : null)
   const activeVolumeRenderConfig = computed(() => {
     const tab = options.activeTab.value
     if (!tab || !isActiveRender3dViewport()) {
       return null
     }
-    if (tab.render3dMode === 'surface') {
+    if (visibleVolume.value?.render3dMode === 'surface') {
       return null
     }
 
-    return tab.volumeRenderConfig ?? createDefaultVolumeRenderConfig(normalizeVolumePresetKey(tab.volumePreset ?? 'aaa'))
+    const target = resolveVolumeTarget(tab, options.activeViewportKey.value)
+    if (target.isPet) return null
+    const config = target.source?.volumeRenderConfig
+    const preset = visibleVolume.value?.volumePreset
+    if (config && (!preset || config.preset === preset) && (!target.isMr || config.preset.startsWith('mr'))) return config
+    if (options.displayedVolumeQuaternion.frame) return null
+    return createDefaultVolumeRenderConfig(target.isMr ? 'mrDefault' : preset ?? 'aaa')
   })
 
   const activeSurfaceRenderConfig = computed<SurfaceRenderConfig | null>(() => {
@@ -1851,11 +1893,14 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     if (profile === 'volume-pet' || profile === 'mpr-pet') {
       return null
     }
-    if (tab.render3dMode !== 'surface') {
+    if (visibleVolume.value?.render3dMode !== 'surface') {
       return null
     }
 
-    return tab.surfaceRenderConfig ?? createDefaultSurfaceRenderConfig()
+    const config = volumeSource.value?.surfaceRenderConfig
+    const preset = visibleVolume.value?.surfacePreset
+    if (preset && config?.preset !== preset) return null
+    return config ?? createDefaultSurfaceRenderConfig()
   })
 
   const activeMprMipConfig = computed(() => {
@@ -1869,7 +1914,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
 
   const activeMprSegmentationConfig = computed(() => {
     const activeTab = options.activeTab.value
-    if (!activeTab || activeTab.viewType !== 'MPR') {
+    if (!activeTab || !mprSegmentationSource(activeTab)) {
       return null
     }
 
@@ -1911,8 +1956,8 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
   }
 
   function getActiveLayoutSlot(tab: ViewerTabItem): NonNullable<ViewerTabItem['layoutSlots']>[number] | null {
-    const slots = tab.layoutSlots ?? []
-    return slots.find((slot) => slot.id === options.activeViewportKey.value && slot.viewId) ?? slots.find((slot) => Boolean(slot.viewId)) ?? null
+    const slot = resolveLayoutSlotForViewport(tab, options.activeViewportKey.value)
+    return slot?.viewId ? slot : null
   }
 
   function isActiveLayoutVolumeSlot(): boolean {
@@ -1962,7 +2007,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       }
     }
     if (tab.viewType === 'Layout') {
-      return getActiveLayoutSlot(tab)?.transformState ?? tab.transformState ?? null
+      return getActiveLayoutSlot(tab)?.transformState ?? null
     }
     if (tab.viewType === 'CompareStack') {
       const paneKey = resolveActiveComparePaneKey(tab)
@@ -1973,103 +2018,49 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       return tab.fusionTransformStates?.[paneKey] ?? tab.transformState ?? null
     }
     if (tab.viewType === 'MPR' || tab.viewType === '4D') {
+      if (tab.viewType === 'MPR' && options.activeViewportKey.value === 'volume') return tab.transformState ?? null
       const viewportKey = resolveActiveMprViewportKey(tab)
       return tab.viewportTransformStates?.[viewportKey] ?? tab.transformState ?? null
     }
     return tab.transformState ?? null
   }
 
-  function getActiveViewportZoom(): number {
-    const zoom = Number(getActiveViewportTransformState(options.activeTab.value)?.zoom)
-    return Number.isFinite(zoom) && zoom > 0 ? zoom : 1
-  }
-
-  function clampZoomRangeValue(value: number): number {
-    if (!Number.isFinite(value)) {
-      return 1
-    }
-    return Math.max(ZOOM_RANGE_MIN, Math.min(ZOOM_RANGE_MAX, value))
-  }
-
   function withActiveZoomRangeControl(tool: StackTool): StackTool {
     if (tool.key !== 'zoom') {
       return tool
     }
+    const tab = options.activeTab.value
+    const transform = getActiveViewportTransformState(tab)
+    const volume = isActiveRender3dViewport() || tab?.viewType === '3D'
+    const fitZoom = volume ? undefined : transform?.fitZoom
+    const limits = zoomRange(tab?.viewType, volume, fitZoom)
+    const zoom = Number(transform?.zoom) / fittedScale(fitZoom)
     return {
       ...tool,
       dockOptions: tool.dockOptions?.length ? tool.dockOptions : transformResetDockOptions,
       rangeControl: {
         kind: 'zoom',
-        value: clampZoomRangeValue(getActiveViewportZoom()),
-        min: ZOOM_RANGE_MIN,
-        max: ZOOM_RANGE_MAX,
-        step: ZOOM_RANGE_STEP,
-        ticks: ZOOM_RANGE_TICKS,
+        ...limits,
+        value: boundedZoom(limits, Number.isFinite(zoom) && zoom > 0 ? zoom : 1),
+        relativeToFit: fitZoom != null,
         resetValue: 1
       }
     }
   }
 
-  function getWindowSelectionTargetKey(tab: ViewerTabItem): string {
-    if (tab.viewType === 'Layout') {
-      return `${tab.key}:${getActiveLayoutSlot(tab)?.id ?? 'layout'}`
-    }
-    if (tab.viewType === 'CompareStack') {
-      return `${tab.key}:${resolveActiveComparePaneKey(tab)}`
-    }
-    if (tab.viewType === 'PETCTFusion') {
-      return `${tab.key}:${resolveActiveFusionPaneKey(tab)}`
-    }
-    if (tab.viewType === 'MPR' || tab.viewType === '4D') {
-      return `${tab.key}:${resolveActiveMprViewportKey(tab)}`
-    }
-    return `${tab.key}:single`
-  }
-
-  function getInitialWindowSelectionValue(tab: ViewerTabItem): string | null {
-    if (tab.viewType === 'Layout') {
-      const info = getActiveLayoutSlot(tab)?.initialWindowInfo
-      return info ? formatWindowPresetValue(info.ww, info.wl) : null
-    }
-    if (tab.viewType === 'CompareStack') {
-      const info = tab.compareInitialWindowInfos?.[resolveActiveComparePaneKey(tab)]
-      return info ? formatWindowPresetValue(info.ww, info.wl) : null
-    }
-    if (tab.viewType === 'PETCTFusion') {
-      const info = tab.fusionInitialWindowInfos?.[resolveActiveFusionPaneKey(tab)]
-      return info ? formatWindowPresetValue(info.ww, info.wl) : null
-    }
-    if (tab.viewType === 'MPR' || tab.viewType === '4D') {
-      const info = tab.viewportInitialWindowInfos?.[resolveActiveMprViewportKey(tab)] ?? tab.initialWindowInfo
-      return info ? formatWindowPresetValue(info.ww, info.wl) : null
-    }
-    const info = tab.initialWindowInfo
-    return info ? formatWindowPresetValue(info.ww, info.wl) : null
-  }
-
   function getCurrentWindowSelectionValue(tab: ViewerTabItem): string {
-    let info = tab.currentWindowInfo
-    if (tab.viewType === 'Layout') {
-      info = getActiveLayoutSlot(tab)?.currentWindowInfo
-    } else if (tab.viewType === 'CompareStack') {
-      info = tab.compareCurrentWindowInfos?.[resolveActiveComparePaneKey(tab)]
-    } else if (tab.viewType === 'PETCTFusion') {
-      const pane = resolveActiveFusionPaneKey(tab)
-      info = pane === FUSION_PET_AXIAL_PANE_KEY || pane === FUSION_PET_CORONAL_MIP_PANE_KEY
-        ? tab.fusionInfo?.petWindow : tab.fusionInfo?.ctWindow
-    } else if (tab.viewType === 'MPR' || tab.viewType === '4D') {
-      info = tab.viewportCurrentWindowInfos?.[resolveActiveMprViewportKey(tab)] ?? tab.currentWindowInfo
-    }
-    return info ? formatWindowPresetValue(info.ww, info.wl) : getInitialWindowSelectionValue(tab) ?? ''
+    const { current, initial } = windowTarget(tab, options.activeViewportKey.value)
+    const info = current ?? initial
+    return info ? formatWindowPresetValue(info.ww, info.wl) : ''
   }
 
   function getWindowResetSelectionValue(tab: ViewerTabItem): string | null {
-    const targetKey = getWindowSelectionTargetKey(tab)
-    const explicitValue = explicitWindowSelectionByTargetKey.get(targetKey)
-    if (explicitValue && parseWindowPresetValue(explicitValue)) {
+    const target = windowTarget(tab, options.activeViewportKey.value)
+    const explicitValue = explicitWindows.get(target)
+    if (explicitValue && !resetsLinkedWindows(tab, options.activeViewportKey.value) && parseWindowPresetValue(explicitValue)) {
       return explicitValue
     }
-    const initialValue = getInitialWindowSelectionValue(tab)
+    const initialValue = target.initial ? formatWindowPresetValue(target.initial.ww, target.initial.wl) : null
     if (initialValue && parseWindowPresetValue(initialValue)) {
       return initialValue
     }
@@ -2080,13 +2071,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
   }
 
   function getActiveSeriesIdForTab(tab: ViewerTabItem | null | undefined): string {
-    if (!tab) {
-      return ''
-    }
-    if (tab.viewType === 'Layout') {
-      return getActiveLayoutSlot(tab)?.seriesId?.trim() ?? tab.seriesId?.trim() ?? ''
-    }
-    return tab.seriesId?.trim() ?? ''
+    return resolveTagSource(tab, options.activeViewportKey.value)
   }
 
   function getDefaultToolbarToolKey(viewType: ViewerTabItem['viewType'] | undefined): string {
@@ -2263,11 +2248,16 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     menuController.toggle(toolKey)
   }
 
-  function stopPlayback(): void {
+  function clearPlaybackTimer(): void {
     if (playbackTimer != null) {
       window.clearInterval(playbackTimer)
       playbackTimer = null
     }
+    cancelPlaybackStep(playbackTarget)
+  }
+
+  function stopPlayback(): void {
+    clearPlaybackTimer()
     playbackTarget = null
     playbackController.stop()
   }
@@ -2302,7 +2292,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
         : activeTab.viewType === 'CompareStack'
           ? (activeTab.compareSliceLabels?.[resolveActiveComparePaneKey(activeTab)] ?? activeTab.sliceLabel)
           : activeTab.viewType === 'PETCTFusion'
-            ? (activeTab.fusionSliceLabels?.[resolveActiveFusionPaneKey(activeTab)] ?? activeTab.sliceLabel)
+            ? fusionNavigationLabel(activeTab, viewportKey)
         : mprViewportKey
           ? (activeTab.viewportSliceLabels?.[mprViewportKey] ?? '')
           : activeTab.sliceLabel
@@ -2339,8 +2329,22 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
 
   function tickPlayback(): void {
     const sliceInfo = getCurrentSliceNavigationInfo()
-    if (!playbackTarget || !sliceInfo) {
+    const tab = options.activeTab.value
+    if (!playbackTarget || !sliceInfo || (tab?.viewType === 'Layout' && playbackTarget.viewportKey !== sliceInfo.viewportKey)) {
       stopPlayback()
+      return
+    }
+
+    const id = numericStackId(tab, sliceInfo.viewportKey)
+    if (id || playbackTarget.step) {
+      const peers = id && tab?.viewType === 'Layout'
+        ? resolveOperationTargets(tab, sliceInfo.viewportKey, VIEW_OPERATION_TYPES.scroll)
+            .filter(target => target.viewId !== id && numericStackId(tab, target.viewportKey) === target.viewId)
+            .map(target => target.viewId)
+        : []
+      const playing = tickNumericPlayback(id, playbackTarget, 'loop', deltaY =>
+        options.emitViewportWheel({ viewportKey: sliceInfo.viewportKey, deltaY, exact: true }), peers)
+      if (!playing) stopPlayback()
       return
     }
 
@@ -2387,10 +2391,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
   function pausePlayback(behavior?: StackToolOptionSelectBehavior): void {
     closeMenusIfNeeded(behavior)
     if (isPlaying.value) {
-      if (playbackTimer != null) {
-        window.clearInterval(playbackTimer)
-        playbackTimer = null
-      }
+      clearPlaybackTimer()
       playbackController.pause()
       return
     }
@@ -2520,13 +2521,6 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       ...stackToolSelections.value,
       reset: 'reset:view'
     }
-    if (isActiveRender3dViewport()) {
-      stackToolSelections.value = {
-        ...stackToolSelections.value,
-        render3dMode: 'render3dMode:volume',
-        volumePreset: options.activeTab.value?.volumePreset || 'volumePreset:aaa'
-      }
-    }
     options.emitTriggerViewAction({ action: 'reset' })
     const defaultToolKey = getDefaultToolbarToolKey(options.activeTab.value?.viewType)
     flashToolActive('reset', defaultToolKey, () => {
@@ -2554,7 +2548,14 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     if (!selectedOption) {
       return
     }
-    options.emitTriggerViewAction({ action: 'render3dMode', value: selectedOption.value })
+    emitRenderMode(selectedOption.value)
+  }
+
+  function emitRenderMode(value: string): void {
+    options.emitTriggerViewAction({
+      action: value.startsWith('volumeBlendMode:') ? 'volumeBlendMode' : 'render3dMode',
+      value
+    })
   }
 
   function applySelectedModeTool(tool: StackTool, behavior?: StackToolOptionSelectBehavior): void {
@@ -2628,7 +2629,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       flashToolActive('volumeRemoveBed', activeToolbarToolKey.value, () => {
         options.emitTriggerViewAction({
           action: 'volumeRenderOptions',
-          enabled: !(options.activeTab.value?.volumeRenderOptions?.removeBed === true)
+          enabled: !(volumeSource.value?.volumeRenderOptions?.removeBed === true)
         })
       })
     },
@@ -2709,19 +2710,33 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
   }
 
   function selectToolOption(tool: StackTool, optionValue: string, behavior?: StackToolOptionSelectBehavior): void {
+    if (tool.key === 'window' && options.activeTab.value?.viewType === 'Layout' && !getActiveLayoutSlot(options.activeTab.value)) {
+      closeMenusIfNeeded(behavior)
+      return
+    }
     if (tool.key === 'page') {
       const sliceInfo = getCurrentSliceNavigationInfo()
       if (!sliceInfo) {
         return
       }
+      const tab = options.activeTab.value
+      const id = numericStackId(tab, sliceInfo.viewportKey)
+      const requested = id ? getSliceViewport(id)?.requestedIndex : undefined
+      const origin = requested == null ? sliceInfo.current : requested + 1
+      // Fusion scrolls are relative to the server's current CT plane.
+      // A previous move can still be in flight. Span the grid and let the
+      // server clamp to the requested end, even if this frame is already there.
+      const fusion = tab?.viewType === 'PETCTFusion'
       const deltaByOption: Record<string, number> = {
         'page:previous10': -10,
         'page:next10': 10,
-        'page:first': 1 - sliceInfo.current,
-        'page:last': sliceInfo.total - sliceInfo.current
+        'page:first': 1 - (fusion ? sliceInfo.total : origin),
+        'page:last': sliceInfo.total - (fusion ? 1 : origin)
       }
       const delta = deltaByOption[optionValue]
-      if (!Number.isFinite(delta) || delta === 0) {
+      const compareSlice = id && tab?.viewType === 'CompareStack' && (optionValue === 'page:first' || optionValue === 'page:last')
+        ? origin + delta : undefined
+      if (!Number.isFinite(delta) || (delta === 0 && compareSlice == null)) {
         return
       }
       closeMenusIfNeeded(behavior)
@@ -2729,7 +2744,8 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       options.emitViewportWheel({
         viewportKey: sliceInfo.viewportKey,
         deltaY: delta,
-        exact: true
+        exact: true,
+        ...(compareSlice != null ? { compareSlice } : {})
       })
       return
     }
@@ -2973,12 +2989,32 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       return
     }
 
+    if (tool.key === 'render3dMode') {
+      closeMenusIfNeeded(behavior)
+      emitRenderMode(optionValue)
+      return
+    }
+
+    if (tool.key === 'volumePreset' || tool.key === 'surfacePreset') {
+      closeMenusIfNeeded(behavior)
+      flashToolActive(tool.key, activeToolbarToolKey.value, () => {
+        options.emitTriggerViewAction({
+          action: tool.key === 'volumePreset' ? 'volumePreset' : 'surfacePreset',
+          value: optionValue
+        })
+      })
+      return
+    }
+
     const resolvedOptionValue = tool.key === 'pseudocolor' && optionValue === 'pseudocolor:reset'
       ? toPseudocolorSelectionValue(selectedPseudocolorKey.value)
       : optionValue
-    stackToolSelections.value = {
-      ...stackToolSelections.value,
-      [tool.key]: resolvedOptionValue
+    // Window values are checked and recorded only once their target and values are valid.
+    if (tool.key !== 'window') {
+      stackToolSelections.value = {
+        ...stackToolSelections.value,
+        [tool.key]: resolvedOptionValue
+      }
     }
     closeMenusIfNeeded(behavior)
 
@@ -3120,8 +3156,9 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
           window: resetValue
         }
         closeMenusIfNeeded(behavior)
-        const restoreSourceWindow = !explicitWindowSelectionByTargetKey.has(getWindowSelectionTargetKey(activeTab)) &&
-          (activeTab.viewType === 'Stack' || (activeTab.viewType === 'Montage' && activeTab.initialWindowInfo?.sourceVoiLut))
+        const restoreSourceWindow = resetsLinkedWindows(activeTab, options.activeViewportKey.value) ||
+          (!explicitWindows.get(windowTarget(activeTab, options.activeViewportKey.value)) &&
+            (activeTab.viewType === 'Stack' || (activeTab.viewType === 'Montage' && activeTab.initialWindowInfo?.sourceVoiLut)))
         options.emitTriggerViewAction({ action: 'windowPreset', value: resetValue,
           ...(restoreSourceWindow ? { restoreSourceWindow: true } : {}) })
         return
@@ -3131,7 +3168,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       if (!parsedWindowValue) {
         return
       }
-      const selectedPreset = windowPresets.value.find((preset) => formatWindowPresetValue(preset.ww, preset.wl) === optionValue)
+      const selectedPreset = windowPresets.value.find((preset) => hasValidWindow(preset) && formatWindowPresetValue(preset.ww, preset.wl) === optionValue)
       if (selectedPreset) {
         selectedWindowPresetId.value = selectedPreset.id
       }
@@ -3142,7 +3179,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       }
       const activeTab = options.activeTab.value
       if (activeTab) {
-        explicitWindowSelectionByTargetKey.set(getWindowSelectionTargetKey(activeTab), formatWindowPresetValue(parsedWindowValue.ww, parsedWindowValue.wl))
+        explicitWindows.set(windowTarget(activeTab, options.activeViewportKey.value), formatWindowPresetValue(parsedWindowValue.ww, parsedWindowValue.wl))
       }
       stackToolSelections.value = {
         ...stackToolSelections.value,
@@ -3203,34 +3240,15 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
       return
     }
 
-    if (tool.key === 'render3dMode') {
-      closeMenusIfNeeded(behavior)
-      options.emitTriggerViewAction({
-        action: optionValue.startsWith('volumeBlendMode:') ? 'volumeBlendMode' : 'render3dMode',
-        value: optionValue
-      })
-      return
-    }
-
-    if (tool.key === 'volumePreset' || tool.key === 'surfacePreset') {
-      flashToolActive(tool.key, activeToolbarToolKey.value, () => {
-        options.emitTriggerViewAction({
-          action: tool.key === 'volumePreset' ? 'volumePreset' : 'surfacePreset',
-          value: optionValue
-        })
-      })
-      return
-    }
-
   }
 
   function handleViewportClick(viewportKey: string): void {
     options.setActiveViewport(viewportKey)
   }
 
-  function handleViewportWheel(payload: { viewportKey: string; deltaY: number; exact?: boolean; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }): void {
+  function handleViewportWheel(payload: Parameters<ViewerWorkspaceToolbarOptions['emitViewportWheel']>[0]): void {
     options.setActiveViewport(payload.viewportKey)
-    if (!Number.isFinite(payload.deltaY) || payload.deltaY === 0) {
+    if (!Number.isFinite(payload.deltaY) || (payload.deltaY === 0 && payload.compareSlice == null)) {
       return
     }
     options.emitViewportWheel(payload)
@@ -3338,7 +3356,7 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
 
   watch(
     [
-      () => options.activeTab.value ? getWindowSelectionTargetKey(options.activeTab.value) : '',
+      () => options.activeTab.value ? windowTarget(options.activeTab.value, options.activeViewportKey.value).key : '',
       () => options.activeTab.value ? getCurrentWindowSelectionValue(options.activeTab.value) : ''
     ],
     ([, value]) => {
@@ -3378,59 +3396,35 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
 
   watch(
     () => [
-      options.activeTab.value?.render3dMode,
-      options.activeTab.value?.volumeRenderConfig?.blendMode,
+      visibleVolume.value?.render3dMode,
+      visibleVolume.value?.blendMode,
+      visibleVolume.value?.volumePreset,
+      visibleVolume.value?.surfacePreset,
+      resolveViewerToolCapabilityProfile(options.activeTab.value, options.activeViewportKey.value),
       options.activeViewportKey.value,
       isActiveMpr3dLayout.value
     ] as const,
     (value) => {
-      const [render3dMode, blendMode] = value
-      if (!isActiveRender3dViewport()) {
+      const [render3dMode, blendMode, volumePreset, surfacePreset, profile] = value
+      if (!isActiveRender3dViewport() && !isActiveMpr3dLayout.value) {
         return
       }
-      const profile = resolveViewerToolCapabilityProfile(options.activeTab.value, options.activeViewportKey.value)
       const isPetVolume = profile === 'volume-pet' || profile === 'mpr-pet'
       stackToolSelections.value = {
         ...stackToolSelections.value,
-        render3dMode: isPetVolume && blendMode === 'mip'
-          ? 'volumeBlendMode:mip'
-          : `render3dMode:${!isPetVolume && render3dMode === 'surface' ? 'surface' : 'volume'}`
+        volumePreset: volumePreset ? `volumePreset:${volumePreset}` : undefined,
+        surfacePreset: surfacePreset ? `surfacePreset:${surfacePreset}` : undefined,
+        render3dMode: isPetVolume
+          ? blendMode === 'mip' ? 'volumeBlendMode:mip' : blendMode === 'composite' ? 'render3dMode:volume' : undefined
+          : render3dMode ? `render3dMode:${render3dMode}` : undefined
       }
-      if (!isPetVolume && render3dMode === 'surface') {
+      if (isActiveRender3dViewport() && !isPetVolume && render3dMode === 'surface') {
         const activeToolUnavailable = !isToolAvailable(activeToolbarToolKey.value)
         const activeOperationToolKey = getOperationToolKey(options.activeOperation.value)
         if (activeToolUnavailable || activeOperationToolKey === 'window') {
           setToolbarToolActive('rotate3d')
           options.emitSetActiveOperation(getModeOperationValue('rotate3d'))
         }
-      }
-    },
-    { immediate: true }
-  )
-
-  watch(
-    () => options.activeTab.value?.volumePreset,
-    (value) => {
-      if (!isActiveRender3dViewport()) {
-        return
-      }
-      stackToolSelections.value = {
-        ...stackToolSelections.value,
-        volumePreset: value || 'volumePreset:aaa'
-      }
-    },
-    { immediate: true }
-  )
-
-  watch(
-    () => options.activeTab.value?.surfaceRenderConfig?.preset,
-    (value) => {
-      if (!isActiveRender3dViewport()) {
-        return
-      }
-      stackToolSelections.value = {
-        ...stackToolSelections.value,
-        surfacePreset: `surfacePreset:${value || 'bone'}`
       }
     },
     { immediate: true }
@@ -3530,6 +3524,8 @@ export function useViewerWorkspaceToolbar(options: ViewerWorkspaceToolbarOptions
     activeMprMipConfig,
     activeMprSegmentationConfig,
     activeVolumeRenderConfig,
+    activeVolumeViewId,
+    activeVolumeValueUnit,
     activeSurfaceRenderConfig,
     applyTool,
     areToolbarActionsDisabled,

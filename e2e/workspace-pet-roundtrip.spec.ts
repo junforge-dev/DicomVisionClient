@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { execFileSync } from 'node:child_process'
 import { readFile, readdir } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
@@ -19,6 +20,7 @@ async function enterAndImport(page: Page, url: string, files: string[]) {
   const [picker] = await Promise.all([page.waitForEvent('filechooser'),
     page.getByRole('button', { name: /^Upload Files/i }).click()])
   await picker.setFiles(files)
+  await confirmWebUpload(page)
   await expect(page.locator('.series-list-card')).toHaveText(new RegExp(title), { timeout: 30_000 })
 }
 

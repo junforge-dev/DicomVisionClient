@@ -1,4 +1,5 @@
 import { readonly, ref, shallowReactive } from 'vue'
+import { viewerDiagnostic } from './viewerDiagnostic'
 import {
   bindView,
   closeWebRtc3DTransport,
@@ -11,8 +12,7 @@ export type ThreeDWebRtcState = 'idle' | 'connecting' | 'connected' | 'failed'
 export type ThreeDTransportMode = 'webp' | 'webrtc'
 
 interface PeerEntry {
-  peer: RTCPeerConnection
-  generation: number
+  peer: RTCPeerConnection | null
 }
 
 const peers = new Map<string, PeerEntry>()
@@ -21,7 +21,6 @@ const streams = shallowReactive(new Map<string, MediaStream>())
 const states = shallowReactive(new Map<string, ThreeDWebRtcState>())
 const finalStillViewIds = shallowReactive(new Set<string>())
 const videoReadyViewIds = shallowReactive(new Set<string>())
-const announcedVideoFrameGenerations = new Map<string, number>()
 interface PendingVideoFrame {
   generation: number
   remainingFrames: number
@@ -30,8 +29,9 @@ const pendingVideoFrames = shallowReactive(new Map<string, PendingVideoFrame>())
 const configuredTransport = ref<ThreeDTransportMode>('webp')
 export const threeDTransportMode = readonly(configuredTransport)
 let serverConfig: WebRtc3DConfigResponse | null = null
-let configRequest: Promise<ThreeDTransportMode> | null = null
-let generation = 0
+let configRequest: { current: () => boolean; promise: Promise<ThreeDTransportMode> } | null = null
+// A delayed video callback can outlive the peer and its view ID.
+let nextVideoFrameGeneration = 0
 
 type LowLatencyRtpReceiver = RTCRtpReceiver & { playoutDelayHint?: number | null }
 
@@ -78,9 +78,8 @@ function disposeLocalPeer(viewId: string): void {
   streams.delete(viewId)
   finalStillViewIds.delete(viewId)
   videoReadyViewIds.delete(viewId)
-  announcedVideoFrameGenerations.delete(viewId)
   pendingVideoFrames.delete(viewId)
-  if (entry) {
+  if (entry?.peer) {
     entry.peer.ontrack = null
     entry.peer.onconnectionstatechange = null
     entry.peer.close()
@@ -95,10 +94,15 @@ async function establish(viewId: string): Promise<void> {
     return
   }
 
-  const currentGeneration = ++generation
+  // Reserve the view before negotiation. A reconnect may reuse the same
+  // view ID while this peer is still gathering ICE or awaiting an answer.
+  const entry: PeerEntry = { peer: null }
+  peers.set(viewId, entry)
+  const current = (): boolean => peers.get(viewId) === entry
   states.set(viewId, 'connecting')
   try {
     const config = serverConfig ?? await requestWebRtc3DConfig()
+    if (!current()) return
     if (!config.ok) {
       throw new Error(config.message || 'WebRTC configuration was rejected')
     }
@@ -107,10 +111,10 @@ async function establish(viewId: string): Promise<void> {
     }
 
     const peer = new RTCPeerConnection({ iceServers: config.iceServers ?? [] })
-    peers.set(viewId, { peer, generation: currentGeneration })
+    entry.peer = peer
     peer.addTransceiver('video', { direction: 'recvonly' })
     peer.ontrack = (event) => {
-      if (peers.get(viewId)?.generation !== currentGeneration) {
+      if (!current()) {
         return
       }
       configureReceiverForLowLatency(event.receiver)
@@ -119,7 +123,7 @@ async function establish(viewId: string): Promise<void> {
       states.set(viewId, 'connected')
     }
     peer.onconnectionstatechange = () => {
-      if (peers.get(viewId)?.generation !== currentGeneration) {
+      if (!current()) {
         return
       }
       if (peer.connectionState === 'connected') {
@@ -135,18 +139,23 @@ async function establish(viewId: string): Promise<void> {
     }
 
     const offer = await peer.createOffer()
+    if (!current()) return
     await peer.setLocalDescription(offer)
+    if (!current()) return
     await waitForIceGatheringComplete(peer)
+    if (!current()) return
     const answer = await sendWebRtc3DOffer(viewId, peer.localDescription ?? offer)
+    if (!current()) return
     if (!answer.ok || !answer.sdp || !answer.type) {
       throw new Error(answer.message || 'WebRTC answer was rejected')
     }
     await peer.setRemoteDescription({ sdp: answer.sdp, type: answer.type })
-    if ((referenceCounts.get(viewId) ?? 0) > 0) {
+    if (current() && (referenceCounts.get(viewId) ?? 0) > 0) {
       bindView(viewId)
     }
   } catch (error) {
-    console.warn(`3D WebRTC transport failed for ${viewId}; continuing with WebP.`, error)
+    if (!current()) return
+    console.warn(viewerDiagnostic('3D WebRTC transport failed. Continuing with WebP.', error))
     disposeLocalPeer(viewId)
     states.set(viewId, 'failed')
     closeWebRtc3DTransport(viewId)
@@ -166,12 +175,13 @@ export function acquireThreeDWebRtcTransport(viewId: string): void {
   }
 }
 
-export function initializeThreeDTransport(): Promise<ThreeDTransportMode> {
-  if (configRequest) {
-    return configRequest
+export function initializeThreeDTransport(current: () => boolean = () => true): Promise<ThreeDTransportMode> {
+  if (configRequest?.current()) {
+    return configRequest.promise
   }
-  configRequest = requestWebRtc3DConfig()
+  const promise = requestWebRtc3DConfig()
     .then((config) => {
+      if (!current()) return configuredTransport.value
       serverConfig = config
       configuredTransport.value = config.ok && config.transport === 'webrtc' ? 'webrtc' : 'webp'
       if (configuredTransport.value === 'webp') {
@@ -180,15 +190,17 @@ export function initializeThreeDTransport(): Promise<ThreeDTransportMode> {
       return configuredTransport.value
     })
     .catch(() => {
+      if (!current()) return configuredTransport.value
       serverConfig = null
       configuredTransport.value = 'webp'
       closeAllThreeDWebRtcTransports()
       return 'webp' as const
     })
     .finally(() => {
-      configRequest = null
+      if (configRequest?.promise === promise) configRequest = null
     })
-  return configRequest
+  configRequest = { current, promise }
+  return promise
 }
 
 export function releaseThreeDWebRtcTransport(viewId: string): void {
@@ -243,8 +255,7 @@ export function applyThreeDFrameTransportUpdate(update: ThreeDFrameTransportUpda
     if (!finalStillViewIds.has(viewId) && videoReadyViewIds.has(viewId)) {
       return
     }
-    const generation = (announcedVideoFrameGenerations.get(viewId) ?? 0) + 1
-    announcedVideoFrameGenerations.set(viewId, generation)
+    const generation = ++nextVideoFrameGeneration
     pendingVideoFrames.set(viewId, { generation, remainingFrames: 2 })
   }
 }
@@ -313,6 +324,5 @@ export function closeAllThreeDWebRtcTransports(): void {
   states.clear()
   finalStillViewIds.clear()
   videoReadyViewIds.clear()
-  announcedVideoFrameGenerations.clear()
   pendingVideoFrames.clear()
 }

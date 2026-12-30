@@ -1,4 +1,5 @@
-import { ref, watch, type ComputedRef, type Ref } from 'vue'
+import { watchStackDrawing } from '../slices/watchStackDrawing'
+import { onScopeDispose, ref, watch, type ComputedRef, type Ref } from 'vue'
 import type {
   AnnotationDraft,
   AnnotationOverlay,
@@ -11,9 +12,12 @@ import {
   isValidArrowAnnotation,
   translateAnnotationPoints,
   updateEditedArrowPoints,
-  type AnnotationProjectionFrame,
   type AnnotationScreenPoint
 } from '../../annotations/annotationGeometry'
+import { paneSource } from '../views/paneSource'
+import { guardAnnotationEditor } from '../../annotations/annotationEditor'
+import { getAnnotationPointerProjection, resolvePointerContainer } from '../../annotations/annotationProjection'
+import { visibleMprDrawings } from './drawingVisibility'
 import { isMprLikeViewType } from '../views/viewerViewportTargets'
 
 const DEFAULT_ANNOTATION_TEXT = ''
@@ -56,87 +60,6 @@ function createAnnotationId(): string {
     return crypto.randomUUID()
   }
   return `annotation-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-}
-
-function resolvePointerContainer(event: PointerEvent): HTMLElement | null {
-  const target = event.target
-  if (!(target instanceof Element)) {
-    return null
-  }
-
-  return target.closest('.viewer-viewport')
-}
-
-function resolveViewportImageElement(event: PointerEvent): HTMLImageElement | null {
-  const container = resolvePointerContainer(event)
-  if (!container) {
-    return null
-  }
-
-  const image = container.querySelector<HTMLImageElement>('.viewer-image')
-  return image instanceof HTMLImageElement ? image : null
-}
-
-function getRenderedImageRect(imageElement: HTMLImageElement): DOMRect {
-  const rect = imageElement.getBoundingClientRect()
-  const naturalWidth = imageElement.naturalWidth
-  const naturalHeight = imageElement.naturalHeight
-  if (!naturalWidth || !naturalHeight || !rect.width || !rect.height) {
-    return rect
-  }
-
-  const elementAspectRatio = rect.width / rect.height
-  const imageAspectRatio = naturalWidth / naturalHeight
-
-  if (elementAspectRatio > imageAspectRatio) {
-    const renderedWidth = rect.height * imageAspectRatio
-    const offsetX = (rect.width - renderedWidth) / 2
-    return new DOMRect(rect.left + offsetX, rect.top, renderedWidth, rect.height)
-  }
-
-  const renderedHeight = rect.width / imageAspectRatio
-  const offsetY = (rect.height - renderedHeight) / 2
-  return new DOMRect(rect.left, rect.top + offsetY, rect.width, renderedHeight)
-}
-
-interface AnnotationPointerProjection {
-  sourcePoint: MeasurementDraftPoint
-  screenPoint: AnnotationScreenPoint
-  frame: AnnotationProjectionFrame
-}
-
-function getAnnotationPointerProjection(event: PointerEvent): AnnotationPointerProjection | null {
-  const imageElement = resolveViewportImageElement(event)
-  if (!imageElement) {
-    return null
-  }
-
-  const rect = getRenderedImageRect(imageElement)
-  if (!rect.width || !rect.height) {
-    return null
-  }
-
-  const frame: AnnotationProjectionFrame = {
-    left: rect.left,
-    top: rect.top,
-    width: rect.width,
-    height: rect.height,
-    naturalWidth: imageElement.naturalWidth || rect.width,
-    naturalHeight: imageElement.naturalHeight || rect.height
-  }
-  const screenPoint = {
-    x: event.clientX,
-    y: event.clientY
-  }
-
-  return {
-    sourcePoint: {
-      x: Math.max(0, Math.min(1, (screenPoint.x - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (screenPoint.y - rect.top) / rect.height))
-    },
-    screenPoint,
-    frame
-  }
 }
 
 function offsetAnnotationPoints(points: MeasurementDraftPoint[], delta: number): MeasurementDraftPoint[] {
@@ -193,9 +116,13 @@ export interface WorkspaceAnnotationsOptions {
 
 export function useWorkspaceAnnotations(options: WorkspaceAnnotationsOptions) {
   const draftAnnotations = ref<Partial<Record<string, AnnotationDraft | null>>>({})
-  const pendingDeletedAnnotationIds = ref<Partial<Record<string, string[]>>>({})
+
   const annotationInteraction = ref<AnnotationInteractionState>({ kind: 'idle' })
   const annotationActivePointerId = ref<number | null>(null)
+  guardAnnotationEditor(() => options.activeTab.value, draftAnnotations, () => {
+    releaseAnnotationPointerCapture()
+    annotationInteraction.value = { kind: 'idle' }
+  })
 
   function isAnnotationOperationPath(value: string): boolean {
     const normalized = value.startsWith('stack:') ? value.slice('stack:'.length) : value
@@ -205,7 +132,7 @@ export function useWorkspaceAnnotations(options: WorkspaceAnnotationsOptions) {
   function isAnnotationOperationEnabled(): boolean {
     const viewType = options.activeTab.value?.viewType
     return (
-      (viewType === 'Stack' ||
+      (viewType === 'Stack' || viewType === 'PET' || viewType === 'PETCTFusion' ||
         isCompareStackViewType(viewType) ||
         isLayoutViewType(viewType) ||
         isMprLikeViewType(viewType)) &&
@@ -227,8 +154,10 @@ export function useWorkspaceAnnotations(options: WorkspaceAnnotationsOptions) {
       activeTab.viewType === 'Stack' || activeTab.viewType === 'PET'
         ? (activeTab.annotations ?? [])
         : (activeTab.viewportAnnotations?.[viewportKey] ?? [])
-    const pendingDeletedIds = new Set(pendingDeletedAnnotationIds.value[viewportKey] ?? [])
-    return committedAnnotations.filter((annotation) => !pendingDeletedIds.has(annotation.annotationId))
+
+    return isMprLikeViewType(activeTab.viewType)
+      ? visibleMprDrawings(activeTab, viewportKey, committedAnnotations)
+      : committedAnnotations
   }
 
   function clearDraftAnnotations(): void {
@@ -240,7 +169,6 @@ export function useWorkspaceAnnotations(options: WorkspaceAnnotationsOptions) {
   }
 
   function clearAllAnnotationsForActiveTab(): void {
-    pendingDeletedAnnotationIds.value = {}
     clearDraftAnnotations()
     resetAnnotationInteraction()
   }
@@ -261,17 +189,7 @@ export function useWorkspaceAnnotations(options: WorkspaceAnnotationsOptions) {
     })
   }
 
-  function markAnnotationPendingDelete(viewportKey: string, annotationId: string): void {
-    const nextIds = new Set(pendingDeletedAnnotationIds.value[viewportKey] ?? [])
-    nextIds.add(annotationId)
-    pendingDeletedAnnotationIds.value = {
-      ...pendingDeletedAnnotationIds.value,
-      [viewportKey]: Array.from(nextIds)
-    }
-  }
-
   function emitAnnotationDelete(viewportKey: string, annotationId: string): void {
-    markAnnotationPendingDelete(viewportKey, annotationId)
     options.emitAnnotationOperation?.({
       viewportKey,
       annotationId,
@@ -343,7 +261,7 @@ export function useWorkspaceAnnotations(options: WorkspaceAnnotationsOptions) {
     const draft = getDraftAnnotation(viewportKey)
     const current = draft?.annotationId === annotationId
       ? ({ ...draft, annotationId } as AnnotationOverlay)
-      : findAnnotation(viewportKey, annotationId)
+      : null
     if (!current) {
       return
     }
@@ -355,11 +273,51 @@ export function useWorkspaceAnnotations(options: WorkspaceAnnotationsOptions) {
     }
   }
 
+  // Sending every character redraws the remote pane and interrupts typing as
+  // soon as the next bitmap starts decoding. Keep the draft live for the IME,
+  // then submit it through the normal frame check before focus or tools change.
+  let textEdit: { key: string; draft: AnnotationDraft; listeners: AbortController } | null = null
+
+  function cancelTextEdit(): void {
+    textEdit?.listeners.abort()
+    textEdit = null
+  }
+
+  onScopeDispose(cancelTextEdit)
+  watch(draftAnnotations, () => {
+    if (textEdit && getDraftAnnotation(textEdit.key) !== textEdit.draft) cancelTextEdit()
+  }, { flush: 'sync' })
+
   function handleAnnotationTextUpdate(payload: { viewportKey: string; annotationId: string; text: string }): void {
-    updateSelectedAnnotation(payload.viewportKey, payload.annotationId, (current) => ({
-      ...current,
-      text: payload.text
-    }))
+    const { viewportKey, annotationId, text } = payload
+    const tab = options.activeTab.value
+    if (!tab || getDraftAnnotation(viewportKey)?.annotationId !== annotationId) return
+    const field = document.activeElement
+    const editing = field instanceof HTMLInputElement && field.closest('[data-annotation-ui-root]') &&
+      !paneSource(tab, viewportKey).startsWith('slice:')
+    updateSelectedAnnotation(viewportKey, annotationId, current => ({ ...current, text }), { commit: !editing })
+    const draft = getDraftAnnotation(viewportKey)
+    if (!editing || !draft) return
+
+    const listeners = new AbortController()
+    textEdit = { key: viewportKey, draft, listeners }
+    const opts = { signal: listeners.signal, capture: true }
+    const finish = () => {
+      if (textEdit?.draft !== draft) return
+      cancelTextEdit()
+      if (getDraftAnnotation(viewportKey) === draft) commitAnnotation(viewportKey, draft)
+    }
+    field.addEventListener('change', finish, opts)
+    field.addEventListener('blur', finish, opts)
+    field.addEventListener('keydown', event => {
+      if (event.isComposing || event.keyCode === 229) return
+      if (event.key === 'Enter' || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's')) finish()
+    }, opts)
+    // These actions can unmount the field before the browser dispatches blur.
+    document.addEventListener('pointerdown', event => {
+      if (event.target !== field) finish()
+    }, opts)
+    document.addEventListener('wheel', finish, { ...opts, passive: true })
   }
 
   function handleAnnotationColorUpdate(payload: { viewportKey: string; annotationId: string; color: string }): void {
@@ -615,22 +573,32 @@ export function useWorkspaceAnnotations(options: WorkspaceAnnotationsOptions) {
     return false
   }
 
-  function handleAnnotationPointerCancel(event: PointerEvent): boolean {
-    if (annotationActivePointerId.value !== event.pointerId) {
-      return false
+  // A pinch takes over both contacts without a native pointercancel. In
+  // that case keep capture on the pane but relinquish the arrow gesture.
+  function handleAnnotationPointerCancel(event?: PointerEvent): boolean {
+    const id = annotationActivePointerId.value
+    if (id == null || (event && id !== event.pointerId)) return false
+
+    const interaction = annotationInteraction.value
+    if (interaction.kind !== 'idle') {
+      // Also drop transient handle edits and moves. Retaining a changed
+      // draft here could commit the abandoned endpoint on a later edit.
+      setDraftAnnotation(interaction.viewportKey, null)
     }
 
-    if (annotationInteraction.value.kind === 'creating') {
-      setDraftAnnotation(annotationInteraction.value.viewportKey, null)
-    }
-
-    stopAnnotationInteraction(event.currentTarget)
+    stopAnnotationInteraction(event?.currentTarget)
     return true
   }
 
   function handleAnnotationPointerLeave(_viewportKey: string): void {
     // Pointer capture owns in-progress annotation gestures, so leave does not need cleanup.
   }
+
+  watchStackDrawing(() => options.activeTab.value, annotationInteraction, () => {
+    releaseAnnotationPointerCapture()
+    clearDraftAnnotations()
+    resetAnnotationInteraction()
+  }, 'annotation')
 
   watch(
     () => options.activeOperation.value,

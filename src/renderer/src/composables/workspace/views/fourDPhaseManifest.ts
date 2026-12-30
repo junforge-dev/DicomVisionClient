@@ -2,11 +2,22 @@ import type { FolderSeriesItem, FourDPhaseItem, FourDPhasesResponse } from '../.
 import { createDefaultFourDPhaseItems } from './viewerWorkspaceTabs'
 import { getDistinctFourDPhaseSeriesIds } from './fourDPhaseMetadata'
 import { countDistinctFourDPhaseSeriesIds, normalizeFourDPhaseItems } from './fourDPhaseState'
+import { isFourDSourceConflict } from './seriesViewSupport'
 
 export interface FourDPhasePlan {
   phaseCount: number
   phaseItems: FourDPhaseItem[]
   hasBackendManifest: boolean
+}
+
+function hasCanonicalMapping(phases: FourDPhaseItem[], existing: FourDPhaseItem[]): boolean {
+  // Older servers sometimes return only labels. Preserve the more specific
+  // series mapping only for a matching cycle with no new stable phase keys.
+  const distinct = countDistinctFourDPhaseSeriesIds(phases)
+  return phases.length > 0 && (distinct > 1 ||
+    phases.some(phase => phase.stablePhaseKey) ||
+    existing.length !== phases.length ||
+    countDistinctFourDPhaseSeriesIds(existing) <= distinct)
 }
 
 export function normalizeFourDManifestResponse(
@@ -20,7 +31,7 @@ export function normalizeFourDManifestResponse(
   const normalizedPhases = normalizeFourDPhaseItems(value.fourDPhases)
   return {
     seriesId: value.seriesId || fallbackSeriesId,
-    isFourDSeries: Boolean(value.isFourDSeries),
+    isFourDSeries: value.isFourDSeries ?? (value.fourDPhaseCount ?? normalizedPhases.length) > 1,
     fourDPhaseCount: Math.max(0, Number(value.fourDPhaseCount ?? normalizedPhases.length)),
     fourDPhases: normalizedPhases,
     ...(value.viewCapability ? { viewCapability: value.viewCapability } : {})
@@ -36,59 +47,34 @@ export function mergeFourDManifestIntoSeriesList(
   const relatedSeriesIds = new Set(getDistinctFourDPhaseSeriesIds(normalizedPhases, openedSeriesId))
 
   return seriesList.map((item) => {
-    if (!relatedSeriesIds.has(item.seriesId)) {
-      return item
-    }
-
-    const existingPhases = normalizeFourDPhaseItems(item.fourDPhases)
-    const manifestPhaseSeriesCount = countDistinctFourDPhaseSeriesIds(normalizedPhases)
-    const existingPhaseSeriesCount = countDistinctFourDPhaseSeriesIds(existingPhases)
-    const shouldUseManifestPhases =
-      normalizedPhases.length > 0 &&
-      (manifestPhaseSeriesCount > 1 || existingPhaseSeriesCount <= manifestPhaseSeriesCount)
-
-    if (manifest.isFourDSeries || normalizedPhases.length) {
-      const nextPhases = shouldUseManifestPhases ? normalizedPhases : item.fourDPhases
+    if (!manifest.isFourDSeries) {
+      // Every member of the former cycle can advertise its own copy of the same list.
+      if (item.seriesId !== openedSeriesId &&
+          !item.fourDPhases?.some(phase => phase.seriesId === openedSeriesId)) return item
       return {
         ...item,
-        isFourDSeries: manifest.isFourDSeries || Boolean(nextPhases?.length),
-        fourDPhaseCount:
-          manifest.fourDPhaseCount ||
-          normalizedPhases.length ||
-          item.fourDPhaseCount ||
-          (nextPhases?.length ?? null),
-        fourDPhases: nextPhases,
-        viewCapabilities: manifest.viewCapability
-          ? {
-              ...(item.viewCapabilities ?? {}),
-              '4d': manifest.viewCapability
-            }
-          : item.viewCapabilities
+        isFourDSeries: false,
+        fourDPhaseCount: null,
+        fourDPhases: null,
+        viewCapabilities: {
+          ...item.viewCapabilities,
+          '4d': manifest.viewCapability?.supported === false
+            ? manifest.viewCapability
+            : { supported: false, blockedCode: 'not-four-d-series' }
+        }
       }
     }
+    if (!relatedSeriesIds.has(item.seriesId)) return item
 
-    if (existingPhases.length) {
-      return manifest.viewCapability
-        ? {
-            ...item,
-            viewCapabilities: {
-              ...(item.viewCapabilities ?? {}),
-              '4d': manifest.viewCapability
-            }
-          }
-        : item
-    }
-
+    const existing = normalizeFourDPhaseItems(item.fourDPhases)
+    const nextPhases = hasCanonicalMapping(normalizedPhases, existing) ? normalizedPhases : item.fourDPhases
     return {
       ...item,
-      isFourDSeries: false,
-      fourDPhaseCount: null,
-      fourDPhases: null,
+      isFourDSeries: true,
+      fourDPhaseCount: manifest.fourDPhaseCount || normalizedPhases.length || item.fourDPhaseCount || nextPhases?.length || null,
+      fourDPhases: nextPhases,
       viewCapabilities: manifest.viewCapability
-        ? {
-            ...(item.viewCapabilities ?? {}),
-            '4d': manifest.viewCapability
-          }
+        ? { ...item.viewCapabilities, '4d': manifest.viewCapability }
         : item.viewCapabilities
     }
   })
@@ -119,15 +105,15 @@ export function resolveFourDPhasePlan(
   manifest: FourDPhasesResponse | null,
   fallbackPhaseCount = 10
 ): FourDPhasePlan {
+  if (manifest && (!manifest.isFourDSeries || manifest.viewCapability?.supported === false)) {
+    return { phaseCount: 0, phaseItems: [], hasBackendManifest: true }
+  }
+  if (!manifest && isFourDSourceConflict(series?.viewCapabilities?.['4d'])) {
+    return { phaseCount: 0, phaseItems: [], hasBackendManifest: false }
+  }
   const backendPhaseItems = normalizeFourDPhaseItems(manifest?.fourDPhases)
   const seriesPhaseItems = normalizeFourDPhaseItems(series?.fourDPhases)
-  const backendPhaseSeriesCount = countDistinctFourDPhaseSeriesIds(backendPhaseItems)
-  const seriesPhaseSeriesCount = countDistinctFourDPhaseSeriesIds(seriesPhaseItems)
-  if (
-    manifest?.isFourDSeries &&
-    backendPhaseItems.length &&
-    (backendPhaseSeriesCount > 1 || seriesPhaseSeriesCount <= backendPhaseSeriesCount)
-  ) {
+  if (manifest?.isFourDSeries && hasCanonicalMapping(backendPhaseItems, seriesPhaseItems)) {
     return {
       phaseCount: Math.max(1, manifest.fourDPhaseCount || backendPhaseItems.length),
       phaseItems: backendPhaseItems,

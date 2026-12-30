@@ -2,13 +2,15 @@ import { api } from '../../../services/api'
 import { pngExportLongEdge } from '../../../constants/pngExportSize'
 import { asFileBlob } from '../../../platform/filePayload'
 import { captureMeasurementCsv, captureNumericExport } from '../../../rendering/slice/export'
-import { getPresentedExportFrame, getPresentedNumericCorners, type PresentedPngGuides } from '../../../rendering/presentedExportFrame'
+import { getPresentedExportFrame, getPresentedFrameIdentity, getPresentedNumericCorners, type PresentedPngGuides } from '../../../rendering/presentedExportFrame'
 import type { ViewExportRequest } from '@shared/generated/backendApi'
 import { captureExportDirectory, openExportLocation, saveFilePayload, type ExportedFileResult } from '../../../platform/exporting'
 import { viewerRuntime } from '../../../platform/runtime'
-import type { ExportPreference } from '../../ui/useUiPreferences'
+import { useUiPreferences, type ExportPreference } from '../../ui/useUiPreferences'
+import { filterMeasurementLabelLines } from '../../measurements/measurementLabelPreferences'
+import { isEmptyCoordinateLine } from '../../ui/viewportCoordinates'
 import type { AnnotationOverlay, CornerInfo, FusionPaneKey, MeasurementOverlay, MprViewportKey, ViewerTabItem } from '../../../types/viewer'
-import { getViewerExportFileExtension, getViewerExportFormatLabel, type ViewerExportFormat } from './viewExportFormat'
+import { getViewerExportFileExtension, getViewerExportFormatLabel, supportsStructuredPane, type ViewerExportFormat } from './viewExportFormat'
 import {
   COMPARE_STACK_TARGET_PANE_KEY,
   MPR_PRIMARY_VIEWPORT_KEY,
@@ -32,11 +34,34 @@ function cloneCornerInfo(cornerInfo: CornerInfo | null): CornerInfo | null {
     return null
   }
 
+  // Invisible hover placeholders reserve layout space but are not displayed readings.
+  const visible = (line: string) => !isEmptyCoordinateLine(line)
   return {
-    topLeft: [...cornerInfo.topLeft],
-    topRight: [...cornerInfo.topRight],
-    bottomLeft: [...cornerInfo.bottomLeft],
-    bottomRight: [...cornerInfo.bottomRight]
+    topLeft: cornerInfo.topLeft.filter(visible),
+    topRight: cornerInfo.topRight.filter(visible),
+    bottomLeft: cornerInfo.bottomLeft.filter(visible),
+    bottomRight: cornerInfo.bottomRight.filter(visible)
+  }
+}
+
+// A numeric snapshot is sampled synchronously. Its visible ROI labels can still
+// belong to a previous paint or be waiting for the measurement worker.
+function confirmPngRoiLabels(
+  overlays: MeasurementOverlay[],
+  measurements: NonNullable<ReturnType<typeof captureNumericExport>>['measurements']
+): void {
+  if (!overlays.length) return
+  const captured = new Map(measurements.map(item => [item.measurementId, item]))
+  const options = useUiPreferences().roiStatOptions.value
+  for (const { measurementId, toolType, labelLines } of overlays) {
+    if (toolType !== 'rect' && toolType !== 'ellipse' && toolType !== 'freeform') continue
+    const item = captured.get(measurementId)
+    if (item?.toolType !== toolType) throw new Error('export-frame-unavailable')
+    const expected = filterMeasurementLabelLines(toolType, item.labelLines, options)
+    if (expected.length && !labelLines.length) throw new Error('export-roi-pending')
+    if (expected.length !== labelLines.length || expected.some((line, i) => line !== labelLines[i])) {
+      throw new Error('export-frame-unavailable')
+    }
   }
 }
 
@@ -141,10 +166,18 @@ async function captureExportBytes(viewId: string, params: ViewExportParams, pngL
   const { activeViewportKey, data, exportFormat, overlays, exportPreference, signal } = params
   if (exportFormat === 'measurement-csv') return captureMeasurementCsv(viewId)
   if (data) return Uint8Array.from(data)
-  const captured = captureNumericExport(viewId, exportFormat, overlays?.annotations)
-  const clientSnapshot = captured && { ...captured, measurements: captured.measurements.map(item => ({
-    ...item, pixelPoints: item.pixelPoints.map(([x, y]): [number, number] => [x, y]), labelLines: [...item.labelLines]
-  })) }
+  const captured = captureNumericExport(viewId, exportFormat)
+  const bitmap = exportFormat === 'png' || exportFormat === 'dicom'
+  const sendAnnotations = exportFormat === 'png' ? exportPreference.includePngAnnotations : exportPreference.includeDicomAnnotations
+  const sendMeasurements = exportFormat === 'png' ? exportPreference.includePngMeasurements : exportPreference.includeDicomMeasurements
+  // Suppress unselected content in the entire request, not just in the image overlay.
+  const clientSnapshot = captured && {
+    ...captured,
+    ...(captured.annotations && exportFormat !== 'dicom-gsps' && { annotations: [] }),
+    measurements: bitmap && !sendMeasurements ? [] : captured.measurements.map(item => ({
+      ...item, pixelPoints: item.pixelPoints.map(([x, y]): [number, number] => [x, y]), labelLines: [...item.labelLines]
+    }))
+  }
   const structuredNumeric = clientSnapshot && (exportFormat === 'dicom-sr' || exportFormat === 'dicom-gsps')
   let selectedOverlays = overlays
   let exportFrameToken: string | undefined
@@ -154,14 +187,33 @@ async function captureExportBytes(viewId: string, params: ViewExportParams, pngL
   if (clientSnapshot && exportFormat === 'png') {
     const shown = getPresentedNumericCorners(viewId, activeViewportKey, clientSnapshot.frameId, clientSnapshot.dataVersion, guideSelection)
     if (!shown) throw new Error('export-frame-unavailable')
+    if (sendMeasurements) confirmPngRoiLabels(overlays?.measurements ?? [], clientSnapshot.measurements)
     pngGuides = freezePngGuides(shown.pngGuides, guideSelection)
     selectedOverlays = {
       annotations: overlays?.annotations ?? [], measurements: overlays?.measurements ?? [],
       cornerInfo: exportPreference.includePngCornerInfo ? shown.cornerInfo : null
     }
   }
+  const stageKey = params.activeTab?.viewType === '3D' ? 'volume' : activeViewportKey
+  let expectedFrameId: string | undefined
+  if (exportFormat !== 'png') {
+    const shown = getPresentedFrameIdentity(viewId, stageKey)
+    if (!shown) throw new Error('export-frame-unavailable')
+    if (clientSnapshot) {
+      if (shown.mode !== 'numeric' || shown.frameId !== clientSnapshot.frameId || shown.dataVersion !== clientSnapshot.dataVersion) {
+        throw new Error('export-frame-unavailable')
+      }
+    } else {
+      if (shown.mode !== 'remote' || !shown.frameId) throw new Error('export-frame-unavailable')
+      expectedFrameId = shown.frameId
+    }
+    if ((exportFormat === 'dicom-sr' || exportFormat === 'dicom-gsps') &&
+        (!shown.supportsSourceGeometryExport || !params.activeTab ||
+         !supportsStructuredPane(exportFormat, params.activeTab, activeViewportKey, shown.mode === 'numeric'))) {
+      throw new Error('export-source-unverified')
+    }
+  }
   if (!clientSnapshot && exportFormat === 'png') {
-    const stageKey = params.activeTab?.viewType === '3D' ? 'volume' : activeViewportKey
     const shown = getPresentedExportFrame(viewId, stageKey, guideSelection)
     if (!shown?.exportFrameToken) throw new Error('export-frame-unavailable')
     exportFrameToken = shown.exportFrameToken
@@ -184,15 +236,19 @@ async function captureExportBytes(viewId: string, params: ViewExportParams, pngL
     ...(pngGuides && { pngGuides }),
     clientSnapshot,
     ...(exportFrameToken && { exportFrameToken }),
+    ...(expectedFrameId && { expectedFrameId }),
     overlayMode: exportFormat === 'dicom-sr' ? 'structured-report' : exportFormat === 'dicom-gsps' ? 'presentation-state' : 'burned-in',
     overlays: {
-      annotations: structuredNumeric ? [] : cloneAnnotations(selectedOverlays?.annotations ?? []),
+      annotations: structuredNumeric || exportFormat === 'dicom-sr' || (bitmap && !sendAnnotations) ? [] : cloneAnnotations(selectedOverlays?.annotations ?? []),
       cornerInfo: cloneCornerInfo(selectedOverlays?.cornerInfo ?? null),
       ...(cornerInfoFrameToken && { cornerInfoFrameToken }),
-      measurements: structuredNumeric ? [] : cloneMeasurements(selectedOverlays?.measurements ?? [], Boolean(clientSnapshot))
+      measurements: structuredNumeric || (bitmap && !sendMeasurements) ? [] : cloneMeasurements(selectedOverlays?.measurements ?? [], Boolean(clientSnapshot))
     },
     preserveSourceDicom: true
   } satisfies ViewExportRequest, { responseType: 'arraybuffer', ...(signal && { signal }) })
+  if (expectedFrameId && response.headers?.['x-dicomvision-export-frame-id'] !== expectedFrameId) {
+    throw new Error('export-frame-unconfirmed')
+  }
   if (pngGuides && String(response.headers?.['x-dicomvision-png-guides']) !== '1') {
     throw new Error('The server did not confirm PNG guides. Update the server or disable directions and scale for export.')
   }

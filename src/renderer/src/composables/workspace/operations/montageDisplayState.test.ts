@@ -81,6 +81,13 @@ describe('montageDisplayState', () => {
     expect(next.montageDisplayRevision).toBe(4)
   })
 
+  it('keeps separate PET limits in the montage status line on a narrow range', () => {
+    const window = { ww: 0.0001, wl: 0.75015 }
+    const next = commitMontageWindowInfo(createMontageTab({ petInfo: createPetInfo() }), window)
+    expect(next.currentWindowInfo).toEqual(window)
+    expect(next.windowLabel).toMatch(/ 0\.7501-0\.7502$/)
+  })
+
   it('commits PET pseudocolor to both montage fields without changing intensity', () => {
     const tab = createMontageTab({
       currentWindowInfo: { ww: 0.63, wl: 0.315 },

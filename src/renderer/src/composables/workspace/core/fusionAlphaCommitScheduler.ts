@@ -4,6 +4,7 @@ export interface FusionAlphaCommit {
 }
 
 export interface FusionAlphaCommitScheduler {
+  cancel: () => void
   flush: () => void
   schedule: (commit: FusionAlphaCommit) => void
 }
@@ -38,5 +39,10 @@ export function createFusionAlphaCommitScheduler(options: {
     timer = setTimeout(flush, options.debounceMs)
   }
 
-  return { flush, schedule }
+  function cancel(): void {
+    if (timer != null) clearTimeout(timer)
+    timer = null
+    pending = null
+  }
+  return { flush, schedule, cancel }
 }

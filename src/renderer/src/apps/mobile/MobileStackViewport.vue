@@ -27,9 +27,15 @@ import {
   createMobileViewportDragMoveQueue,
   getMobileGestureCenter,
   getMobileGestureDistance,
+  getMobilePinchCanvas,
+  mobilePinchDeltaY,
+  trackMobileContact,
+  type MobilePinchCanvas,
   type MobileTwoFingerGestureMode,
+  type MobileViewportDrag,
   type MobileViewportDragMove
 } from './mobileViewportGesture'
+import { provideDrawingHandoff } from '../../composables/workspace/slices/drawingHandoff'
 
 type PointerPoint = {
   x: number
@@ -39,7 +45,7 @@ type PointerPoint = {
 const props = withDefaults(defineProps<{
   activeOperation: string
   activeTab: ViewerTabItem | null
-  annotationPointerCancel?: (event: PointerEvent) => boolean
+  annotationPointerCancel?: (event?: PointerEvent) => boolean
   annotationPointerDown?: (event: PointerEvent, viewportKey: string) => boolean
   annotationPointerLeave?: (viewportKey: string) => void
   annotationPointerMove?: (event: PointerEvent) => boolean
@@ -76,7 +82,7 @@ const emit = defineEmits<{
   updateAnnotationColor: [payload: { viewportKey: string; annotationId: string; color: string }]
   updateAnnotationSize: [payload: { viewportKey: string; annotationId: string; size: AnnotationSize }]
   updateAnnotationText: [payload: { viewportKey: string; annotationId: string; text: string }]
-  viewportDrag: [payload: { deltaX: number; deltaY: number; opType: ViewOperationType; phase: 'start' | 'move' | 'end'; viewportKey: string }]
+  viewportDrag: [payload: MobileViewportDrag]
   viewportWheel: [payload: { viewportKey: string; deltaY: number; exact?: boolean }]
   workspaceReady: [payload: WorkspaceReadyPayload]
 }>()
@@ -85,6 +91,7 @@ const viewportHostRef = ref<HTMLElement | null>(null)
 const activeTabRef = computed(() => props.activeTab)
 const activeOperationRef = computed(() => props.activeOperation)
 const activePointers = new Map<number, PointerPoint>()
+const handoffDrawing = provideDrawingHandoff()
 const workspacePointerIds = new Set<number>()
 const emptyCornerInfo: CornerInfo = {
   topLeft: [],
@@ -106,6 +113,7 @@ let scrollAccumulator = 0
 let lastPinchDistance = 0
 let lastPinchCenter: PointerPoint | null = null
 let initialPinchDistance = 0
+let pinchCanvas: MobilePinchCanvas | null = null
 let initialPinchCenter: PointerPoint | null = null
 let pinchGestureMode: MobileTwoFingerGestureMode = 'pending'
 const pinchPointerMoveCounts = new Map<number, number>()
@@ -120,7 +128,8 @@ const dragMoveQueue = createMobileViewportDragMoveQueue<'single'>((move: MobileV
     deltaY: move.deltaY,
     opType: move.opType,
     phase: 'move',
-    viewportKey: move.viewportKey
+    viewportKey: move.viewportKey,
+    ...(move.opType === VIEW_OPERATION_TYPES.zoom && pinchCanvas)
   })
 })
 
@@ -283,6 +292,10 @@ function endDrag(): void {
       viewportKey: 'single'
     })
   }
+  clearDrag()
+}
+
+function clearDrag(): void {
   activeDragOperation = null
   lastPrimaryPoint = null
   scrollAccumulator = 0
@@ -291,14 +304,17 @@ function endDrag(): void {
 }
 
 function beginPinch(): void {
+  props.annotationPointerCancel?.()
   cleanupPointerInteractions()
   workspacePointerIds.clear()
+  handoffDrawing(activePointers)
   endDrag()
   isPinching = true
   lastPinchDistance = getPinchDistance()
   lastPinchCenter = getPinchCenter()
   initialPinchDistance = lastPinchDistance
   initialPinchCenter = lastPinchCenter
+  pinchCanvas = getMobilePinchCanvas(viewportHostRef.value, initialPinchCenter)
   pinchGestureMode = 'pending'
   pinchPointerMoveCounts.clear()
   totalPinchZoomDeltaY = 0
@@ -313,41 +329,49 @@ function endPinch(): void {
     emit('viewportDrag', {
       deltaX: 0,
       deltaY: totalPinchZoomDeltaY,
+      ...pinchCanvas,
       opType: VIEW_OPERATION_TYPES.zoom,
       phase: 'end',
       viewportKey: 'single'
     })
   }
+  clearPinch()
+}
+
+function clearPinch(): void {
   isPinching = false
   lastPinchDistance = 0
   lastPinchCenter = null
   initialPinchDistance = 0
   initialPinchCenter = null
+  pinchCanvas = null
   pinchGestureMode = 'pending'
   pinchPointerMoveCounts.clear()
   totalPinchZoomDeltaY = 0
 }
 
+function trackPendingTouch(event: PointerEvent): void {
+  event.preventDefault()
+  trackMobileContact(activePointers, event, getPoint(event), beginPinch)
+}
+
 function handlePointerDown(event: PointerEvent): void {
   event.preventDefault()
+  const point = getPoint(event)
+  if (trackMobileContact(activePointers, event, point, beginPinch)) return
+  emit('activeViewportChange', 'single')
   if (props.annotationPointerDown?.(event, 'single')) {
     return
   }
   if (event.currentTarget instanceof HTMLElement) {
     event.currentTarget.setPointerCapture?.(event.pointerId)
   }
-  emit('activeViewportChange', 'single')
-  activePointers.set(event.pointerId, getPoint(event))
-  if (activePointers.size >= 2) {
-    beginPinch()
-    return
-  }
   if (isWorkspacePointerOperation() && event.isPrimary && event.button === 0) {
     workspacePointerIds.add(event.pointerId)
     handleViewportPointerDown(event, 'single')
     return
   }
-  beginDrag(resolveDragOperation(), getPoint(event))
+  beginDrag(resolveDragOperation(), point)
 }
 
 function handleScrollDrag(deltaY: number): void {
@@ -365,15 +389,16 @@ function handleScrollDrag(deltaY: number): void {
 }
 
 function handlePointerMove(event: PointerEvent): void {
-  if (props.annotationPointerMove?.(event)) {
-    return
-  }
   const previousPoint = activePointers.get(event.pointerId)
   if (previousPoint) {
     activePointers.set(event.pointerId, getPoint(event))
   }
+  if (props.annotationPointerMove?.(event)) {
+    return
+  }
 
   if (activePointers.size >= 2) {
+    if (!activePointers.has(event.pointerId)) return
     event.preventDefault()
     if (!isPinching) {
       beginPinch()
@@ -390,6 +415,7 @@ function handlePointerMove(event: PointerEvent): void {
       if (pinchPointerMoveCounts.size < 2 && pointerMoveCount < 2) {
         return
       }
+      pinchPointerMoveCounts.clear()
       pinchGestureMode = classifyMobileTwoFingerGesture({
         initialCenter: initialPinchCenter,
         initialDistance: initialPinchDistance,
@@ -400,6 +426,7 @@ function handlePointerMove(event: PointerEvent): void {
         emit('viewportDrag', {
           deltaX: 0,
           deltaY: 0,
+          ...pinchCanvas,
           opType: VIEW_OPERATION_TYPES.zoom,
           phase: 'start',
           viewportKey: 'single'
@@ -407,7 +434,7 @@ function handlePointerMove(event: PointerEvent): void {
       }
     }
     if (pinchGestureMode === 'zoom') {
-      totalPinchZoomDeltaY = -(nextDistance - initialPinchDistance)
+      totalPinchZoomDeltaY = mobilePinchDeltaY(initialPinchDistance, nextDistance, pinchCanvas)
       emitViewportDragMove(0, totalPinchZoomDeltaY, VIEW_OPERATION_TYPES.zoom)
     } else if (pinchGestureMode === 'scroll' && lastPinchCenter) {
       handleScrollDrag(nextCenter.y - lastPinchCenter.y)
@@ -447,8 +474,10 @@ function handlePointerMove(event: PointerEvent): void {
 function handlePointerUp(event: PointerEvent): void {
   event.preventDefault()
   if (props.annotationPointerUp?.(event)) {
+    activePointers.delete(event.pointerId)
     return
   }
+  if (!activePointers.has(event.pointerId) && !workspacePointerIds.has(event.pointerId)) return
   activePointers.delete(event.pointerId)
   if (workspacePointerIds.delete(event.pointerId)) {
     handleViewportPointerUp(event)
@@ -473,13 +502,15 @@ function handlePointerUp(event: PointerEvent): void {
 function handlePointerCancel(event: PointerEvent): void {
   event.preventDefault()
   if (props.annotationPointerCancel?.(event)) {
+    activePointers.delete(event.pointerId)
     return
   }
+  if (!activePointers.has(event.pointerId) && !workspacePointerIds.has(event.pointerId)) return
+  activePointers.delete(event.pointerId)
   if (workspacePointerIds.delete(event.pointerId)) {
     handleViewportPointerCancel(event)
     return
   }
-  activePointers.delete(event.pointerId)
   if (activePointers.size === 0) {
     endPinch()
     endDrag()
@@ -495,20 +526,27 @@ onMounted(() => {
   void nextTick(emitWorkspaceReady)
 })
 
-onBeforeUnmount(() => {
+function discardGestures(): void {
+  if (activePointers.size) props.annotationPointerCancel?.()
   activePointers.clear()
   workspacePointerIds.clear()
-  totalDragDeltaX = 0
-  totalDragDeltaY = 0
-  initialPinchDistance = 0
-  initialPinchCenter = null
-  pinchGestureMode = 'pending'
-  totalPinchZoomDeltaY = 0
   cancelPendingDragMoves()
-  endPinch()
-  endDrag()
+  clearPinch()
+  clearDrag()
   cleanupPointerInteractions()
-})
+}
+
+onBeforeUnmount(discardGestures)
+
+watch(
+  [
+    () => stackTab.value?.key,
+    () => stackTab.value?.seriesId,
+    () => stackTab.value?.viewId
+  ],
+  discardGestures,
+  { flush: 'sync' }
+)
 
 watch(
   () => stackTab.value?.key,
@@ -580,6 +618,7 @@ watch(
       @select-mtf="emit('selectMtf', $event)"
       @wheel-viewport="emit('viewportWheel', $event)"
       @pointer-down="handlePointerDown"
+      @pending-touch="trackPendingTouch"
       @pointer-move="handlePointerMove"
       @pointer-up="handlePointerUp"
       @pointer-cancel="handlePointerCancel"

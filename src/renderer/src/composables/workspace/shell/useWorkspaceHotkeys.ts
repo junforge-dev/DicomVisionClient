@@ -3,6 +3,7 @@ import type { ViewerTabItem } from '../../../types/viewer'
 import type { ViewerExportFormat } from '../export/viewExport'
 import type { AirPlacementControls } from '../../qa/airPlacement'
 import type { OrganMasks } from '../../segmentation/useOrganMasks'
+import { isFourDReadoutLocked } from '../views/fourDPhaseState'
 import {
   resolveComparePaneKey,
   resolveMprViewportKey
@@ -155,6 +156,12 @@ export function useWorkspaceHotkeys(options: WorkspaceHotkeyOptions) {
       return
     }
 
+    const closingTab = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'w'
+    if (isFourDReadoutLocked(options.activeTab.value) && !closingTab && event.key !== 'Escape' && event.key !== 'Tab') {
+      if (event.key === 'F9' || event.key === 'F10') event.preventDefault()
+      return
+    }
+
     const preferMtf = isMtfOperation(options.activeOperation.value)
     const preferAnnotation = options.activeOperation.value.startsWith('stack:annotate')
 
@@ -221,7 +228,7 @@ export function useWorkspaceHotkeys(options: WorkspaceHotkeyOptions) {
       return
     }
 
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'w') {
+    if (closingTab) {
       event.preventDefault()
       options.closeActiveTab()
       return

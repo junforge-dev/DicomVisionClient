@@ -9,6 +9,140 @@ function imageResponse(): Response {
 }
 
 describe('createMontageTileLoader', () => {
+  it('does not drain another workspace queue on a late canceled batch', async () => {
+    const pending = new Map<string, (response: Response) => void>()
+    const loader = createMontageTileLoader({
+      fetch: vi.fn(url => new Promise<Response>(resolve => pending.set(String(url), resolve))),
+      onStateChange: vi.fn(),
+      maxConcurrent: 1,
+      createObjectUrl: () => 'blob:test',
+      revokeObjectUrl: vi.fn()
+    })
+    try {
+      loader.sync([{ index: 0, url: 'old' }])
+      loader.clear()
+      loader.sync([{ index: 0, url: 'first' }])
+      loader.sync([{ index: 0, url: 'next' }])
+      pending.get('old')!(imageResponse())
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect([...pending.keys()]).toEqual(['old', 'first'])
+      pending.get('first')!(imageResponse())
+      await vi.waitFor(() => expect(pending.has('next')).toBe(true))
+      pending.get('next')!(imageResponse())
+    } finally { loader.dispose() }
+  })
+
+  it('checks a new version at the same URL even if the previous tile was cached', async () => {
+    const first = 'volume::' + 'a'.repeat(64)
+    const second = 'volume::' + 'b'.repeat(64)
+    const notify = vi.fn()
+    const fetch = vi.fn(async () => {
+      const response = imageResponse()
+      response.headers.set('X-DicomVision-Data-Version', first)
+      response.headers.set('X-DicomVision-Slice-Index', '0')
+      return response
+    })
+    const loader = createMontageTileLoader({
+      fetch,
+      onStateChange: notify,
+      createObjectUrl: () => 'blob:first',
+      revokeObjectUrl: vi.fn()
+    })
+    try {
+      loader.sync([{ index: 0, url: 'same', dataVersion: first }])
+      await vi.waitFor(() => expect(notify.mock.calls.at(-1)?.[1]?.status).toBe('ready'))
+      expect(loader.sync([{ index: 0, url: 'same', dataVersion: second }])).toBe(true)
+      await vi.waitFor(() => expect(notify.mock.calls.at(-1)?.[1]).toMatchObject({ status: 'error', httpStatus: 409 }))
+      expect(notify.mock.calls.at(-1)?.[1]?.imageSrc).toBeUndefined()
+      expect(fetch).toHaveBeenCalledTimes(2)
+    } finally { loader.dispose() }
+  })
+
+  it.each(['pending', 'settled'])('leaves a rejected tile available for Retry after a %s duplicate sync', async (when) => {
+    const dataVersion = 'volume::' + 'c'.repeat(64)
+    const request = { index: 2, url: 'same', dataVersion, renderIntent: 'final' as const }
+    const notify = vi.fn()
+    let attempts = 0
+    const fetch = vi.fn(async () => {
+      const response = imageResponse()
+      response.headers.set('X-DicomVision-Data-Version', dataVersion)
+      response.headers.set('X-DicomVision-Slice-Index', ++attempts === 1 ? '1' : '2')
+      return response
+    })
+    const loader = createMontageTileLoader({
+      fetch,
+      onStateChange: notify,
+      createObjectUrl: () => 'blob:verified',
+      revokeObjectUrl: vi.fn()
+    })
+    try {
+      loader.sync([request])
+      if (when === 'pending') loader.sync([{ ...request }])
+      await vi.waitFor(() => expect(notify.mock.calls.some(([, state]) => state?.httpStatus === 409)).toBe(true))
+      if (when === 'settled') expect(loader.sync([{ ...request }])).toBe(false)
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(notify.mock.calls.at(-1)?.[1]).toMatchObject({ status: 'error', httpStatus: 409 })
+      loader.retryBatch([{ ...request }])
+      await vi.waitFor(() => expect(notify.mock.calls.at(-1)?.[1]).toMatchObject({ status: 'ready', imageSrc: 'blob:verified' }))
+      expect(fetch).toHaveBeenCalledTimes(2)
+    } finally { loader.dispose() }
+  })
+
+  it('only holds an identical visible failure, allowing changed requests and a fresh selection', async () => {
+    const request = { index: 0, url: 'tile', displayRevision: 1, renderIntent: 'final' as const }
+    const fetch = vi.fn(async () => new Response(null, { status: 409 }))
+    const notify = vi.fn()
+    const loader = createMontageTileLoader({ fetch, onStateChange: notify })
+    try {
+      const changed = [
+        request,
+        { ...request, displayRevision: 2 },
+        { ...request, displayRevision: 2, headers: { 'X-Workspace': 'next' } },
+        { ...request, displayRevision: 2, headers: { 'X-Workspace': 'next' }, dataVersion: 'volume::' + 'd'.repeat(64) }
+      ]
+      for (const item of changed) {
+        expect(loader.sync([item])).toBe(true)
+        await vi.waitFor(() => expect(notify.mock.calls.at(-1)?.[1]?.status).toBe('error'))
+        expect(loader.sync([{ ...item }])).toBe(false)
+      }
+      const last = changed.at(-1)!
+      expect(loader.sync([last, { ...last, index: 1 }])).toBe(true)
+      await vi.waitFor(() => expect(notify.mock.calls.at(-1)?.[1]?.status).toBe('error'))
+      loader.sync([])
+      expect(loader.sync([last, { ...last, index: 1 }])).toBe(true)
+      await vi.waitFor(() => expect(notify.mock.calls.at(-1)?.[1]?.status).toBe('error'))
+      loader.clear()
+      expect(loader.sync([last, { ...last, index: 1 }])).toBe(true)
+    } finally { loader.dispose() }
+  })
+
+  it('continues to refresh a retained image after a transient display error', async () => {
+    const before = { index: 0, url: 'tile?ww=400', renderIntent: 'final' as const }
+    const after = { ...before, url: 'tile?ww=800' }
+    const fetch = vi.fn(async () => imageResponse())
+      .mockResolvedValueOnce(imageResponse())
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    const notify = vi.fn()
+    const loader = createMontageTileLoader({
+      fetch,
+      onStateChange: notify,
+      createObjectUrl: () => 'blob:retained',
+      revokeObjectUrl: vi.fn()
+    })
+    try {
+      loader.sync([before])
+      await vi.waitFor(() => expect(notify.mock.calls.at(-1)?.[1]?.status).toBe('ready'))
+      loader.sync([after])
+      await vi.waitFor(() => expect(notify.mock.calls.at(-1)?.[1]).toMatchObject({
+        status: 'error', httpStatus: 503, imageSrc: 'blob:retained'
+      }))
+      expect(loader.sync([after])).toBe(true)
+      await vi.waitFor(() => expect(notify.mock.calls.at(-1)?.[1]).toMatchObject({
+        status: 'ready', renderIntent: 'final', requestUrl: after.url
+      }))
+    } finally { loader.dispose() }
+  })
+
   it('limits concurrent requests and drains the visible queue', async () => {
     const pending: Array<() => void> = []
     let active = 0

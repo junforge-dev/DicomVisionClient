@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { expect, test, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
@@ -14,21 +15,22 @@ async function showSlice(page: Page, index: number) {
   await expect(page.getByTestId('seg-canvas')).toHaveAttribute('data-slice-index', String(index))
 }
 
-async function clickVoxel(page: Page, row: number, column: number) {
+async function clickVoxel(page: Page, row: number, column: number, rows = 32, columns = 32) {
   const canvas = page.getByTestId('seg-canvas')
   const box = await canvas.boundingBox()
   if (!box) throw new Error('The SEG canvas is not visible')
-  await canvas.click({ position: { x: (column + 0.5) * box.width / 32, y: (row + 0.5) * box.height / 32 } })
+  await canvas.click({ position: { x: (column + 0.5) * box.width / columns, y: (row + 0.5) * box.height / rows } })
 }
 
-async function openEditor(page: Page, prepare?: () => Promise<void>) {
+async function openEditor(page: Page, prepare?: () => Promise<void>, folder = fixture) {
   await page.goto('/')
   await page.getByRole('button', { name: /简体中文/ }).click()
   await prepare?.()
   await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
   const pick = page.waitForEvent('filechooser')
   await page.getByRole('button', { name: /上传文件夹/ }).click()
-  await (await pick).setFiles(fixture)
+  await (await pick).setFiles(folder)
+  await confirmWebUpload(page)
   const card = page.locator('.series-list-card').filter({ has: page.locator('.series-modality-chip', { hasText: /^SEG$/ }) })
   await card.locator('button').first().dblclick()
   await expect(page.getByTestId('seg-canvas')).toHaveAttribute('data-slice-index', /\d+/)
@@ -104,3 +106,29 @@ test('pending DICOM SEG export keeps the directory selected at the click', async
   })
   expect(saved).toEqual({ signature: 'DICM', inLater: 'NotFoundError' })
 })
+
+
+const desktop = process.env.DICOM_VISION_E2E_VOXPLANE_ROOT
+if (desktop) {
+  test('VoxPlane oblique CT and SEG retain patient space and exactly three edits on reimport', async ({ page, isMobile }, info) => {
+    test.skip(isMobile, 'The SEG editor opens from the desktop workspace.')
+    const python = resolve(desktop, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python')
+    const helper = fileURLToPath(new URL('./support/voxplaneSeg.py', import.meta.url))
+    const input = info.outputPath('voxplane-source')
+    const invoke = (...args: string[]) => execFileSync(python, ['-IB', helper, desktop, input, ...args], { encoding: 'utf8' })
+    invoke()
+    await openEditor(page, undefined, input)
+    await showSlice(page, 0)
+    await page.getByTestId('seg-diameter').selectOption('1')
+    await page.getByTestId('seg-brush').click()
+    for (const column of [1, 2, 3]) await clickVoxel(page, 0, column, 9, 11)
+    await page.getByTestId('seg-undo').click()
+    await expect(page.getByTestId('seg-redo')).toBeEnabled()
+    await page.getByTestId('seg-redo').click()
+    const download = page.waitForEvent('download')
+    await page.getByTestId('seg-export').click()
+    const output = info.outputPath('modified.dcm')
+    await (await download).saveAs(output)
+    expect(invoke(output)).toContain('Verified 396 HU values and 396 mask voxels')
+  })
+}

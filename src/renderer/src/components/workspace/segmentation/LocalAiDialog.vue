@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { protectBackendWork } from '../../../composables/workspace/core/backendRestart'
 import { computed, inject, onBeforeUnmount, ref, toRef, watch } from 'vue'
 import AppIcon from '../../AppIcon.vue'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
@@ -161,6 +162,7 @@ const organs = computed(() => (capabilities.value?.organs ?? ['liver', 'spleen',
   .filter(o => `${o} ${organLabel(o)}`.toLowerCase().includes(search.value.trim().toLowerCase())))
 const terminal = computed(() => !!job.value && ['applied', 'cancelled', 'discarded', 'failed'].includes(job.value.state))
 const taskLocked = computed(() => batchLocked.value || working.value || handingOff.value || startUncertain.value || (!!job.value && !terminal.value))
+protectBackendWork(() => Boolean(taskLocked.value || workerActive.value || preparing.value))
 const status = computed(() => {
   if (job.value?.state === 'applied') return stageLabel('applied', zh.value)
   if (emptyRenalResult.value && job.value?.state === 'ready' && reason.value === 'pending-result') return zh.value ? '任务已完成' : 'Run complete'

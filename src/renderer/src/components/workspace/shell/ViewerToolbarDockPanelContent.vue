@@ -1,6 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { FUSION_READING } from '../../../composables/workspace/views/fusionReading'
+import { formatPetWindowNumber, parseWindowPresetValue, readWindowNumber } from '../../../utils/windowValue'
 import AppIcon from '../../AppIcon.vue'
+import { PET_MINIMUM_SPAN, petRangePresentation, validPetInterval } from '../../../composables/workspace/operations/petIntensityRange'
+import { selectedPetPaneViewId } from '../../../composables/workspace/views/viewerViewportTargets'
+import PetIntensityRange from './PetIntensityRange.vue'
 import DockInfoPopover from './DockInfoPopover.vue'
 import LayoutMenuPanel from './LayoutMenuPanel.vue'
 import MprLayoutMenuPanel from './MprLayoutMenuPanel.vue'
@@ -40,11 +45,13 @@ import {
   type StackToolOptionSelectBehavior
 } from './toolbarTypes'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
+import { windowTarget } from '../../../composables/workspace/views/windowSelection'
 import { useUiPreferences, type DrawingScopePreference } from '../../../composables/ui/useUiPreferences'
 import { resolveDrawingScopeToolKey } from './drawingScopeSupport'
 
 const props = defineProps<{
   activeTab: ViewerTabItem
+  activeViewportKey?: string
   isPlaybackPaused: boolean
   isPlaying: boolean
   menuIconSize: number
@@ -64,12 +71,20 @@ const { locale, toolbarCopy: copy } = useUiLocale()
 const { drawingScopePreference, setDrawingScopePreference } = useUiPreferences()
 const customWindowWidth = ref('')
 const customWindowLevel = ref('')
+const customWindowEdited = ref(false)
+// WW/WL can be identical on two different images. Keep drafts only for
+// the same pane and the same continuous source calibration.
 watch(
-  [() => props.activeTab.key, () => props.stackToolSelections.window],
+  [
+    () => props.activeTab.key, () => props.stackToolSelections.window,
+    () => props.activeViewportKey, () => props.activeTab.fourDPhaseIndex,
+    () => windowTarget(props.activeTab, props.activeViewportKey ?? '').initial
+  ],
   ([, value]) => {
-    const [width, level] = String(value ?? '').split('|').map(Number.parseFloat)
-    customWindowWidth.value = Number.isFinite(width) && width > 0 ? String(width) : ''
-    customWindowLevel.value = Number.isFinite(level) ? String(level) : ''
+    const window = parseWindowPresetValue(value)
+    customWindowEdited.value = false
+    customWindowWidth.value = window ? String(window.ww) : ''
+    customWindowLevel.value = window ? String(window.wl) : ''
   },
   { immediate: true }
 )
@@ -95,7 +110,6 @@ let petRangeEmitTimer: ReturnType<typeof window.setTimeout> | null = null
 let pendingPetWindowMax: number | null = null
 let optimisticPetWindowMax: number | null = null
 let optimisticPetWindowMaxUntil = 0
-let optimisticPetWindowSignature = ''
 let petCurrentUpperInputTimer: ReturnType<typeof window.setTimeout> | null = null
 const isZh = computed(() => locale.value === 'zh-CN')
 const customWindowCopy = computed(() => ({
@@ -166,6 +180,9 @@ const petDisplayCopy = computed(() => ({
   warnings: isZh.value ? '定量提示' : 'Quantification Notes'
 }))
 
+const fusionReadings = inject(FUSION_READING, null)
+const fusionReconnecting = computed(() => !!fusionReadings?.recovering(
+  props.activeTab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY]))
 const isFusionRegistrationActive = computed(() =>
   props.activeTab.viewType === 'PETCTFusion' && props.activeTab.fusionManualRegistration === true
 )
@@ -289,13 +306,14 @@ function clampZoomSliderValue(value: number): number {
   if (!control || !Number.isFinite(value)) {
     return fallbackValue
   }
+  if (value <= control.min) return control.min
+  if (value >= control.max) return control.max
   const stepped = Math.round(value / control.step) * control.step
   return Math.max(control.min, Math.min(control.max, Number(stepped.toFixed(3))))
 }
 
 function formatZoomSliderValue(value: number): string {
-  const rounded = Number(value.toFixed(value < 1 ? 2 : 1))
-  return Number.isInteger(rounded) ? `${rounded}x` : `${rounded}x`
+  return `${Number(value.toFixed(value < .01 ? 4 : 2))}x`
 }
 
 function emitZoomSliderValue(value: number): void {
@@ -353,16 +371,11 @@ function selectZoomSliderTick(value: number): void {
 }
 
 function isZoomSliderTickActive(value: number): boolean {
-  return Math.abs(zoomSliderValue.value - value) < 0.025
+  return Math.abs(zoomSliderValue.value - value) < (activeZoomRangeControl.value?.step ?? 0.01) / 2
 }
 
-function parseCustomWindowValue(value: string | number | null | undefined): number | null {
-  const parsed = Number.parseFloat(String(value ?? '').trim())
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-const customWindowWidthValue = computed(() => parseCustomWindowValue(customWindowWidth.value))
-const customWindowLevelValue = computed(() => parseCustomWindowValue(customWindowLevel.value))
+const customWindowWidthValue = computed(() => readWindowNumber(customWindowWidth.value))
+const customWindowLevelValue = computed(() => readWindowNumber(customWindowLevel.value))
 const canApplyCustomWindow = computed(() => {
   const width = customWindowWidthValue.value
   return width !== null && width > 0 && customWindowLevelValue.value !== null
@@ -374,6 +387,9 @@ function applyCustomWindow(): void {
   if (width === null || level === null || width <= 0) {
     return
   }
+  // Submitting untouched fields must not discard a source LUT.
+  if (!customWindowEdited.value) return
+  customWindowEdited.value = false
   emit('select', `${width}|${level}`)
 }
 
@@ -411,6 +427,34 @@ const petControlWindowEventPrefix = computed(() =>
 const petUnitEventPrefix = computed(() => (isStandalonePetDisplay.value ? 'petUnit' : 'fusionPetUnit'))
 const petResetEventValue = computed(() => (isStandalonePetDisplay.value ? 'petDisplay:reset' : 'fusionPetDisplay:reset'))
 const selectedPetUnit = computed(() => petDisplayInfo.value?.petUnit ?? 'source')
+const waitingForPetUnit = computed(() => Boolean(props.activeTab.pendingFusionPetUnit || props.activeTab.pendingMprPetUnit))
+const checkedPetRange = computed(() =>
+  (props.activeTab.viewType === 'PET' || props.activeTab.viewType === 'MPR') &&
+  petDisplayInfo.value?.supportsPetWindowCheck === true)
+const petRangeState = computed(() => checkedPetRange.value ? petRangePresentation(props.activeTab) : 'ready')
+const petPane = computed(() => {
+  if (props.activeTab.viewType !== 'Layout' && props.activeTab.viewType !== 'CompareStack') return null
+  const key = props.activeViewportKey ?? ''
+  return { key, viewId: selectedPetPaneViewId(props.activeTab, key) }
+})
+const petRangeUnavailable = computed(() =>
+  waitingForPetUnit.value || petRangeState.value !== 'ready' || (petPane.value !== null && !petPane.value.viewId))
+const petLowerBound = computed(() => checkedPetRange.value ? Number(petDisplayInfo.value?.petWindowMin ?? 0) : 0)
+const petSliderStep = computed(() =>
+  Math.min(0.01, Math.max(PET_MINIMUM_SPAN, (petRangeUpperLimit.value - petLowerBound.value) / 1000)))
+const petSliderStart = computed(() => {
+  const first = Math.min(petRangeUpperLimit.value, petLowerBound.value + petSliderStep.value)
+  // A typed limit can be smaller than the first regular tick. Keep it
+  // representable without allowing Home or a drag to collapse the interval.
+  return !checkedPetRange.value && validPetInterval(petLowerBound.value, petDraftWindowMax.value)
+    ? Math.min(first, petDraftWindowMax.value)
+    : first
+})
+const petWindowSource = computed(() => JSON.stringify([
+  props.activeTab.key, props.activeTab.viewType, props.activeTab.seriesId, petPane.value,
+  petDisplayInfo.value?.seriesId, selectedPetUnit.value, waitingForPetUnit.value,
+  props.activeTab.viewId, props.activeTab.viewportViewIds, props.activeTab.petFrameVersion, checkedPetRange.value
+]))
 const petRangeMaxOptions = computed(() =>
   buildPetRangeUpperLimitOptions(
     Number(petDisplayInfo.value?.autoWindowMax ?? resolvePetWindowMax()),
@@ -522,7 +566,7 @@ const fusionAlphaPercent = computed(() =>
   Math.round((1 - Math.max(0, Math.min(1, Number(props.activeTab.fusionInfo?.alpha ?? 0.52)))) * 100)
 )
 const petQuantificationWarnings = computed(() => petDisplayInfo.value?.warnings ?? [])
-const petWindowMaxLabel = computed(() => petDraftWindowMax.value.toFixed(petDraftWindowMax.value < 10 ? 2 : 0))
+const petWindowMaxLabel = computed(() => formatPetWindowNumber(petDraftWindowMax.value))
 
 function isLikelyCtWindowLeakedIntoPetRange(minValue: number, maxValue: number): boolean {
   const unit = String(petDisplayInfo.value?.petUnit ?? petDisplayInfo.value?.petUnitLabel ?? '').toLowerCase()
@@ -533,6 +577,7 @@ function isLikelyCtWindowLeakedIntoPetRange(minValue: number, maxValue: number):
 function resolvePetWindowMax(): number {
   const minValue = Number(petDisplayInfo.value?.petWindowMin ?? DEFAULT_FUSION_PET_WINDOW_MIN)
   const maxValue = Number(petDisplayInfo.value?.petWindowMax ?? DEFAULT_FUSION_PET_WINDOW_MAX)
+  if (checkedPetRange.value && Number.isFinite(maxValue)) return maxValue
   if (Number.isFinite(minValue) && Number.isFinite(maxValue) && isLikelyCtWindowLeakedIntoPetRange(minValue, maxValue)) {
     return DEFAULT_FUSION_PET_WINDOW_MAX
   }
@@ -540,22 +585,27 @@ function resolvePetWindowMax(): number {
 }
 
 function setPetDraftWindowMax(value: number): void {
-  const upperLimit = Math.max(1, petRangeUpperLimit.value)
-  petDraftWindowMax.value = Math.max(DEFAULT_FUSION_PET_WINDOW_MIN, Math.min(value, upperLimit))
+  petDraftWindowMax.value = Math.max(petSliderStart.value, Math.min(value, petRangeUpperLimit.value))
 }
 
 function markOptimisticPetWindowMax(value: number): void {
+  if (checkedPetRange.value) return
   optimisticPetWindowMax = Math.max(DEFAULT_FUSION_PET_WINDOW_MIN, value)
   optimisticPetWindowMaxUntil = Date.now() + PET_RANGE_OPTIMISTIC_TTL_MS
-  optimisticPetWindowSignature = `${props.activeTab.key}:${selectedPetUnit.value}:${petWindowEventPrefix.value}`
+}
+
+function commitPetInterval(value: string) {
+  clearPendingPetRangeEmit()
+  pendingPetWindowMax = null
+  if (!petRangeUnavailable.value) emit('select', value)
 }
 
 function emitPetWindowMax(value: number): void {
   clearPendingPetRangeEmit()
   pendingPetWindowMax = null
-  setPetDraftWindowMax(value)
+  petDraftWindowMax.value = value
   markOptimisticPetWindowMax(petDraftWindowMax.value)
-  emit('select', `${petWindowEventPrefix.value}:${DEFAULT_FUSION_PET_WINDOW_MIN}:${petDraftWindowMax.value}`)
+  emit('select', `${petWindowEventPrefix.value}:${petLowerBound.value}:${petDraftWindowMax.value}`)
 }
 
 function isPetRangeOptionActive(option: number): boolean {
@@ -579,7 +629,11 @@ function flushPendingPetWindowMax(): void {
 }
 
 function queuePetWindowMax(value: number): void {
+  clearPetCurrentUpperInputTimer()
+  hasPetCurrentUpperUserText.value = false
+  isEditingPetCurrentUpper.value = false
   setPetDraftWindowMax(value)
+  petCurrentUpperInput.value = petWindowMaxLabel.value
   markOptimisticPetWindowMax(petDraftWindowMax.value)
   pendingPetWindowMax = petDraftWindowMax.value
   if (petRangeEmitTimer !== null) {
@@ -592,10 +646,6 @@ function queuePetWindowMax(value: number): void {
       pendingPetWindowMax = null
     }
   }, PET_RANGE_EMIT_DEBOUNCE_MS)
-}
-
-function formatPetRangeUpperLimit(value: number): string {
-  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(2)))
 }
 
 function handlePetRangeInput(event: Event): void {
@@ -613,16 +663,23 @@ function clearPetCurrentUpperInputTimer(): void {
   }
 }
 
+function readPetCurrentUpper(): number | null {
+  const value = readWindowNumber(petCurrentUpperInput.value)
+  return value !== null && value <= petRangeUpperLimit.value && validPetInterval(petLowerBound.value, value)
+    ? value
+    : null
+}
+
 function commitPetCurrentUpperInput(): void {
   clearPetCurrentUpperInputTimer()
-  const value = Number.parseFloat(petCurrentUpperInput.value.trim())
-  if (!Number.isFinite(value)) {
-    return
-  }
-  emitPetWindowMax(value)
+  if (waitingForPetUnit.value || !hasPetCurrentUpperUserText.value) return
+  const value = readPetCurrentUpper()
+  if (value !== null) emitPetWindowMax(value)
 }
 
 function handlePetCurrentUpperInput(event: Event): void {
+  clearPendingPetRangeEmit()
+  pendingPetWindowMax = null
   petCurrentUpperInput.value = (event.target as HTMLInputElement | null)?.value ?? ''
   hasPetCurrentUpperUserText.value = true
   clearPetCurrentUpperInputTimer()
@@ -637,14 +694,20 @@ function beginPetCurrentUpperEdit(): void {
 }
 
 function finishPetCurrentUpperEdit(): void {
-  commitPetCurrentUpperInput()
+  if (petCurrentUpperInputTimer !== null) commitPetCurrentUpperInput()
+  if (hasPetCurrentUpperUserText.value && readPetCurrentUpper() === null) {
+    optimisticPetWindowMax = null
+    petDraftWindowMax.value = resolvePetWindowMax()
+    petCurrentUpperInput.value = petWindowMaxLabel.value
+  }
   isEditingPetCurrentUpper.value = false
+  hasPetCurrentUpperUserText.value = false
 }
 
 function setPetRangeUpperLimit(value: string | number): void {
   const nextValue = normalizePetRangeUpperLimit(value)
   petRangeUpperLimit.value = nextValue
-  petRangeUpperLimitInput.value = formatPetRangeUpperLimit(nextValue)
+  petRangeUpperLimitInput.value = String(nextValue)
   emit('select', `${petControlWindowEventPrefix.value}:${nextValue}`)
 }
 
@@ -653,6 +716,7 @@ function handlePetRangeUpperLimitInput(event: Event): void {
 }
 
 function commitPetRangeUpperLimitInput(): void {
+  if (readWindowNumber(petRangeUpperLimitInput.value) === petRangeUpperLimit.value) return
   setPetRangeUpperLimit(petRangeUpperLimitInput.value)
 }
 
@@ -862,46 +926,38 @@ function getFooterActionTestId(option: StackToolOption): string {
 
 watch(
   () => [
-    props.activeTab.key,
-    props.activeTab.viewType,
+    petWindowSource.value,
     petDisplayInfo.value?.petWindowMin,
     petDisplayInfo.value?.petWindowMax,
     petDisplayInfo.value?.autoWindowMax,
-    petDisplayInfo.value?.controlWindowMax,
-    selectedPetUnit.value
+    petDisplayInfo.value?.controlWindowMax
   ] as const,
-  (_current, previous) => {
-    const unitChanged = previous != null && previous[6] !== selectedPetUnit.value
-    const nextMax = resolvePetWindowMax()
-    const currentSignature = `${props.activeTab.key}:${selectedPetUnit.value}:${petWindowEventPrefix.value}`
-    if (unitChanged || (optimisticPetWindowSignature && optimisticPetWindowSignature !== currentSignature)) {
+  ([source], previous) => {
+    if (source !== previous?.[0]) {
+      clearPendingPetRangeEmit()
+      clearPetCurrentUpperInputTimer()
+      pendingPetWindowMax = null
+      isEditingPetCurrentUpper.value = false
+      hasPetCurrentUpperUserText.value = false
       optimisticPetWindowMax = null
-      optimisticPetWindowSignature = ''
     }
+    const nextMax = resolvePetWindowMax()
     if (optimisticPetWindowMax !== null) {
       if (Math.abs(nextMax - optimisticPetWindowMax) < 0.05) {
         optimisticPetWindowMax = null
-        optimisticPetWindowSignature = ''
       } else if (Date.now() < optimisticPetWindowMaxUntil) {
         return
       } else {
         optimisticPetWindowMax = null
-        optimisticPetWindowSignature = ''
       }
     }
-    petRangeUpperLimit.value = resolvePetRangeUpperLimit(
-      Number(petDisplayInfo.value?.controlWindowMax ?? nextMax),
-      petDisplayInfo.value?.autoWindowMax,
-      selectedPetUnit.value
-    )
-    petRangeUpperLimitInput.value = formatPetRangeUpperLimit(petRangeUpperLimit.value)
+    const control = petDisplayInfo.value?.controlWindowMax
+    petRangeUpperLimit.value = control != null && control >= PET_MINIMUM_SPAN && control <= MAX_PET_RANGE_UPPER_LIMIT
+      ? control
+      : resolvePetRangeUpperLimit(nextMax, petDisplayInfo.value?.autoWindowMax, selectedPetUnit.value)
+    petRangeUpperLimitInput.value = String(petRangeUpperLimit.value)
     petDraftWindowMax.value = nextMax
-    if (unitChanged) {
-      clearPetCurrentUpperInputTimer()
-      isEditingPetCurrentUpper.value = false
-      hasPetCurrentUpperUserText.value = false
-      petCurrentUpperInput.value = petWindowMaxLabel.value
-    } else if (!isEditingPetCurrentUpper.value && !hasPetCurrentUpperUserText.value) {
+    if (!isEditingPetCurrentUpper.value && !hasPetCurrentUpperUserText.value) {
       petCurrentUpperInput.value = petWindowMaxLabel.value
     }
   },
@@ -915,7 +971,6 @@ watch(
     pendingZoomSliderValue = null
     pendingPetWindowMax = null
     optimisticPetWindowMax = null
-    optimisticPetWindowSignature = ''
     if (zoomSliderTimer !== null) {
       window.clearTimeout(zoomSliderTimer)
       zoomSliderTimer = null
@@ -950,12 +1005,13 @@ onBeforeUnmount(() => {
           <div>
             <div class="viewer-toolbar-dock-panel-content__section-label">{{ fusionRegistrationCopy.statusLabel }}</div>
             <div class="viewer-toolbar-dock-panel-content__registration-state">
-              {{ isFusionRegistrationActive ? fusionRegistrationCopy.active : fusionRegistrationCopy.inactive }}
+              {{ fusionReconnecting ? (isZh ? '等待融合图像刷新' : 'Waiting for fusion images')
+                : isFusionRegistrationActive ? fusionRegistrationCopy.active : fusionRegistrationCopy.inactive }}
             </div>
           </div>
           <span
             class="viewer-toolbar-dock-panel-content__registration-dot"
-            :class="{ 'viewer-toolbar-dock-panel-content__registration-dot--active': isFusionRegistrationActive }"
+            :class="{ 'viewer-toolbar-dock-panel-content__registration-dot--active': isFusionRegistrationActive && !fusionReconnecting }"
             aria-hidden="true"
           ></span>
         </section>
@@ -964,6 +1020,7 @@ onBeforeUnmount(() => {
           type="button"
           class="viewer-toolbar-dock-panel-content__primary-action"
           data-testid="fusion-registration-dock-toggle"
+          :disabled="fusionReconnecting"
           @click="emit('select', 'fusionRegistration:toggle')"
         >
           <AppIcon name="crosshair" :size="20" />
@@ -978,6 +1035,7 @@ onBeforeUnmount(() => {
             type="button"
             class="viewer-toolbar-dock-panel-content__option"
             :data-testid="`fusion-registration-dock-action-${option.value.replace('fusionRegistration:', '')}`"
+            :disabled="fusionReconnecting"
             @click="emit('select', option.value)"
           >
             <span class="viewer-toolbar-dock-panel-content__option-icon">
@@ -1063,18 +1121,22 @@ onBeforeUnmount(() => {
             />
           </section>
 
-          <section v-if="showsPetIntensity" class="viewer-toolbar-dock-panel-content__pet-section">
-            <div class="viewer-toolbar-dock-panel-content__pet-section-header">
+          <section v-if="showsPetIntensity" :key="petWindowSource" class="viewer-toolbar-dock-panel-content__pet-section"
+            :aria-busy="petRangeUnavailable">
+            <PetIntensityRange v-if="checkedPetRange && petDisplayInfo" :info="petDisplayInfo" :owner="petWindowSource"
+              :zh="isZh" :busy="waitingForPetUnit" :presentation="petRangeState" @select="commitPetInterval" />
+            <div v-else class="viewer-toolbar-dock-panel-content__pet-section-header">
               <label class="viewer-toolbar-dock-panel-content__pet-current-upper">
                 <span class="viewer-toolbar-dock-panel-content__section-label">{{ petDisplayCopy.currentDisplayUpper }}</span>
                 <input
                   class="viewer-toolbar-dock-panel-content__pet-current-upper-input"
                   type="number"
                   inputmode="decimal"
-                  min="0"
+                  :min="PET_MINIMUM_SPAN"
                   :max="petRangeUpperLimit"
                   step="any"
                   :value="petCurrentUpperInput"
+                  :disabled="petRangeUnavailable"
                   :aria-label="petDisplayCopy.currentDisplayUpper"
                   @focus="beginPetCurrentUpperEdit"
                   @input="handlePetCurrentUpperInput"
@@ -1086,10 +1148,11 @@ onBeforeUnmount(() => {
             <div class="viewer-toolbar-dock-panel-content__pet-range-track" :style="{ '--pet-range-gradient': petRangeGradient }">
               <input
                 type="range"
-                min="0"
+                :min="petSliderStart"
                 :max="petRangeUpperLimit"
-                step="0.01"
+                :step="checkedPetRange || petSliderStart < petSliderStep ? 'any' : petSliderStep"
                 :value="petDraftWindowMax"
+                :disabled="petRangeUnavailable"
                 :aria-label="petDisplayCopy.upper"
                 @input="handlePetRangeInput"
                 @change="flushPendingPetWindowMax"
@@ -1105,6 +1168,7 @@ onBeforeUnmount(() => {
                 :max="MAX_PET_RANGE_UPPER_LIMIT"
                 step="any"
                 :value="petRangeUpperLimitInput"
+                :disabled="petRangeUnavailable"
                 :aria-label="petDisplayCopy.rangeMax"
                 @input="handlePetRangeUpperLimitInput"
                 @change="commitPetRangeUpperLimitInput"
@@ -1117,6 +1181,7 @@ onBeforeUnmount(() => {
                   type="button"
                   role="radio"
                   :aria-checked="isPetRangeOptionActive(option)"
+                  :disabled="petRangeUnavailable"
                   :class="{ 'viewer-toolbar-dock-panel-content__pet-range-max-option--active': isPetRangeOptionActive(option) }"
                   @click="setPetRangeUpperLimit(option)"
                 >
@@ -1140,7 +1205,7 @@ onBeforeUnmount(() => {
                 :aria-checked="selectedPetUnit === option.value"
                 class="viewer-toolbar-dock-panel-content__chip"
                 :class="{ 'viewer-toolbar-dock-panel-content__chip--active': selectedPetUnit === option.value }"
-                :disabled="!option.available"
+                :disabled="petRangeUnavailable || !option.available"
                 :title="option.available ? option.label : option.reason"
                 @click="selectPetUnit(option.value)"
               >
@@ -1164,6 +1229,7 @@ onBeforeUnmount(() => {
             type="button"
             class="viewer-toolbar-dock-panel-content__danger-action viewer-toolbar-dock-panel-content__danger-action--destructive"
             data-testid="viewer-toolbar-dock-pet-display-reset"
+            :disabled="petRangeUnavailable"
             @click="emit('select', petResetEventValue)"
           >
             <span class="viewer-toolbar-dock-panel-content__danger-action-icon">
@@ -1260,7 +1326,7 @@ onBeforeUnmount(() => {
           data-testid="viewer-toolbar-dock-zoom-control"
         >
           <div class="viewer-toolbar-dock-panel-content__zoom-header">
-            <span>{{ tool.label }}</span>
+            <span>{{ activeZoomRangeControl.relativeToFit ? (isZh ? '相对适窗' : 'Zoom to fit') : tool.label }}</span>
             <strong>{{ formatZoomSliderValue(zoomSliderValue) }}</strong>
           </div>
           <div class="viewer-toolbar-dock-panel-content__zoom-slider">
@@ -1269,7 +1335,7 @@ onBeforeUnmount(() => {
               type="range"
               :min="activeZoomRangeControl.min"
               :max="activeZoomRangeControl.max"
-              :step="activeZoomRangeControl.step"
+              :step="activeZoomRangeControl.relativeToFit ? 'any' : activeZoomRangeControl.step"
               :value="zoomSliderValue"
               :aria-label="tool.label"
               @input="handleZoomSliderInput"
@@ -1312,7 +1378,7 @@ onBeforeUnmount(() => {
               <span>{{ settingsJumpCopy.windowPresets }}</span>
             </button>
           </div>
-          <div class="viewer-toolbar-dock-panel-content__custom-window-grid">
+          <div class="viewer-toolbar-dock-panel-content__custom-window-grid" @input="customWindowEdited = true">
             <label class="viewer-toolbar-dock-panel-content__custom-window-field">
               <span>{{ customWindowCopy.width }}</span>
               <input
@@ -1320,7 +1386,6 @@ onBeforeUnmount(() => {
                 type="number"
                 inputmode="decimal"
                 step="any"
-                min="0.000001"
               />
             </label>
             <label class="viewer-toolbar-dock-panel-content__custom-window-field">
@@ -1688,6 +1753,26 @@ onBeforeUnmount(() => {
 .viewer-toolbar-dock-panel-content__options-scroll--measure {
   align-content: stretch;
   grid-auto-rows: minmax(var(--viewer-measure-option-min-height), 1fr);
+}
+
+/* In a short panel, scroll scope, choices and reset together. Shrinking
+   only the middle list can otherwise leave no visible measurement tools. */
+@container dock-measure (max-height: 300px) {
+  .viewer-toolbar-dock-panel-content--measure .viewer-toolbar-dock-panel-content__options {
+    overflow: hidden auto;
+    scrollbar-width: thin;
+  }
+
+  .viewer-toolbar-dock-panel-content__options-scroll--measure {
+    flex: none;
+    overflow: visible;
+    padding-right: 0;
+  }
+
+  .viewer-toolbar-dock-panel-content--measure .viewer-toolbar-dock-panel-content__scope-card {
+    padding: 6px;
+    gap: 4px;
+  }
 }
 
 .viewer-toolbar-dock-panel-content__measure-guide {
@@ -2316,6 +2401,8 @@ onBeforeUnmount(() => {
 
 .viewer-toolbar-dock-panel-content__custom-window-validation {
   margin: -2px 0 0;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
   color: var(--theme-status-danger-text);
   font-size: 10.5px;
   line-height: 1.35;
@@ -2588,8 +2675,17 @@ onBeforeUnmount(() => {
 }
 
 .viewer-toolbar-dock-panel-content--window .viewer-toolbar-dock-panel-content__option {
-  height: 64px;
   min-height: 64px;
+}
+
+.viewer-toolbar-dock-panel-content__options-scroll--window {
+  grid-auto-rows: max-content;
+}
+
+.viewer-toolbar-dock-panel-content--window .viewer-toolbar-dock-panel-content__option-description {
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 .viewer-toolbar-dock-panel-content--window .viewer-toolbar-dock-panel-content__options {

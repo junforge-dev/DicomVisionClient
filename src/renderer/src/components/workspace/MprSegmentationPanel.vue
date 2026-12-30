@@ -1,15 +1,23 @@
 <script setup lang="ts">
+import { MPR_SEGMENTATION_OFFLINE, segmentationRejectionText, type SegmentationDelivery } from '../../composables/workspace/segmentation/mprSegmentationDelivery'
+import { createSegmentationNumberReader } from '../../composables/measurements/mprSegmentationEdit'
 import { ctAiEnabled } from '../../composables/ui/ctAiPreference'
 defineOptions({
   inheritAttrs: false
 })
 
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { VIEW_RESIZE_BUSY } from '../../composables/workspace/core/resizeRenderScheduler'
+import { segmentationDepthMaximum, segmentationThreshold, thresholdEdit, withPetSegmentationContext } from '../../composables/measurements/mprSegmentationThreshold'
 import AppIcon from '../AppIcon.vue'
+import ThresholdNumber from './ThresholdNumber.vue'
+import HuIntervalLimit from './HuIntervalLimit.vue'
+import { getPresentedMprDataVersion } from '../../rendering/presentedExportFrame'
 import { useUiPreferences } from '../../composables/ui/useUiPreferences'
 import { formatMeasurementNumber } from '../../rendering/slice/measurementPrecision'
 import {
   MPR_SEGMENTATION_SIDECAR_EXTENSION,
+  SegmentationSourceError,
   buildMprSegmentationSidecar,
   buildMprSegmentationSidecarFileName,
   mergeMprSegmentationSidecarItems,
@@ -20,17 +28,16 @@ import { chooseCustomExportDirectory, saveBinaryFile, type SaveFilePreference } 
 import { viewerRuntime } from '../../platform/runtime'
 import {
   MPR_SEGMENTATION_DEPTH_LIMITS,
-  MPR_SEGMENTATION_HU_LIMITS,
   MPR_SEGMENTATION_MAX_THRESHOLD_REGIONS,
   MPR_SEGMENTATION_MAX_VOI_SPHERES,
   createDefaultMprSegmentationConfig,
   normalizeMprSegmentationConfig,
+  supportsHuInterval,
   normalizeMprSegmentationPanelState,
   resolveMprLegacyVoiSphere,
   type MprSegmentationConfigActionType,
   type MprSegmentationConfig,
   type MprSegmentationPanelState,
-  type MprIntensityContext,
   type MprPlaneInfo,
   type MprThresholdRegion,
   type MprVoiSphere,
@@ -41,11 +48,14 @@ import {
 const props = defineProps<{
   config: MprSegmentationConfig
   tabKey?: string | null
+  viewportViewIds?: Partial<Record<MprViewportKey, string>>
   panelState?: MprSegmentationPanelState | null
   viewportPlanes?: Partial<Record<MprViewportKey, MprPlaneInfo | null>> | null
   embedded?: boolean
   mobile?: boolean
   isProcessing?: boolean
+  previewing?: boolean
+  delivery?: SegmentationDelivery | null
   seriesId?: string | null
   seriesLabel?: string | null
   petInfo?: PetInfo | null
@@ -72,6 +82,7 @@ interface PanelPosition {
 }
 
 interface PendingExportConfirmation {
+  dataVersion: string
   defaultFileNameStem: string
   fileNameStem: string
   directoryPath: string | null
@@ -83,6 +94,7 @@ type SegmentationMode = 'segmentation:threshold' | 'segmentation:voi'
 
 const draftConfig = ref<MprSegmentationConfig | null>(null)
 const localDraftActive = ref(false)
+const previewing = computed(() => (!!props.previewing && !deliveryProblem.value) || localDraftActive.value)
 const embeddedMode = ref<SegmentationMode>('segmentation:threshold')
 const importInputRef = ref<HTMLInputElement | null>(null)
 const panelRef = ref<HTMLElement | null>(null)
@@ -92,29 +104,9 @@ const panelDragState = ref<{ pointerId: number; offsetX: number; offsetY: number
 const pendingExportConfirmation = ref<PendingExportConfirmation | null>(null)
 const openMetricHelpKey = ref<string | null>(null)
 const { exportPreference, locale, measurementDecimalPlaces } = useUiPreferences()
-const petIntensityContext = computed<MprIntensityContext | null>(() => {
-  if (!props.petInfo) {
-    return null
-  }
-  return {
-    modality: 'PT',
-    valueType: props.petInfo.petUnit || 'source',
-    unit: props.petInfo.petUnit || props.petInfo.sourceUnit || 'source',
-    label: props.petInfo.petUnitLabel || props.petInfo.sourceUnitLabel || 'PET',
-    quantitative: props.petInfo.quantitative === true,
-    warnings: props.petInfo.warnings ?? []
-  }
-})
-const displayedConfig = computed(() => {
-  const config = draftConfig.value ?? normalizeMprSegmentationConfig(props.config)
-  if (config.intensityContext || !petIntensityContext.value) {
-    return config
-  }
-  return {
-    ...config,
-    intensityContext: petIntensityContext.value
-  }
-})
+const displayedConfig = computed(() =>
+  withPetSegmentationContext(draftConfig.value ?? normalizeMprSegmentationConfig(props.config), props.petInfo)
+)
 const intensityContext = computed(() => displayedConfig.value.intensityContext)
 const isPetSegmentation = computed(() =>
   props.petInfo != null ||
@@ -123,12 +115,59 @@ const isPetSegmentation = computed(() =>
 const intensityUnitLabel = computed(() =>
   String(intensityContext.value?.label ?? intensityContext.value?.unit ?? (isPetSegmentation.value ? 'PET' : 'HU'))
 )
+const intensityUnit = computed(() => intensityContext.value?.unit || (isPetSegmentation.value ? null : 'HU'))
+// A resize or a just-completed edit can leave no confirmed pixels for one
+// paint. Preserve drafts for that gap, but retire them on a different volume.
+const visibleVolume = computed(() => getPresentedMprDataVersion(props.viewportViewIds))
+const draftVolume = ref(visibleVolume.value)
+watch(visibleVolume, version => {
+  if (!version) return
+  if (draftVolume.value && version !== draftVolume.value) invalidateFileSelection()
+  draftVolume.value = version
+}, { flush: 'sync' })
+const resizing = inject(VIEW_RESIZE_BUSY, null)
+const offline = inject(MPR_SEGMENTATION_OFFLINE, ref(false))
+const editSession = ref(0)
+const frameBusy = computed(() => offline.value || !visibleVolume.value || previewing.value || resizing?.value === true)
+const importBlocked = computed(() => {
+  if (offline.value || previewing.value || resizing?.value) return true
+  const version = getPresentedMprDataVersion(props.viewportViewIds, 'choose-import')
+  return !version || (!!props.delivery && props.delivery.dataVersion !== version)
+})
+// Socket progress can end before any pane has painted the new volume.
+// A drag already bound to this volume must still be able to finish.
+const awaitingPixels = computed(() => {
+  if (offline.value) return true
+  if (!props.config.supportsDataVersionCheck) return false
+  const active = props.delivery
+  if (active && active.revision === props.config.clientRevision) {
+    if (visibleVolume.value && visibleVolume.value !== active.dataVersion) return true
+    if (active.state === 'moving') return false
+  }
+  return !visibleVolume.value
+})
+const readingImport = ref<number | null>(null)
+const showingProgress = computed(() => readingImport.value !== null || props.isProcessing || resizing?.value === true ||
+  (awaitingPixels.value && displayedConfig.value.thresholdRegions.length > 0))
+const allowsInterval = computed(() => !isPetSegmentation.value && supportsHuInterval(props.config))
+function editUpper(region: MprThresholdRegion, upperThreshold?: number): void {
+  if (frameBusy.value || !allowsInterval.value || thresholdControl(region).relative) return
+  if (!getPresentedMprDataVersion(props.viewportViewIds)) return sourceError()
+  const lower = thresholdControl(region).absolute
+  patchRegion(region.id, { thresholdValue: lower, thresholdHu: lower, upperThreshold, stats: null }, 'end')
+}
 const regions = computed(() => displayedConfig.value.thresholdRegions)
 const voiSpheres = computed(() => displayedConfig.value.voiSpheres)
 const selectedRegion = computed(() =>
   regions.value.find((region) => region.id === displayedConfig.value.selectedRegionId) ?? null
 )
 const isZh = computed(() => locale.value === 'zh-CN')
+const deliveryProblem = computed(() => segmentationRejectionText(props.delivery?.state, isZh.value))
+const exportBlocked = computed(() => frameBusy.value || Boolean(props.delivery))
+const editingMessage = computed(() => deliveryProblem.value ? (isZh.value ? '未确认' : 'Unconfirmed') : previewing.value
+  ? (isZh.value ? '预览 · 统计待更新' : 'Preview · Metrics pending')
+  : props.isProcessing && (regions.value.some(item => item.enabled && !item.stats) || voiSpheres.value.some(item => item.enabled && !item.stats))
+    ? (isZh.value ? '计算中' : 'Calculating') : '')
 const descriptionPlaceholder = computed(() => isZh.value ? '描述信息' : 'Description')
 const panelCopy = computed(() => isZh.value
   ? {
@@ -137,9 +176,12 @@ const panelCopy = computed(() => isZh.value
       updating: '更新中',
       preview: '预览',
       import: '导入',
+      importing: '导入中',
+      reading: '正在读取分割文件，关闭面板将取消导入',
+      cancelled: '已取消导入，分割文件未应用。',
       export: '导出',
       close: '关闭',
-      emptyThreshold: '在阈值分割模式中绘制一个或多个矩形区域。每个区域使用 HU > 阈值。',
+      emptyThreshold: '拖动绘制矩形选区。默认选取大于阈值的体素。',
       hideRegion: '隐藏分割',
       showRegion: '显示分割',
       deleteRegion: '删除分割',
@@ -172,7 +214,11 @@ const panelCopy = computed(() => isZh.value
       exportPathChooseFailure: '选择导出路径失败',
       importSuccess: '已导入分割项',
       importSkipped: (count: number) => `已达到数量上限，跳过 ${count} 个分割项。`,
-      importFailure: '分割导入失败'
+      importFailure: '无法导入分割文件。请检查文件格式、区域坐标和阈值设置。',
+      sourceError: '无法确认分割文件来源与当前影像一致。请核对序列并等待影像加载完毕。',
+      unitError: '分割阈值与当前影像的计量单位不一致。请核对 PET 单位。',
+      legacyUnit: (unit: string) => `旧文件未记录绝对阈值的单位。仅当原阈值以 ${unit} 计算时才能导入。确认继续？`,
+      legacy: '旧版分割文件缺少影像来源校验。请核对患者、序列和位置。确认导入到当前影像？'
     }
   : {
       eyebrow: 'Segmentation',
@@ -180,9 +226,12 @@ const panelCopy = computed(() => isZh.value
       updating: 'Updating',
       preview: 'Preview',
       import: 'Import',
+      importing: 'Importing',
+      reading: 'Reading segmentation file. Closing this panel cancels the import.',
+      cancelled: 'Import cancelled. The segmentation file was not applied.',
       export: 'Export',
       close: 'Close',
-      emptyThreshold: 'Draw one or more rectangles in threshold mode. Each region uses HU > threshold.',
+      emptyThreshold: 'Draw a rectangle. By default, voxels above the threshold are selected.',
       hideRegion: 'Hide region',
       showRegion: 'Show region',
       deleteRegion: 'Delete region',
@@ -215,7 +264,11 @@ const panelCopy = computed(() => isZh.value
       exportPathChooseFailure: 'Failed to choose export location',
       importSuccess: 'Imported segmentation items',
       importSkipped: (count: number) => `Skipped ${count} item${count === 1 ? '' : 's'} because the limit was reached.`,
-      importFailure: 'Failed to import segmentation'
+      importFailure: 'Cannot import the segmentation file. Check its format, coordinates and threshold settings.',
+      sourceError: 'Cannot verify the segmentation source against this image. Check the series and wait for it to load.',
+      unitError: 'The threshold unit does not match this image. Check the PET unit.',
+      legacyUnit: (unit: string) => `This older file does not identify the absolute threshold unit. Import only if the original unit was ${unit}. Continue?`,
+      legacy: 'This older file cannot verify the source images. Check the patient, series and position. Import into this image?'
     }
 )
 const emptyThresholdMessage = computed(() => {
@@ -389,10 +442,14 @@ const pendingExportSelectedCount = computed(() => {
   return regions.value.filter((region) => request.selectedThresholdRegionIds.has(region.id)).length +
     voiSpheres.value.filter((sphere) => request.selectedVoiSphereIds.has(sphere.id)).length
 })
+watch(() => props.delivery, delivery => {
+  if (delivery) pendingExportConfirmation.value = null
+})
 const isExportConfirmOpen = computed(() => pendingExportConfirmation.value !== null)
 const isDesktopRuntime = computed(() => viewerRuntime.platform === 'desktop')
 
 function emitConfig(config: MprSegmentationConfig, actionType: PanelActionType = 'end'): void {
+  if (offline.value) return
   const normalized = normalizeMprSegmentationConfig(config)
   if (actionType === 'local') {
     localDraftActive.value = true
@@ -477,17 +534,59 @@ function getAppVersion(): string | null {
   return typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : null
 }
 
+watch(offline, unavailable => {
+  if (!unavailable) return
+  editSession.value++
+  localDraftActive.value = false
+  draftConfig.value = null
+  invalidateFileSelection()
+}, { flush: 'sync' })
+
+let sourceGeneration = 0
+let pendingImport: { dataVersion: string; generation: number } | null = null
+let cancelImportWait: (() => void) | null = null
+function invalidateFileSelection(): void {
+  ++sourceGeneration
+  readingImport.value = null
+  cancelImportWait?.()
+  pendingImport = null
+  pendingExportConfirmation.value = null
+}
+watch(() => JSON.stringify([props.tabKey, props.seriesId, props.viewportViewIds, props.petInfo?.petUnit, intensityUnit.value]),
+  invalidateFileSelection, { flush: 'sync' })
+
+function sourceError(): void {
+  dispatchWorkspaceStatusToast(panelCopy.value.sourceError, 'error', { durationMs: 6000 })
+}
+
+function unitError(): void {
+  dispatchWorkspaceStatusToast(panelCopy.value.unitError, 'error', { durationMs: 6000 })
+}
+
+function unitMatchesImage(): boolean {
+  return Boolean(intensityUnit.value && (!props.petInfo?.petUnit || props.petInfo.petUnit === intensityUnit.value))
+}
+
 async function requestExportSelectedSegmentation(): Promise<void> {
+  if (previewing.value || props.delivery) return
   if (exportableItemCount.value <= 0) {
     dispatchWorkspaceStatusToast(panelCopy.value.exportNoSelection, 'warning')
     return
   }
 
+  const dataVersion = getPresentedMprDataVersion(props.viewportViewIds)
+  if (!dataVersion) return sourceError()
+  readingImport.value = null
+  const generation = ++sourceGeneration
+  const directoryPath = await resolveExportConfirmLocation()
+  if (generation !== sourceGeneration || previewing.value || props.delivery) return
+  if (getPresentedMprDataVersion(props.viewportViewIds) !== dataVersion) return sourceError()
   const defaultFileNameStem = getMprSegmentationFileNameStem(buildMprSegmentationSidecarFileName())
   pendingExportConfirmation.value = {
+    dataVersion,
     defaultFileNameStem,
     fileNameStem: defaultFileNameStem,
-    directoryPath: await resolveExportConfirmLocation(),
+    directoryPath,
     selectedThresholdRegionIds: new Set(regions.value.map((region) => region.id)),
     selectedVoiSphereIds: new Set(voiSpheres.value.map((sphere) => sphere.id))
   }
@@ -554,23 +653,21 @@ function updatePendingExportVoiSelection(sphereId: string, checked: boolean): vo
 }
 
 async function choosePendingExportDirectory(): Promise<void> {
-  if (!pendingExportConfirmation.value) {
-    return
-  }
+  const request = pendingExportConfirmation.value
+  if (!request) return
   try {
     const selectedDirectory = await chooseCustomExportDirectory()
-    if (selectedDirectory?.desktopDirectory) {
-      pendingExportConfirmation.value.directoryPath = selectedDirectory.desktopDirectory
+    if (request === pendingExportConfirmation.value && selectedDirectory?.desktopDirectory) {
+      request.directoryPath = selectedDirectory.desktopDirectory
     }
-  } catch (error) {
-    console.error('Failed to choose segmentation export location.', error)
+  } catch {
     dispatchWorkspaceStatusToast(panelCopy.value.exportPathChooseFailure, 'error')
   }
 }
 
 async function confirmPendingExport(): Promise<void> {
   const exportRequest = pendingExportConfirmation.value
-  if (!exportRequest) {
+  if (!exportRequest || exportBlocked.value) {
     return
   }
   if (pendingExportSelectedCount.value <= 0) {
@@ -578,16 +675,18 @@ async function confirmPendingExport(): Promise<void> {
     return
   }
   pendingExportConfirmation.value = null
+  if (getPresentedMprDataVersion(props.viewportViewIds) !== exportRequest.dataVersion) return sourceError()
+  if (!unitMatchesImage()) return unitError()
 
   try {
     const sidecar = buildMprSegmentationSidecar({
       appVersion: getAppVersion(),
-      config: displayedConfig.value,
+      config: { ...displayedConfig.value, intensityContext: { ...intensityContext.value, unit: intensityUnit.value! } },
       selectedThresholdRegionIds: exportRequest.selectedThresholdRegionIds,
       selectedVoiSphereIds: exportRequest.selectedVoiSphereIds,
       source: {
+        dataVersion: exportRequest.dataVersion,
         seriesId: props.seriesId ?? null,
-        seriesLabel: props.seriesLabel ?? null,
         viewType: 'MPR'
       }
     })
@@ -604,30 +703,85 @@ async function confirmPendingExport(): Promise<void> {
       directoryPath: result.directoryPath ?? null,
       filePath: result.filePath ?? null
     })
-  } catch (error) {
-    const message = error instanceof Error && error.message.trim() ? error.message : panelCopy.value.exportFailure
-    dispatchWorkspaceStatusToast(message, 'error', { durationMs: 6000 })
+  } catch {
+    dispatchWorkspaceStatusToast(panelCopy.value.exportFailure, 'error', { durationMs: 6000 })
   }
 }
 
 function openImportFilePicker(): void {
+  if (previewing.value || resizing?.value) return
+  const dataVersion = getPresentedMprDataVersion(props.viewportViewIds, 'choose-import')
+  if (!dataVersion || (props.delivery && props.delivery.dataVersion !== dataVersion)) return sourceError()
+  cancelImportWait?.()
+  readingImport.value = null
+  pendingImport = { generation: ++sourceGeneration, dataVersion }
   importInputRef.value?.click()
+}
+
+// A local file can finish reading between the state message and the next
+// paint. Nothing can be applied until the ordinary frame check succeeds.
+function waitForImportPaint(dataVersion: string): Promise<void> {
+  return new Promise(resolve => {
+    function finish(): void {
+      clearTimeout(timeout)
+      stop()
+      cancelImportWait = null
+      resolve()
+    }
+    const timeout = setTimeout(finish, 3000)
+    const stop = watch(() => [
+      getPresentedMprDataVersion(props.viewportViewIds),
+      getPresentedMprDataVersion(props.viewportViewIds, 'choose-import'),
+      previewing.value, resizing?.value
+    ] as const, ([presented, picker, preview, resize]) => {
+      if (presented || picker !== dataVersion || preview || resize) finish()
+    })
+    cancelImportWait = finish
+  })
 }
 
 async function handleImportFileChange(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0] ?? null
   input.value = ''
-  if (!file) {
-    return
-  }
-
+  const ticket = pendingImport
+  pendingImport = null
+  if (!file || !ticket || ticket.generation !== sourceGeneration) return
+  readingImport.value = ticket.generation
   try {
-    const importedItems = parseMprSegmentationSidecarText(await file.text())
+    const text = await file.text()
+    if (ticket.generation !== sourceGeneration) return
+    const importedItems = parseMprSegmentationSidecarText(text, { pet: isPetSegmentation.value })
+    const source = importedItems.source
+    if (!getPresentedMprDataVersion(props.viewportViewIds) &&
+        getPresentedMprDataVersion(props.viewportViewIds, 'choose-import') === ticket.dataVersion) {
+      await waitForImportPaint(ticket.dataVersion)
+    }
+    if (ticket.generation !== sourceGeneration) return
+    if (previewing.value || resizing?.value || (props.delivery && props.delivery.dataVersion !== ticket.dataVersion) ||
+        getPresentedMprDataVersion(props.viewportViewIds) !== ticket.dataVersion) return sourceError()
+    // Registration IDs may change when the same volume is opened again.
+    if (source?.dataVersion ? source.dataVersion !== ticket.dataVersion : source?.seriesId && source.seriesId !== props.seriesId) {
+      return sourceError()
+    }
+    if (!allowsInterval.value && importedItems.thresholdRegions.some(item => item.upperThreshold !== undefined)) return unitError()
+    const absolute = importedItems.thresholdRegions.some(item => ['hu', 'absolute'].includes(item.thresholdMode))
+    if (!unitMatchesImage() || (absolute && source?.intensityUnit && source.intensityUnit !== intensityUnit.value)) {
+      return unitError()
+    }
+    if (!source?.dataVersion) {
+      if (!window.confirm(panelCopy.value.legacy) || ticket.generation !== sourceGeneration) return
+      if (getPresentedMprDataVersion(props.viewportViewIds) !== ticket.dataVersion) return sourceError()
+    }
+    if (absolute && !source?.intensityUnit && isPetSegmentation.value) {
+      if (!window.confirm(panelCopy.value.legacyUnit(intensityUnitLabel.value)) || ticket.generation !== sourceGeneration) return
+      if (getPresentedMprDataVersion(props.viewportViewIds) !== ticket.dataVersion) return sourceError()
+    }
     const mergeResult = mergeMprSegmentationSidecarItems(displayedConfig.value, importedItems, {
       maxThresholdRegions: MPR_SEGMENTATION_MAX_THRESHOLD_REGIONS,
       maxVoiSpheres: MPR_SEGMENTATION_MAX_VOI_SPHERES
     })
+    readingImport.value = null
     const firstImportedRegionId = mergeResult.importedThresholdRegionIds[0] ?? null
     const firstImportedVoiId = mergeResult.importedVoiSphereIds[0] ?? null
     const importedCount = mergeResult.importedThresholdRegionIds.length + mergeResult.importedVoiSphereIds.length
@@ -650,8 +804,12 @@ async function handleImportFileChange(event: Event): Promise<void> {
       dispatchWorkspaceStatusToast(panelCopy.value.importSkipped(skippedCount), 'warning', { durationMs: 6000 })
     }
   } catch (error) {
-    const message = error instanceof Error && error.message.trim() ? error.message : panelCopy.value.importFailure
-    dispatchWorkspaceStatusToast(message, 'error', { durationMs: 6000 })
+    if (ticket.generation !== sourceGeneration) return
+    if (error instanceof SegmentationSourceError) return sourceError()
+    dispatchWorkspaceStatusToast(panelCopy.value.importFailure, 'error', { durationMs: 6000 })
+  } finally {
+    // A replacement file may already own the progress indicator.
+    if (readingImport.value === ticket.generation) readingImport.value = null
   }
 }
 
@@ -684,6 +842,9 @@ function closeMetricHelp(): void {
 }
 
 onBeforeUnmount(() => {
+  const cancelled = readingImport.value === sourceGeneration
+  invalidateFileSelection()
+  if (cancelled) dispatchWorkspaceStatusToast(panelCopy.value.cancelled, 'warning')
   stopPanelDrag()
   removeMetricHelpOutsideListener()
 })
@@ -750,60 +911,49 @@ function deleteRegion(regionId: string): void {
   )
 }
 
-function updateThreshold(region: MprThresholdRegion, value: string, actionType: 'move' | 'end' = 'move'): void {
-  const thresholdValue = Number(value)
-  patchRegion(
-    region.id,
-    {
-      thresholdValue,
-      thresholdHu: thresholdValue,
-      thresholdMode: isPetSegmentation.value ? 'absolute' : 'hu',
-      componentMode: isPetSegmentation.value ? 'hotspotConnected' : 'all',
-      // Keep the last authoritative metrics visible while the server prepares
-      // the next preview. The final pointer release replaces them atomically.
-      stats: actionType === 'move' ? region.stats : null
-    },
-    actionType
-  )
-}
-
-function updateThresholdPercentile(region: MprThresholdRegion, value: string, actionType: 'move' | 'end' = 'move'): void {
-  const percent = Number(value)
-  patchRegion(
-    region.id,
-    isPetSegmentation.value
-      ? {
-          thresholdPercentMax: percent,
-          thresholdMode: 'percentMax',
-          stats: actionType === 'move' ? region.stats : null
-        }
-      : {
-          thresholdPercentile: percent,
-          thresholdMode: 'percentile',
-          stats: actionType === 'move' ? region.stats : null
-        },
-    actionType
-  )
+function confirmedEffectiveThreshold(region: MprThresholdRegion): number | null {
+  if (editingMessage.value) return null
+  const stats = region.stats
+  const threshold = stats?.effectiveThresholdValue ?? stats?.effectiveThresholdHu
+  return stats?.status !== 'error' && typeof threshold === 'number' && Number.isFinite(threshold)
+    ? threshold : null
 }
 
 function updateThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['thresholdMode']): void {
   const isRelativeMode = mode === 'percentMax' || mode === 'percentile'
-  const nextThresholdValue = Number.isFinite(Number(region.thresholdValue ?? region.thresholdHu))
-    ? Number(region.thresholdValue ?? region.thresholdHu)
-    : Number(region.stats?.effectiveThresholdValue ?? region.stats?.effectiveThresholdHu ?? 0)
+  // A new PET region stores zero in the unused absolute field. Preserve the
+  // unrounded effective threshold when changing the unit of that control.
+  const nextThresholdValue = mode === 'absolute' && region.thresholdMode === 'percentMax'
+    ? confirmedEffectiveThreshold(region)
+    : region.thresholdValue ?? region.thresholdHu
+  if (nextThresholdValue == null || !Number.isFinite(nextThresholdValue)) return
   patchRegion(
     region.id,
     {
       thresholdMode: mode,
+      ...(isRelativeMode && { upperThreshold: undefined }),
       thresholdValue: isRelativeMode ? region.thresholdValue ?? nextThresholdValue : nextThresholdValue,
-      thresholdHu: Number.isFinite(nextThresholdValue) ? nextThresholdValue : region.thresholdHu,
-      thresholdPercentMax: region.thresholdPercentMax ?? 40,
-      thresholdPercentile: region.thresholdPercentile ?? 80,
+      thresholdHu: nextThresholdValue,
+      thresholdPercentMax: thresholdControl(region).percent,
+      thresholdPercentile: thresholdControl(region).percent,
       componentMode: isPetSegmentation.value ? 'hotspotConnected' : region.componentMode,
       stats: null
     },
     'end'
   )
+}
+
+const readRegionNumber = createSegmentationNumberReader()
+function editRegionValue(region: MprThresholdRegion, field: 'threshold' | 'depth', event: Event): void {
+  const input = event.currentTarget as HTMLInputElement
+  if (awaitingPixels.value || input.closest<HTMLElement>('[data-edit-session]')?.dataset.editSession !== String(editSession.value)) return
+  const current = field === 'threshold' ? thresholdControl(region).value : region.box.depthMm
+  const upper = field === 'threshold' ? region.upperThreshold : undefined
+  const owner = JSON.stringify([region.id, field, sourceGeneration, draftVolume.value, thresholdControl(region).mode, upper])
+  const value = readRegionNumber(event, current, owner, upper)
+  if (value == null) return
+  const apply = field === 'threshold' ? updateThresholdControl : updateDepth
+  apply(region, String(value), event.type === 'input' ? 'move' : 'end')
 }
 
 function updateDepth(region: MprThresholdRegion, value: string, actionType: 'move' | 'end' = 'move'): void {
@@ -1059,16 +1209,36 @@ function formatMetric(value: number | null | undefined): string {
   return places === 'auto' ? value.toFixed(2) : formatMeasurementNumber(value, places)
 }
 
+// An entered threshold defines a strict comparison. Decimal preferences
+// for descriptive statistics must not round that boundary to another value.
+function displayCutoff(value: number | null | undefined, percent = false): string {
+  if (value == null || !Number.isFinite(value)) return '--'
+  const preferred = percent ? value.toFixed(1) : formatMetric(value)
+  return Number(preferred) === value ? preferred : String(value)
+}
+
+// Unit conversions can produce many significant digits. Keep the exact
+// comparison in the record and its details, using a marked approximation
+// only for the compact PET readout. Never round nonzero uptake to zero.
+function effectiveReadout(value: number | null | undefined): string {
+  if (!isPetSegmentation.value || value == null || !Number.isFinite(value)) return displayCutoff(value)
+  const rounded = formatMetric(value)
+  if (Number(rounded) === value) return rounded
+  if (Number(rounded) === 0) return String(value)
+  return '≈' + rounded
+}
+
 function formatStatsSummary(region: MprThresholdRegion): string {
-  const stats = region.stats
+  if (editingMessage.value) return editingMessage.value
+  const stats = region.stats?.status === 'error' ? null : region.stats
   return [
     `mean ${formatMetric(stats?.valueMean ?? stats?.huMean)}`,
     `min ${formatMetric(stats?.valueMin ?? stats?.huMin)}`,
     `max ${formatMetric(stats?.valueMax ?? stats?.huMax)}`,
     `sd ${formatMetric(stats?.valueStdDev ?? stats?.huStdDev)}`,
     `vol ${formatMetric(stats?.volumeCm3)} cm3`,
-    `n ${stats?.sampleCount ?? 0}`,
-    `eff ${formatMetric(stats?.effectiveThresholdValue ?? stats?.effectiveThresholdHu)}`
+    `n ${stats?.sampleCount ?? '--'}`,
+    `eff ${effectiveReadout(stats?.effectiveThresholdValue ?? stats?.effectiveThresholdHu)}`
   ].join(' / ')
 }
 
@@ -1080,7 +1250,7 @@ interface MetricRow {
   notice?: string
 }
 
-function getPetMetricDescription(key: string, label: string): string {
+function getPetMetricDescription(key: string, label: string, threshold?: number | null): string {
   if (!isPetSegmentation.value) {
     return ''
   }
@@ -1095,9 +1265,11 @@ function getPetMetricDescription(key: string, label: string): string {
       : 'N is the number of 3D voxels included in the PET segmentation statistics.'
   }
   if (key === 'eff') {
-    return isZh.value
-      ? 'EFF 是最终实际采用的阈值；百分比模式下等于区域最大摄取值乘以当前百分比。'
-      : 'EFF is the effective threshold. In percent mode it equals the regional maximum uptake multiplied by the selected percentage.'
+    const explanation = isZh.value
+      ? 'EFF 为实际阈值。百分比模式下，EFF 等于区域最大摄取值乘以所选百分比。'
+      : 'EFF is the effective threshold. In percent mode it equals the regional maximum uptake times the selected percentage.'
+    if (threshold == null || !Number.isFinite(threshold) || editingMessage.value) return explanation
+    return `${explanation}\nEFF = ${threshold} ${intensityUnitLabel.value}`
   }
   if (key === 'peak') {
     return isZh.value
@@ -1130,7 +1302,7 @@ function localizeMetricNotice(reason?: string | null): string {
 }
 
 function getThresholdMetricRows(region: MprThresholdRegion): MetricRow[] {
-  const stats = region.stats
+  const stats = region.stats?.status === 'error' ? null : region.stats
   const valuePrefix = isPetSegmentation.value && ['SUVbw', 'SUL'].includes(String(intensityContext.value?.valueType))
     ? String(intensityContext.value?.valueType) === 'SUL' ? 'SUL' : 'SUV'
     : ''
@@ -1144,10 +1316,10 @@ function getThresholdMetricRows(region: MprThresholdRegion): MetricRow[] {
     { key: 'sd', label: 'SD', value: formatMetric(stats?.valueStdDev ?? stats?.huStdDev) },
     { key: 'vol', label: isPetSegmentation.value ? 'MTV' : 'VOL', value: `${formatMetric(stats?.mtvCm3 ?? stats?.volumeCm3)} cm3` },
     { key: 'n', label: 'N', value: stats ? String(stats.sampleCount) : '--' },
-    { key: 'eff', label: 'EFF', value: formatMetric(stats?.effectiveThresholdValue ?? stats?.effectiveThresholdHu) }
+    { key: 'eff', label: 'EFF', value: effectiveReadout(stats?.effectiveThresholdValue ?? stats?.effectiveThresholdHu) }
   ].map((row) => ({
     ...row,
-    description: getPetMetricDescription(row.key, row.label)
+    description: getPetMetricDescription(row.key, row.label, stats?.effectiveThresholdValue ?? stats?.effectiveThresholdHu)
   }))
   if (isPetSegmentation.value && valuePrefix) {
     rows.push({
@@ -1221,6 +1393,7 @@ function shouldShowRegionStatsStatus(region: MprThresholdRegion): boolean {
 }
 
 function formatVoiStatsSummary(sphere: MprVoiSphere): string {
+  if (editingMessage.value) return editingMessage.value
   const stats = sphere.stats
   return [
     `mean ${formatMetric(stats?.valueMean ?? stats?.huMean)}`,
@@ -1228,7 +1401,7 @@ function formatVoiStatsSummary(sphere: MprVoiSphere): string {
     `max ${formatMetric(stats?.valueMax ?? stats?.huMax)}`,
     `sd ${formatMetric(stats?.valueStdDev ?? stats?.huStdDev)}`,
     `vol ${formatMetric(stats?.volumeCm3)} cm3`,
-    `n ${stats?.sampleCount ?? 0}`
+    `n ${stats?.sampleCount ?? '--'}`
   ].join(' / ')
 }
 
@@ -1245,99 +1418,34 @@ function getVoiMetricRows(sphere: MprVoiSphere): Array<{ key: string; label: str
 }
 
 function formatEffectiveThreshold(region: MprThresholdRegion): string {
-  return formatMetric(region.stats?.effectiveThresholdValue ?? region.stats?.effectiveThresholdHu ?? region.thresholdValue ?? region.thresholdHu)
+  return formatMetric(confirmedEffectiveThreshold(region))
 }
 
-function isRelativeThresholdMode(region: MprThresholdRegion): boolean {
-  return region.thresholdMode === (isPetSegmentation.value ? 'percentMax' : 'percentile')
+function thresholdControl(region: MprThresholdRegion) {
+  return segmentationThreshold(region, isPetSegmentation.value)
 }
 
-function getThresholdPercent(region: MprThresholdRegion): number {
-  return isPetSegmentation.value
-    ? Number(region.thresholdPercentMax ?? 40)
-    : Number(region.thresholdPercentile ?? 80)
+function thresholdLabel(region: MprThresholdRegion): string {
+  if (thresholdControl(region).relative) return panelCopy.value.percent
+  if (!allowsInterval.value) return intensityUnitLabel.value
+  return isZh.value ? '下限（不含，HU）' : 'Lower limit (exclusive, HU)'
 }
 
-function getThresholdValue(region: MprThresholdRegion): number {
-  return Number(region.thresholdValue ?? region.thresholdHu)
-}
-
-function getThresholdMinimum(): number {
-  return isPetSegmentation.value ? 0 : MPR_SEGMENTATION_HU_LIMITS.min
-}
-
-function getThresholdMaximum(region: MprThresholdRegion): number {
-  if (!isPetSegmentation.value) {
-    return MPR_SEGMENTATION_HU_LIMITS.max
-  }
-  return Math.max(1, Number(region.stats?.valueMax ?? 0), getThresholdValue(region) * 2)
-}
-
-function getThresholdControlLabel(region: MprThresholdRegion): string {
-  return isRelativeThresholdMode(region) ? panelCopy.value.percent : intensityUnitLabel.value
-}
-
-function getThresholdControlMinimum(region: MprThresholdRegion): number {
-  return isRelativeThresholdMode(region) ? 0 : getThresholdMinimum()
-}
-
-function getThresholdControlMaximum(region: MprThresholdRegion): number {
-  return isRelativeThresholdMode(region) ? 100 : getThresholdMaximum(region)
-}
-
-function getThresholdControlStep(region: MprThresholdRegion): number {
-  return isRelativeThresholdMode(region) ? 0.5 : isPetSegmentation.value ? 0.01 : 1
-}
-
-function getThresholdControlValue(region: MprThresholdRegion): number {
-  return isRelativeThresholdMode(region) ? getThresholdPercent(region) : getThresholdValue(region)
-}
-
-function updateThresholdControl(region: MprThresholdRegion, value: string, actionType: 'move' | 'end' = 'move'): void {
-  if (isRelativeThresholdMode(region)) {
-    updateThresholdPercentile(region, value, actionType)
-    return
-  }
-  updateThreshold(region, value, actionType)
-}
-
-function dotVec3(left: [number, number, number], right: [number, number, number]): number {
-  return left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
-}
-
-function normalizeVec3(value: [number, number, number] | null | undefined): [number, number, number] | null {
-  if (!value) {
-    return null
-  }
-  const length = Math.hypot(value[0], value[1], value[2])
-  if (!Number.isFinite(length) || length <= 1e-6) {
-    return null
-  }
-  return [value[0] / length, value[1] / length, value[2] / length]
+function updateThresholdControl(region: MprThresholdRegion, raw: string, actionType: 'move' | 'end'): void {
+  const requested = Number(raw)
+  if (!raw.trim() || !Number.isFinite(requested)) return
+  const control = thresholdControl(region)
+  const value = control.mode === 'hu' && region.upperThreshold === undefined
+    ? Math.max(control.min, Math.min(control.max, requested)) : requested
+  patchRegion(region.id, {
+    ...thresholdEdit(control.mode, value),
+    // Keep the last confirmed metrics during preview. Replace them on release.
+    stats: actionType === 'move' ? region.stats : null
+  }, actionType)
 }
 
 function getDepthMaximum(region: MprThresholdRegion): number {
-  const plane = props.viewportPlanes?.[region.box.sourceViewport] ?? null
-  const normal = normalizeVec3(region.box.normalWorld)
-  const bounds = plane?.volumeBoundsWorld
-  if (!normal || !bounds || bounds.length !== 8) {
-    return Math.max(MPR_SEGMENTATION_DEPTH_LIMITS.max, region.box.depthMm)
-  }
-  const centerProjection = dotVec3(region.box.centerWorld, normal)
-  const projections = bounds.map((point) => dotVec3(point, normal)).filter(Number.isFinite)
-  if (projections.length < 2) {
-    return Math.max(MPR_SEGMENTATION_DEPTH_LIMITS.max, region.box.depthMm)
-  }
-  const minProjection = Math.min(...projections)
-  const maxProjection = Math.max(...projections)
-  const availableDepth = Math.max(0, Math.min(
-    Math.abs(centerProjection - minProjection),
-    Math.abs(maxProjection - centerProjection)
-  ) * 2)
-  if (!Number.isFinite(availableDepth) || availableDepth <= MPR_SEGMENTATION_DEPTH_LIMITS.min) {
-    return MPR_SEGMENTATION_DEPTH_LIMITS.min
-  }
-  return Math.max(MPR_SEGMENTATION_DEPTH_LIMITS.min, Math.round(availableDepth * 10) / 10)
+  return segmentationDepthMaximum(region, props.viewportPlanes?.[region.box.sourceViewport])
 }
 
 function clampDepthForRegion(region: MprThresholdRegion, value: number): number {
@@ -1346,15 +1454,20 @@ function clampDepthForRegion(region: MprThresholdRegion, value: number): number 
   return Math.max(MPR_SEGMENTATION_DEPTH_LIMITS.min, Math.min(getDepthMaximum(region), depth))
 }
 
+function thresholdSuffix(region: MprThresholdRegion): string {
+  if (thresholdControl(region).mode !== 'percentMax') return '% / HU'
+  if (!isZh.value) return '% regional maximum'
+  return isPetSegmentation.value ? '% 区域最大摄取值' : '% 区域最大值'
+}
+
 function formatThresholdSummary(region: MprThresholdRegion): string {
-  if (isRelativeThresholdMode(region)) {
-    const suffix = isPetSegmentation.value
-      ? (isZh.value ? '% 区域最大摄取值' : '% regional maximum')
-      : '% / HU'
-    const effectiveThreshold = region.stats ? ` ~ ${formatEffectiveThreshold(region)} ${intensityUnitLabel.value}` : ''
-    return `${getThresholdPercent(region).toFixed(1)}${suffix}${effectiveThreshold}`
+  if (thresholdControl(region).relative) {
+    const suffix = thresholdSuffix(region)
+    const effectiveThreshold = confirmedEffectiveThreshold(region) != null ? ` ~ ${formatEffectiveThreshold(region)} ${intensityUnitLabel.value}` : ''
+    return `${displayCutoff(thresholdControl(region).percent, true)}${suffix}${effectiveThreshold}`
   }
-  return `${intensityUnitLabel.value} > ${formatMetric(getThresholdValue(region))}`
+  if (region.upperThreshold !== undefined) return intervalSummary(region)
+  return `${intensityUnitLabel.value} > ${displayCutoff(thresholdControl(region).absolute)}`
 }
 
 function getThresholdSummaryUnitParts(): { primary: string; secondary: string } {
@@ -1367,16 +1480,19 @@ function getThresholdSummaryUnitParts(): { primary: string; secondary: string } 
   return { primary, secondary: match[2] ?? '' }
 }
 
+function intervalSummary(region: MprThresholdRegion): string {
+  return `${thresholdControl(region).absolute} < HU ≤ ${region.upperThreshold}`
+}
+
 function formatThresholdPanelSummaryPrimary(region: MprThresholdRegion): string {
   const unitParts = getThresholdSummaryUnitParts()
-  if (isRelativeThresholdMode(region)) {
-    const suffix = isPetSegmentation.value
-      ? (isZh.value ? '% 区域最大摄取值' : '% regional maximum')
-      : '% / HU'
-    const effectiveThreshold = region.stats ? ` ~ ${formatEffectiveThreshold(region)} ${unitParts.primary}` : ''
-    return `${getThresholdPercent(region).toFixed(1)}${suffix}${effectiveThreshold}`
+  if (thresholdControl(region).relative) {
+    const suffix = thresholdSuffix(region)
+    const effectiveThreshold = confirmedEffectiveThreshold(region) != null ? ` ~ ${formatEffectiveThreshold(region)} ${unitParts.primary}` : ''
+    return `${displayCutoff(thresholdControl(region).percent, true)}${suffix}${effectiveThreshold}`
   }
-  return `${unitParts.primary} > ${formatMetric(getThresholdValue(region))}`
+  if (region.upperThreshold !== undefined) return intervalSummary(region)
+  return `${unitParts.primary} > ${displayCutoff(thresholdControl(region).absolute)}`
 }
 
 function formatThresholdPanelSummarySecondary(): string {
@@ -1384,7 +1500,7 @@ function formatThresholdPanelSummarySecondary(): string {
 }
 
 function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['thresholdMode']): boolean {
-  return region.thresholdMode === mode
+  return thresholdControl(region).mode === mode
 }
 </script>
 
@@ -1425,17 +1541,19 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
             </span>
             <span
               data-testid="mpr-segmentation-processing"
+              role="status"
+              :aria-hidden="!showingProgress"
               class="inline-flex w-[4.75rem] shrink-0 items-center gap-1 rounded-full border border-sky-300/30 bg-sky-400/12 px-2 py-0.5 text-[10px] font-semibold text-sky-100 transition-opacity"
-              :class="props.isProcessing ? 'opacity-100' : 'pointer-events-none opacity-0'"
+              :class="showingProgress ? 'opacity-100' : 'pointer-events-none opacity-0'"
             >
               <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-200"></span>
-              <span>{{ panelCopy.updating }}</span>
+              <span>{{ readingImport !== null ? panelCopy.importing : panelCopy.updating }}</span>
             </span>
           </div>
         </div>
       </div>
       <div class="mpr-segmentation-panel__top-actions flex shrink-0 items-center gap-2">
-        <button type="button" data-testid="mpr-automatic" :disabled="!ctAiEnabled" :title="isZh ? '自动分割' : 'Automatic'" :aria-label="isZh ? '自动分割' : 'Automatic'" class="inline-flex h-8 w-8 items-center justify-center text-[var(--theme-text-primary)] disabled:opacity-50" @click="emit('automatic')">
+        <button v-if="!isPetSegmentation" type="button" data-testid="mpr-automatic" :disabled="!ctAiEnabled" :title="isZh ? '自动分割' : 'Automatic'" :aria-label="isZh ? '自动分割' : 'Automatic'" class="inline-flex h-8 w-8 items-center justify-center text-[var(--theme-text-primary)] disabled:opacity-50" @click="emit('automatic')">
           <AppIcon name="segmentation" :size="18" />
         </button>
         <input
@@ -1445,6 +1563,7 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
           accept=".dvsseg.json,.json,application/json"
           data-testid="mpr-segmentation-import-input"
           @change="handleImportFileChange"
+          @cancel="handleImportFileChange"
         />
         <button
           class="mpr-segmentation-panel__preview-toggle inline-flex h-8 items-center gap-2 px-0 text-[11px] font-semibold transition"
@@ -1468,7 +1587,9 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
         <button
           class="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card-soft)] text-[var(--theme-text-secondary)] transition hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text-primary)]"
           type="button"
-          :title="panelCopy.import"
+          :aria-busy="readingImport !== null"
+          :title="readingImport !== null ? panelCopy.reading : importBlocked ? (isZh ? '影像更新中' : 'Updating image') : panelCopy.import"
+          :disabled="importBlocked"
           data-testid="mpr-segmentation-import"
           @click="openImportFilePicker"
         >
@@ -1477,7 +1598,8 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
         <button
           class="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card-soft)] text-[var(--theme-text-secondary)] transition hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text-primary)]"
           type="button"
-          :title="panelCopy.export"
+          :title="deliveryProblem || (exportBlocked ? (isZh ? '影像更新中' : 'Updating image') : panelCopy.export)"
+          :disabled="exportBlocked"
           data-testid="mpr-segmentation-export"
           @click="requestExportSelectedSegmentation"
         >
@@ -1494,6 +1616,11 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
           <AppIcon name="close" :size="15" />
         </button>
       </div>
+    </div>
+
+    <div v-if="deliveryProblem" role="alert" data-testid="mpr-segmentation-rejection"
+      class="mb-2 shrink-0 text-xs text-[var(--theme-text-primary)]">
+      {{ deliveryProblem }}
     </div>
 
     <div
@@ -1555,7 +1682,8 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
       <div
         v-for="region in regions"
         v-if="!props.embedded || embeddedMode === 'segmentation:threshold'"
-        :key="region.id"
+        :key="JSON.stringify([region.id, editSession])"
+        :data-edit-session="editSession"
         class="mpr-segmentation-panel__item rounded-md border px-2.5 py-2 transition"
         :class="region.id === displayedConfig.selectedRegionId ? 'mpr-segmentation-panel__item--active' : ''"
         :data-testid="`mpr-threshold-select-${region.id}`"
@@ -1636,19 +1764,21 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
         </div>
 
         <div
-          class="mpr-segmentation-panel__metrics mt-2 grid min-h-[4.5rem] grid-cols-2 gap-1.5 text-[11px] sm:grid-cols-3"
+          class="mpr-segmentation-panel__metrics relative mt-2 grid min-h-[4.5rem] grid-cols-2 gap-1.5 text-[11px] sm:grid-cols-3"
           :data-testid="`mpr-threshold-metrics-${region.id}`"
         >
+          <span v-if="editingMessage" class="mpr-segmentation-panel__metric-preview">{{ editingMessage }}</span>
           <div
             v-for="metric in getThresholdMetricRows(region)"
             :key="metric.key"
             class="mpr-segmentation-panel__metric-cell relative min-w-0 rounded-lg border px-2 py-1.5"
-            :class="{ 'mpr-segmentation-panel__metric-cell--notice': metric.notice }"
+            :class="{ 'mpr-segmentation-panel__metric-cell--notice': metric.notice, invisible: !!editingMessage || shouldShowRegionStatsStatus(region) }"
           >
             <div class="mpr-segmentation-panel__metric-label flex items-center gap-1 text-[9px] font-semibold tracking-[0.08em] text-[var(--theme-text-muted)]">
               <span>{{ metric.label }}</span>
               <button
                 v-if="getMetricHelpText(metric)"
+                :disabled="!!editingMessage"
                 type="button"
                 class="mpr-segmentation-panel__metric-help-button"
                 :title="getMetricHelpText(metric)"
@@ -1658,9 +1788,9 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
                 <AppIcon name="explanation" :size="11" />
               </button>
             </div>
-            <div class="mpr-segmentation-panel__metric-value mt-0.5 break-words font-semibold text-[var(--theme-text-secondary)]">{{ metric.value }}</div>
+            <div class="mpr-segmentation-panel__metric-value mt-0.5 break-words font-semibold text-[var(--theme-text-secondary)]">{{ editingMessage ? '—' : metric.value }}</div>
             <div
-              v-if="isMetricHelpOpen(region.id, metric.key)"
+              v-if="!editingMessage && isMetricHelpOpen(region.id, metric.key)"
               class="mpr-segmentation-panel__metric-help-popover"
               role="note"
               :data-testid="`mpr-threshold-metric-help-${region.id}-${metric.key}`"
@@ -1669,23 +1799,23 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
               <p>{{ getMetricHelpText(metric) }}</p>
             </div>
           </div>
-        </div>
-
-        <div
-          v-if="shouldShowRegionStatsStatus(region)"
-          class="mpr-segmentation-panel__stats-status mt-2 flex items-center justify-between gap-2 rounded-lg border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card-soft)] px-2.5 py-2 text-[11px] text-[var(--theme-text-secondary)]"
-          :class="`mpr-segmentation-panel__stats-status--${getRegionStatsStatus(region)}`"
-          :data-testid="`mpr-threshold-status-${region.id}`"
-        >
-          <span>{{ getRegionStatsMessage(region) }}</span>
-          <button
-            v-if="getRegionStatsStatus(region) === 'error'"
-            type="button"
-            class="shrink-0 rounded-md border border-[var(--theme-border-soft)] px-2 py-1 font-semibold text-[var(--theme-text-primary)] hover:border-[var(--theme-border-strong)]"
-            @click.stop="retryRegionStats"
+          <div
+            v-if="!editingMessage && shouldShowRegionStatsStatus(region)"
+            role="status"
+            class="mpr-segmentation-panel__stats-status absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-lg border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-2.5 py-2 text-center text-[11px] text-[var(--theme-text-secondary)]"
+            :class="`mpr-segmentation-panel__stats-status--${getRegionStatsStatus(region)}`"
           >
-            {{ statsCopy.retry }}
-          </button>
+            <strong v-if="getRegionStatsStatus(region) === 'empty'" class="text-base tabular-nums">N 0</strong>
+            <span class="min-h-0 overflow-y-auto break-words" :data-testid="`mpr-threshold-status-${region.id}`">{{ getRegionStatsMessage(region) }}</span>
+            <button
+              v-if="getRegionStatsStatus(region) === 'error'"
+              type="button"
+              class="shrink-0 rounded-md border border-[var(--theme-border-soft)] px-2 py-1 font-semibold text-[var(--theme-text-primary)] hover:border-[var(--theme-border-strong)]"
+              @click.stop="retryRegionStats"
+            >
+              {{ statsCopy.retry }}
+            </button>
+          </div>
         </div>
 
         <div
@@ -1694,22 +1824,26 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
         >
           <div
             class="mpr-segmentation-panel__adjust-row mpr-segmentation-panel__adjust-row--threshold"
+            :class="{ 'mpr-segmentation-panel__adjust-row--signed': mobile && thresholdControl(region).mode === 'hu' }"
           >
-            <span class="mpr-segmentation-panel__adjust-label text-[12px] font-semibold text-[var(--theme-text-secondary)]">{{ getThresholdControlLabel(region) }}</span>
+            <span class="mpr-segmentation-panel__adjust-label text-[12px] font-semibold text-[var(--theme-text-secondary)]">{{ thresholdControl(region).relative ? panelCopy.percent : allowsInterval ? 'HU >' : intensityUnitLabel }}</span>
             <div class="mpr-segmentation-panel__record-mode inline-flex shrink-0 rounded-md border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] p-0.5">
               <button
                 class="h-6 rounded px-2 text-[11px] font-semibold transition"
                 :class="isThresholdMode(region, isPetSegmentation ? 'absolute' : 'hu') ? 'bg-[var(--theme-accent)] text-white' : 'text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'"
                 type="button"
+                :aria-pressed="isThresholdMode(region, isPetSegmentation ? 'absolute' : 'hu')"
+                :disabled="isPetSegmentation && region.thresholdMode === 'percentMax' && confirmedEffectiveThreshold(region) == null"
                 @click.stop="updateThresholdMode(region, isPetSegmentation ? 'absolute' : 'hu')"
               >
                 {{ panelCopy.absolute }}
               </button>
               <button
                 class="h-6 rounded px-2 text-[11px] font-semibold transition"
-                :class="isThresholdMode(region, isPetSegmentation ? 'percentMax' : 'percentile') ? 'bg-[var(--theme-accent)] text-white' : 'text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'"
+                :class="isThresholdMode(region, thresholdControl(region).relativeMode) ? 'bg-[var(--theme-accent)] text-white' : 'text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'"
                 type="button"
-                @click.stop="updateThresholdMode(region, isPetSegmentation ? 'percentMax' : 'percentile')"
+                :aria-pressed="isThresholdMode(region, thresholdControl(region).relativeMode)"
+                @click.stop="updateThresholdMode(region, thresholdControl(region).relativeMode)"
               >
                 %
               </button>
@@ -1717,46 +1851,70 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
             <input
               class="mpr-segmentation-panel__adjust-slider"
               type="range"
-              :min="getThresholdControlMinimum(region)"
-              :max="getThresholdControlMaximum(region)"
-              :step="getThresholdControlStep(region)"
-              :value="getThresholdControlValue(region)"
-              @input.stop="updateThresholdControl(region, ($event.target as HTMLInputElement).value, 'move')"
-              @change.stop="updateThresholdControl(region, ($event.target as HTMLInputElement).value, 'end')"
+              :disabled="awaitingPixels"
+              :aria-label="thresholdLabel(region)"
+              :min="thresholdControl(region).min"
+              :max="thresholdControl(region).max"
+              :step="thresholdControl(region).step"
+              :value="thresholdControl(region).value"
+              @input.stop="editRegionValue(region, 'threshold', $event)"
+              @change.stop="editRegionValue(region, 'threshold', $event)"
+              @blur.stop="editRegionValue(region, 'threshold', $event)"
+              @pointerup.stop="editRegionValue(region, 'threshold', $event)"
+              @pointercancel.stop="editRegionValue(region, 'threshold', $event)"
             />
-            <input
-              class="mpr-segmentation-panel__adjust-input rounded-md border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-2 py-1 text-right text-[12px] text-[var(--theme-text-primary)] outline-none transition focus:border-[var(--theme-border-strong)]"
-              type="number"
-              :min="getThresholdControlMinimum(region)"
-              :max="getThresholdControlMaximum(region)"
-              :step="getThresholdControlStep(region)"
-              :value="getThresholdControlValue(region)"
-              @input.stop="updateThresholdControl(region, ($event.target as HTMLInputElement).value, 'move')"
-              @change.stop="updateThresholdControl(region, ($event.target as HTMLInputElement).value, 'end')"
-            />
+            <ThresholdNumber v-slot="{ value }"
+              :key="JSON.stringify([tabKey, seriesId, viewportViewIds, draftVolume, region.id, thresholdControl(region).mode, region.upperThreshold])"
+              :disabled="awaitingPixels" :current="thresholdControl(region).value" :upper="region.upperThreshold"
+              class="mpr-segmentation-panel__threshold-value" :zh="isZh" :signed="!!mobile && thresholdControl(region).mode === 'hu'">
+              <input
+                class="mpr-segmentation-panel__adjust-input rounded-md border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-2 py-1 text-right text-[12px] text-[var(--theme-text-primary)] outline-none transition focus:border-[var(--theme-border-strong)]"
+                type="number"
+                :disabled="awaitingPixels" inputmode="decimal" autocomplete="off"
+                :aria-label="thresholdLabel(region)"
+                :min="thresholdControl(region).min"
+                :max="region.upperThreshold ?? thresholdControl(region).max"
+                :step="region.upperThreshold !== undefined || (thresholdControl(region).mode === 'hu' && !Number.isInteger(Number(value))) ? 'any' : thresholdControl(region).step"
+                :value="value"
+                @input.stop="editRegionValue(region, 'threshold', $event)"
+                @change.stop="editRegionValue(region, 'threshold', $event)"
+                @blur.stop="editRegionValue(region, 'threshold', $event)"
+              />
+            </ThresholdNumber>
           </div>
+
+          <HuIntervalLimit v-if="allowsInterval && !thresholdControl(region).relative"
+            :key="JSON.stringify([tabKey, seriesId, viewportViewIds, draftVolume, region.id])" :busy="frameBusy"
+            :lower="thresholdControl(region).absolute" :upper="region.upperThreshold" :zh="isZh" :mobile="mobile"
+            @commit="editUpper(region, $event)" />
 
           <div class="mpr-segmentation-panel__adjust-row mpr-segmentation-panel__adjust-row--with-unit">
             <span class="mpr-segmentation-panel__adjust-label text-[12px] font-semibold text-[var(--theme-text-secondary)]">{{ panelCopy.depth }}</span>
             <input
               class="mpr-segmentation-panel__adjust-slider"
               type="range"
+              :disabled="awaitingPixels"
               :min="MPR_SEGMENTATION_DEPTH_LIMITS.min"
               :max="getDepthMaximum(region)"
-              step="0.5"
+              step="0.1"
               :value="clampDepthForRegion(region, region.box.depthMm)"
-              @input.stop="updateDepth(region, ($event.target as HTMLInputElement).value, 'move')"
-              @change.stop="updateDepth(region, ($event.target as HTMLInputElement).value, 'end')"
+              @input.stop="editRegionValue(region, 'depth', $event)"
+              @change.stop="editRegionValue(region, 'depth', $event)"
+              @blur.stop="editRegionValue(region, 'depth', $event)"
+              @pointerup.stop="editRegionValue(region, 'depth', $event)"
+              @pointercancel.stop="editRegionValue(region, 'depth', $event)"
             />
             <input
               class="mpr-segmentation-panel__adjust-input rounded-md border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-2 py-1 text-right text-[12px] text-[var(--theme-text-primary)] outline-none transition focus:border-[var(--theme-border-strong)]"
               type="number"
+              :disabled="awaitingPixels"
               :min="MPR_SEGMENTATION_DEPTH_LIMITS.min"
               :max="getDepthMaximum(region)"
-              step="0.5"
+              step="0.1"
               :value="clampDepthForRegion(region, region.box.depthMm)"
-              @input.stop="updateDepth(region, ($event.target as HTMLInputElement).value, 'move')"
-              @change.stop="updateDepth(region, ($event.target as HTMLInputElement).value, 'end')"
+              @input.stop="editRegionValue(region, 'depth', $event)"
+              @change.stop="editRegionValue(region, 'depth', $event)"
+              @blur.stop="editRegionValue(region, 'depth', $event)"
             />
             <span class="mpr-segmentation-panel__adjust-unit text-[11px] font-semibold text-[var(--theme-text-muted)]">mm</span>
           </div>
@@ -1841,16 +1999,18 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
             </button>
           </div>
           <div
-            class="mpr-segmentation-panel__metrics mt-2 grid min-h-[4.5rem] grid-cols-2 gap-1.5 text-[11px] sm:grid-cols-3"
+            class="mpr-segmentation-panel__metrics relative mt-2 grid min-h-[4.5rem] grid-cols-2 gap-1.5 text-[11px] sm:grid-cols-3"
             :data-testid="`mpr-voi-metrics-${sphere.id}`"
           >
+            <span v-if="editingMessage" class="mpr-segmentation-panel__metric-preview">{{ editingMessage }}</span>
             <div
               v-for="metric in getVoiMetricRows(sphere)"
+              :class="{ invisible: !!editingMessage }"
               :key="metric.key"
               class="mpr-segmentation-panel__metric-cell min-w-0 rounded-lg border px-2 py-1.5"
             >
               <div class="mpr-segmentation-panel__metric-label text-[9px] font-semibold uppercase tracking-[0.08em] text-[var(--theme-text-muted)]">{{ metric.label }}</div>
-              <div class="mpr-segmentation-panel__metric-value mt-0.5 break-words font-semibold text-[var(--theme-text-secondary)]">{{ metric.value }}</div>
+              <div class="mpr-segmentation-panel__metric-value mt-0.5 break-words font-semibold text-[var(--theme-text-secondary)]">{{ editingMessage ? '—' : metric.value }}</div>
             </div>
           </div>
         </div>
@@ -2068,7 +2228,7 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
             type="button"
             class="theme-button-primary rounded-2xl px-5 py-2.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
             data-testid="mpr-segmentation-export-confirm-submit"
-            :disabled="pendingExportSelectedCount <= 0"
+            :disabled="exportBlocked || pendingExportSelectedCount <= 0"
             @click="confirmPendingExport"
           >
             {{ panelCopy.confirmExport }}
@@ -2111,6 +2271,19 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
 .mpr-segmentation-panel__preview-label,
 .mpr-segmentation-panel__mode-label {
   min-width: 0;
+}
+
+.mpr-segmentation-panel__metric-preview {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  padding: 0.5rem;
+  border-radius: 0.5rem;
+  color: var(--theme-text-primary);
+  background: var(--theme-surface-card);
 }
 
 .mpr-segmentation-panel__top-actions {
@@ -2298,6 +2471,7 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
 }
 
 .mpr-segmentation-panel__metric-help-popover {
+  overflow-wrap: anywhere;
   position: absolute;
   z-index: 30;
   top: calc(100% + 0.25rem);
@@ -2508,10 +2682,11 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
 }
 
 .mpr-segmentation-panel--mobile .mpr-segmentation-panel__metric-cell {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.15rem 0.35rem;
   min-height: 1.75rem;
   border-radius: 0.5rem;
   padding: 0.3rem 0.45rem;
@@ -2523,11 +2698,10 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
 }
 
 .mpr-segmentation-panel--mobile .mpr-segmentation-panel__metric-value {
-  margin-top: 0;
-  overflow: hidden;
+  margin: 0 0 0 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: right;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .mpr-segmentation-panel__icon-action {
@@ -2598,5 +2772,28 @@ function isThresholdMode(region: MprThresholdRegion, mode: MprThresholdRegion['t
   cursor: not-allowed;
   opacity: 0.72;
   filter: grayscale(0.28);
+}
+
+.mpr-segmentation-panel__threshold-value { grid-area: input; }
+.mpr-segmentation-panel__adjust-row--signed {
+  grid-template-areas: 'label mode input' 'slider slider slider';
+  grid-template-columns: minmax(2rem, 1fr) auto minmax(112px, 132px);
+  gap: 4px;
+}
+.mpr-segmentation-panel__adjust-row--signed .mpr-segmentation-panel__record-mode button {
+  height: 40px;
+  white-space: nowrap;
+  padding-inline: 6px;
+}
+@container (max-width: 262px) {
+  .mpr-segmentation-panel__adjust-row--signed {
+    grid-template-columns: minmax(2rem, 1fr) auto 116px;
+  }
+}
+@container (max-width: 280px) {
+  .mpr-segmentation-panel__adjust-row--signed {
+    grid-template-areas: 'mode mode' 'label input' 'slider slider';
+    grid-template-columns: 32px minmax(0, 1fr);
+  }
 }
 </style>

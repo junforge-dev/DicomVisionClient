@@ -1,5 +1,6 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, rmdir } from 'node:fs/promises'
 import { existsSync, statSync } from 'node:fs'
+import { compareApps, describeApp } from './mac-bundle-contents.mjs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -40,6 +41,7 @@ function parseArgs() {
     }
   }
 
+  if (!['auto', 'never', 'always'].includes(parsed.smoke)) throw new Error('Invalid smoke mode')
   if (parsed.arch === 'all') {
     throw new Error('verify-mac-artifact verifies one architecture at a time.')
   }
@@ -85,6 +87,13 @@ function verifyAppBundle(appPath, args) {
   const serverExecutablePath = join(appPath, 'Contents', 'Resources', 'server', 'DicomVisionServer')
 
   assertDirectoryExists(appPath, 'App bundle')
+  const metadata = readCommand('plutil', [
+    '-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', join(appPath, 'Contents', 'Info.plist')
+  ])
+  if (!metadata.ok || metadata.stdout.trim() !== getPackageVersion()) {
+    throw new Error('Unexpected packaged app version in ' + appPath)
+  }
+  assertFileExists(join(appPath, 'Contents', 'Resources', 'app.asar'), 'Reader resources')
   assertFileExists(appExecutablePath, 'App executable')
   assertFileExists(serverExecutablePath, 'Embedded backend executable')
   assertExecutableArchitecture(appExecutablePath, args.arch)
@@ -110,15 +119,18 @@ function findBuiltAppPath(arch) {
   return candidates.find((candidate) => existsSync(candidate)) ?? null
 }
 
-async function verifyDmg(dmgPath, args) {
+async function verifyDmg(dmgPath, args, reference) {
   const mountRoot = await mkdtemp(join(tmpdir(), 'dicomvision-dmg-'))
+  let mounted = false
   try {
-    run('hdiutil', ['attach', dmgPath, '-nobrowse', '-readonly', '-mountpoint', mountRoot])
+    run('hdiutil', ['attach', dmgPath, '-nobrowse', '-noautoopen', '-readonly', '-mountpoint', mountRoot])
+    mounted = true
     const mountedAppPath = join(mountRoot, 'DicomVision.app')
     verifyAppBundle(mountedAppPath, args)
+    compareApps(reference, describeApp(mountedAppPath))
   } finally {
-    run('hdiutil', ['detach', mountRoot], { allowFailure: true })
-    await rm(mountRoot, { recursive: true, force: true })
+    if (mounted) run('hdiutil', ['detach', mountRoot])
+    await rmdir(mountRoot)
   }
 }
 
@@ -132,15 +144,29 @@ function shouldRunSmoke(args) {
   return args.arch === getHostMacArch()
 }
 
-function runSmokeTest(appPath) {
-  const executablePath = join(appPath, 'Contents', 'MacOS', 'DicomVision')
-  run(executablePath, ['--smoke-test'], {
-    env: {
-      ...process.env,
-      DICOM_VISION_DESKTOP_SMOKE: '1'
-    },
-    timeoutMs: 60000
-  })
+async function runSmokeTest(appPath) {
+  // Launch Services can report success even when the child fails to start.
+  // The app writes a receipt only after its embedded service has also stopped.
+  const profile = await mkdtemp(join(tmpdir(), 'dicomvision-startup-'))
+  try {
+    run('/usr/bin/open', [
+      '-gnW',
+      '--env', 'DICOM_VISION_DESKTOP_SMOKE=1',
+      '--env', 'DICOM_VISION_SERVER_ORIGIN=',
+      '--env', 'DICOM_VISION_USER_DATA_DIR=' + profile,
+      '--env', 'HOME=' + profile,
+      '--env', 'CFFIXED_USER_HOME=' + profile,
+      '--env', 'TMPDIR=' + profile,
+      '--env', 'NO_PROXY=localhost,127.0.0.1,::1',
+      ...(process.env.VOXPLANE_TEST_SCREEN ? ['--env', 'VOXPLANE_TEST_SCREEN=' + process.env.VOXPLANE_TEST_SCREEN] : []),
+      appPath, '--args', '--smoke-test'
+    ], { timeoutMs: 120000 })
+    const version = await readFile(join(profile, 'reader-startup.ok'), 'utf8').catch(() => '')
+    if (version !== getPackageVersion()) throw new Error('Packaged reader startup was not confirmed')
+    console.log('Verified packaged reader startup and backend shutdown')
+  } finally {
+    await rm(profile, { recursive: true, force: true })
+  }
 }
 
 const args = parseArgs()
@@ -155,13 +181,20 @@ const zipPath = artifactPath('zip')
 assertFileExists(dmgPath, 'macOS DMG artifact')
 assertFileExists(zipPath, 'macOS ZIP artifact')
 
-const builtAppPath = findBuiltAppPath(args.arch)
-if (builtAppPath) {
-  verifyAppBundle(builtAppPath, args)
-  if (shouldRunSmoke(args)) {
-    runSmokeTest(builtAppPath)
+const extracted = await mkdtemp(join(tmpdir(), 'dicomvision-zip-'))
+try {
+  run('ditto', ['-x', '-k', zipPath, extracted])
+  const zipApp = join(extracted, 'DicomVision.app')
+  verifyAppBundle(zipApp, args)
+  const contents = describeApp(zipApp)
+  const builtAppPath = findBuiltAppPath(args.arch)
+  if (builtAppPath) {
+    verifyAppBundle(builtAppPath, args)
+    compareApps(contents, describeApp(builtAppPath))
   }
+  await verifyDmg(dmgPath, args, contents)
+  if (shouldRunSmoke(args)) await runSmokeTest(zipApp)
+  console.log(`Verified macOS artifacts for ${args.arch} (${contents.size} entries)`)
+} finally {
+  await rm(extracted, { recursive: true, force: true })
 }
-
-await verifyDmg(dmgPath, args)
-console.log(`Verified macOS artifacts for ${args.arch}`)

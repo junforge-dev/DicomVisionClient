@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import AppIcon from '../../AppIcon.vue'
 import ViewerToolbarDock from '../../workspace/shell/ViewerToolbarDock.vue'
 import MprMipConfigPanel from '../../workspace/MprMipConfigPanel.vue'
+import { mprMipOwnerKey } from '../../workspace/mprMipOwnerKey'
 import FourDStatusControls from './FourDStatusControls.vue'
 import MprView from './MprView.vue'
 import type { StackTool, StackToolOptionSelectBehavior } from '../../workspace/shell/toolbarTypes'
@@ -21,11 +22,12 @@ import type {
   ViewerTabItem
 } from '../../../types/viewer'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
-import { isFourDPhaseDisplayed } from '../../../composables/workspace/views/fourDPhaseState'
+import { resolveFourDSelection } from '../../../composables/workspace/views/fourDPhaseState'
 import { buildViewportFrameStyle } from '../../../composables/workspace/layout/viewportSizing'
 
 const props = defineProps<{
   activeTab: ViewerTabItem
+  cprButtonHost?: HTMLElement | null
   activeOperation: string
   activeViewportKey: string
   activeTools: StackTool[]
@@ -127,23 +129,10 @@ const rawPhaseIndex = computed(() => {
   return Number.isFinite(value) ? Math.trunc(value) : 0
 })
 
-const normalizedPhaseIndex = computed(() => {
-  const maxIndex = Math.max(0, phaseItems.value.length - 1)
-  return Math.min(Math.max(rawPhaseIndex.value, 0), maxIndex)
-})
-const requestedPhaseUnavailable = computed(() => {
-  const status = props.activeTab.fourDPhaseCache?.[normalizedPhaseIndex.value]?.status
-  return status === 'loading' || status === 'pending' || status === 'error'
-})
-const displayedPhaseIndex = computed(() => {
-  const tab = props.activeTab
-  // Manifest-only previews have no live view IDs. Once bound, all three planes must agree.
-  if (!Object.values(tab.viewportViewIds ?? {}).some(Boolean) && !Object.keys(tab.fourDPhaseViewIds ?? {}).length) {
-    return requestedPhaseUnavailable.value ? -1 : normalizedPhaseIndex.value
-  }
-  return phaseItems.value.findIndex(phase => isFourDPhaseDisplayed(tab, String(phase.phaseIndex)))
-})
-const phaseActionsLocked = computed(() => requestedPhaseUnavailable.value || displayedPhaseIndex.value !== normalizedPhaseIndex.value)
+const selection = computed(() => resolveFourDSelection(props.activeTab, phaseItems.value))
+const normalizedPhaseIndex = computed(() => selection.value.requestedIndex)
+const displayedPhaseIndex = computed(() => selection.value.displayedIndex)
+const phaseActionsLocked = computed(() => selection.value.locked)
 const phaseTransitionLabel = computed(() => {
   const requested = normalizedPhaseIndex.value + 1
   const displayed = displayedPhaseIndex.value + 1
@@ -382,6 +371,7 @@ watch(
           data-imaging-stage="true"
         >
         <MprView
+          :cpr-button-host="cprButtonHost"
           :inert="phaseActionsLocked"
           :active-tab="activeTab"
           :organ-masks-enabled="!interactionLocked"
@@ -442,6 +432,7 @@ watch(
 
       <ViewerToolbarDock
         :active-tab="activeTab"
+        :active-viewport-key="activeViewportKey"
         :active-tools="activeTools"
         :are-toolbar-actions-disabled="toolbarLocked"
         :is-playing="isSlicePlaybackPlaying"
@@ -475,6 +466,7 @@ watch(
         <template #panel>
           <MprMipConfigPanel
             v-if="isMprMipPanelOpen && activeMprMipConfig"
+            :key="mprMipOwnerKey(activeTab)"
             class="four-d-dock-panel"
             :config="activeMprMipConfig"
             @config-change="(config, actionType) => !phaseActionsLocked && emit('mprMipConfigChange', config, actionType)"

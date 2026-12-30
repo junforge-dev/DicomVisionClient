@@ -210,13 +210,13 @@ for (const change of ['slice','window','tab'] as const) {
   })
 }
 
-for (const corners of ['default','off'] as const) test(`forward real PNG export only after the same Stack confirms B (corners ${corners})`, async ({page,isMobile},info)=>{
+for (const corners of ['default','off','desktop off'] as const) test(`forward real PNG export only after the same Stack confirms B (corners ${corners})`, async ({page,isMobile},info)=>{
   test.skip(isMobile,'The desktop Stack has native slice navigation shortcuts.')
   test.setTimeout(60000)
   const frames = observeStills(page)
   const transfers=observeExports(page,info,frames)
   if (corners==='off') {
-    // Shared export preference; the mobile settings UI exposes this checkbox.
+    // Preferences written from the mobile shell must carry over to desktop.
     await page.goto('/m')
     await page.getByTestId('mobile-settings-button').click()
     await page.getByTestId('mobile-settings-nav-dicom-export').click()
@@ -226,6 +226,28 @@ for (const corners of ['default','off'] as const) test(`forward real PNG export 
   await setup(page,false,info)
   const sliceLabel = (index: number) => page.getByText(new RegExp('^Im:\\s*'+index+'\\s*/\\s*24$')).first()
   await expect(sliceLabel(2)).toBeVisible()
+  if (corners === 'desktop off') {
+    await page.getByRole('button', { name: /打开设置/ }).first().click()
+    const group = page.getByTestId('settings-group-export')
+    if (await group.getAttribute('aria-expanded') !== 'true') await group.click()
+    await page.getByTestId('settings-section-dicomExport').click()
+    const png = page.getByRole('group', { name: 'PNG', exact: true })
+    const dicom = page.getByRole('group', { name: 'DICOM', exact: true })
+    for (const name of ['导出测量', '导出标注']) {
+      const raster = png.getByRole('checkbox', { name })
+      const data = dicom.getByRole('checkbox', { name })
+      const before = await data.isChecked()
+      const selected = await raster.isChecked()
+      await raster.setChecked(!selected)
+      expect(await data.isChecked()).toBe(before)
+      await raster.setChecked(selected)
+    }
+    const field = png.getByRole('checkbox', { name: '导出四角信息' })
+    await field.uncheck()
+    await expect(field).not.toBeChecked()
+    await page.screenshot({ path: info.outputPath('png-settings.png') })
+    await page.getByRole('button', { name: '关闭设置' }).click()
+  }
   await openPng(page,false)
   const shownA=await visibleCorners(page)
   const a = await savePng(page,info,'slice-a')
@@ -280,7 +302,8 @@ for (const corners of ['default','off'] as const) test(`forward real PNG export 
   expect(shownB.topLeft).toContain('Im: 24/24')
   for (const [i,stem] of ['slice-a','held-export','slice-b'].entries()) {
     const shown=i===2?shownB:shownA
-    expect(Object.values(shown).flat()).toHaveLength(10)
+    expect(Object.values(shown).flat()).toHaveLength(9)
+    expect(shown.bottomRight).toEqual([expect.stringMatching(/^Zoom:/), expect.stringMatching(/^Rot:/)])
     for (const [key,band] of Object.entries(raster[stem])) {
       const wanted=corners==='default'?shown[key].map((_,n)=>[n]):shown[key].map(()=>[])
       expect.soft(band.matchIndices,`${stem} ${key}: ${band.text.join(' | ')}`).toEqual(wanted)
@@ -333,7 +356,8 @@ test('numeric PNG prints the applied rotation and flip, not the default transfor
   expect(transform).toMatchObject({rotation:90,flipX:true,flipY:false})
   expect(saved.field).not.toBe(original.field)
   expect(omitted).toBe(0)
-  expect(Object.values(shown).flat()).toHaveLength(10)
+  expect(Object.values(shown).flat()).toHaveLength(9)
+  expect(shown.bottomRight).toEqual([expect.stringMatching(/^Zoom:/), expect.stringMatching(/^Rot:/)])
   for (const [key,band] of Object.entries(raster)) {
     expect.soft(band.matchIndices,key).toEqual(shown[key].map((_,i)=>[i]))
     expect.soft(band.visibleBands,key).toBe(shown[key].length)
@@ -503,4 +527,3 @@ test('cancel and document unload while naming do not download a PNG',async({page
   await page.waitForTimeout(600)
   expect(downloads).toEqual([])
 })
-

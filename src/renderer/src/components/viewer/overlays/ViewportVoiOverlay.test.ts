@@ -1,9 +1,13 @@
+import { nextTick, ref } from 'vue'
+import { MPR_SEGMENTATION_OFFLINE } from '../../../composables/workspace/segmentation/mprSegmentationDelivery'
+import { createMprGesturePreview, MPR_GESTURE_PREVIEW } from '../../../composables/workspace/segmentation/mprGesturePreview'
 import { mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { STACK_OPERATION_PREFIX } from '@shared/viewerConstants'
 import ViewportVoiOverlay from './ViewportVoiOverlay.vue'
 import type {
   MprPlaneInfo,
+  ViewerTabItem,
   MprSegmentationConfig,
   MprSegmentationOverlayWorldPoint,
   MprThresholdRegionBox,
@@ -1141,6 +1145,79 @@ describe('ViewportVoiOverlay', () => {
     }
   })
 
+  it.each(['percentile', 'percentMax'] as const)(
+    'recomputes a %s mask for new values with identical geometry and count',
+    async (thresholdMode) => {
+      const callbacks: FrameRequestCallback[] = []
+      const flush = async (): Promise<void> => {
+        await nextTick()
+        await nextTick()
+        callbacks.splice(0).forEach((callback) => callback(0))
+      }
+      const raf = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => callbacks.push(callback))
+      const context = createCanvasContextMock()
+      const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context)
+      const config = createSegmentationConfig()
+      config.thresholdRegions[0]!.thresholdMode = thresholdMode
+      config.thresholdRegions[0]!.thresholdPercentMax = 80
+      const frame = (base: number, totalCount = 3) => ({
+        regions: [{
+          regionId: 'r1', visible: true, rect: null, sampleRevision: 9,
+          guideAuthoritative: true, guideIntersectsPlane: true,
+          guideWorldPoints: [
+            coronalWorldPointAtCanvas(0.2, 0.2), coronalWorldPointAtCanvas(0.8, 0.2),
+            coronalWorldPointAtCanvas(0.8, 0.8), coronalWorldPointAtCanvas(0.2, 0.8)
+          ],
+          samples: { points: [24.5, 50.5, base, 25.5, 50.5, base + 2, 26.5, 50.5, base + 4], sampledCount: 3, totalCount }
+        }]
+      })
+      try {
+        const wrapper = mount(ViewportVoiOverlay, {
+          props: {
+            activeOperation: 'segmentation:threshold', editable: true, isActive: true,
+            viewportKey: 'mpr-cor', config, imageFrame: { left: 0, top: 0, width: 100, height: 100 },
+            mprPlane: coronalPlane, segmentationOverlay: frame(900)
+          }
+        })
+        await flush()
+        expect(context.fill).toHaveBeenCalled()
+        vi.mocked(context.fill).mockClear()
+        await wrapper.setProps({ segmentationOverlay: frame(10) })
+        await flush()
+        expect(context.fill).toHaveBeenCalled()
+        vi.mocked(context.clearRect).mockClear()
+        vi.mocked(context.fill).mockClear()
+        await wrapper.setProps({ segmentationOverlay: frame(10, 9) })
+        await flush()
+        expect(context.clearRect).toHaveBeenCalled()
+        expect(context.fill).not.toHaveBeenCalled()
+
+        const incomplete = frame(10)
+        incomplete.regions[0]!.samples.points.splice(-3)
+        await wrapper.setProps({ segmentationOverlay: incomplete })
+        await flush()
+        expect(context.fill).not.toHaveBeenCalled()
+
+        if (thresholdMode === 'percentile') {
+          const plateau = frame(10)
+          plateau.regions[0]!.samples.points.splice(0, 9, 24.5, 50.5, 10, 25.5, 50.5, 10, 26.5, 50.5, 10)
+          await wrapper.setProps({ segmentationOverlay: plateau })
+          await flush()
+          expect(context.fill).not.toHaveBeenCalled()
+          const changed = structuredClone(plateau)
+          changed.regions[0]!.samples.points[8] = 10.0001
+          await wrapper.setProps({ segmentationOverlay: changed })
+          await flush()
+          expect(context.fill).toHaveBeenCalled()
+        }
+        wrapper.unmount()
+      } finally {
+        getContext.mockRestore()
+        raf.mockRestore()
+      }
+    }
+  )
+
   it('redraws threshold highlight samples when sampled points change without a revision or length change', async () => {
     const clearRect = vi.fn()
     const rafCallbacks: FrameRequestCallback[] = []
@@ -1742,6 +1819,137 @@ describe('ViewportVoiOverlay', () => {
     ])
   })
 
+  describe.each(['threshold', 'voi'] as const)('an interrupted %s drag', kind => {
+    function begin() {
+      const wrapper = mount(ViewportVoiOverlay, {
+        props: {
+          activeOperation: 'segmentation:' + kind,
+          editable: true, isActive: true, viewportKey: 'mpr-cor',
+          config: createEmptyConfig(),
+          imageFrame: { left: 0, top: 0, width: 100, height: 100 },
+          mprPlane: coronalPlane
+        }
+      })
+      const overlay = prepareOverlayElement(wrapper)
+      const changes = () => wrapper.emitted<[MprSegmentationConfig, string]>('configChange') ?? []
+      wrapper.get('svg rect').element.dispatchEvent(createPointerEvent('pointerdown', 30, 30))
+      overlay.dispatchEvent(createPointerEvent('pointermove', 64, 64))
+      expect(changes().at(-1)?.[1]).toBe('local')
+      return { wrapper, overlay, changes }
+    }
+
+    it.each(['pointercancel', 'lostpointercapture'])('does not draw using %s coordinates', async event => {
+      const { wrapper, overlay, changes } = begin()
+      overlay.dispatchEvent(createPointerEvent(event, 0, 0))
+      overlay.dispatchEvent(createPointerEvent('pointerup', 81, 61))
+      await wrapper.vm.$nextTick()
+      expect(changes().some(([, action]) => action === 'end')).toBe(false)
+      expect(changes().at(-1)?.[0]).toMatchObject({ thresholdRegions: [], voiSpheres: [] })
+      wrapper.unmount()
+    })
+
+    it.each(['resize', 'plane', 'tool'])('retires a draft across a change of %s', async cause => {
+      const { wrapper, overlay, changes } = begin()
+      if (cause === 'resize') await wrapper.setProps({
+        imageFrame: { left: 5, top: 10, width: 210, height: 150 }
+      })
+      else if (cause === 'plane') await wrapper.setProps({
+        mprPlane: { ...coronalPlane, centerWorld: [0, 5, 0] }
+      })
+      else await wrapper.setProps({ activeOperation: 'stack:pan' })
+      overlay.dispatchEvent(createPointerEvent('pointerup', 80, 72))
+      expect(changes().some(([, action]) => action === 'end')).toBe(false)
+      expect(changes().at(-1)?.[0]).toMatchObject({ thresholdRegions: [], voiSpheres: [] })
+      wrapper.unmount()
+    })
+
+    it('does not restore the first gesture over a new volume or a later edit', async () => {
+      const { wrapper, overlay, changes } = begin()
+      const previous = changes().length
+      await wrapper.setProps({ config: { ...createEmptyConfig(), clientRevision: 90 } })
+      overlay.dispatchEvent(createPointerEvent('pointercancel', 0, 0))
+      overlay.dispatchEvent(createPointerEvent('pointerup', 65, 75))
+      expect(changes()).toHaveLength(previous)
+      wrapper.unmount()
+    })
+
+    it('keeps the intended release despite a different pointer cancelling and the normal loss of capture', () => {
+      const { wrapper, overlay, changes } = begin()
+      overlay.dispatchEvent(createPointerEvent('pointercancel', 0, 0, 5))
+      overlay.dispatchEvent(createPointerEvent('pointerup', 72, 67))
+      overlay.dispatchEvent(createPointerEvent('lostpointercapture', 0, 0))
+      expect(changes().filter(([, action]) => action === 'end')).toHaveLength(1)
+      expect(changes().at(-1)?.[1]).toBe('end')
+      wrapper.unmount()
+    })
+  })
+
+
+  it.each(['pointercancel', 'lostpointercapture', 'unmount', 'new grid', 'new tab', 'new edit', 'reconnected', 'pointerup'])(
+    'keeps a cross-plane preview separate from the tab through %s',
+    async outcome => {
+      const config = createEmptyConfig()
+      const tab = {
+        viewType: 'MPR', key: 'study-1', seriesId: 'a', mprSegmentationConfig: config,
+        viewportViewIds: { 'mpr-cor': 'front', 'mpr-ax': 'top', 'mpr-sag': 'side' }
+      } as ViewerTabItem
+      const onConfigChange = vi.fn()
+      const offline = ref(false)
+      const preview = createMprGesturePreview(() => tab)
+      const wrapper = mount(ViewportVoiOverlay, {
+        global: { provide: { [MPR_GESTURE_PREVIEW]: preview, [MPR_SEGMENTATION_OFFLINE]: offline } },
+        props: {
+          onConfigChange, activeOperation: 'segmentation:threshold', viewId: 'front', volumeVersion: 'v1',
+          editable: true, isActive: true, viewportKey: 'mpr-cor', config,
+          imageFrame: { left: 0, top: 0, width: 100, height: 100 },
+          mprPlane: coronalPlane
+        }
+      })
+      const overlay = prepareOverlayElement(wrapper)
+      const origin = wrapper.get('svg rect').element
+      origin.dispatchEvent(createPointerEvent('pointerdown', 30, 30))
+      overlay.dispatchEvent(createPointerEvent('pointermove', 64, 64))
+      await nextTick()
+      expect(wrapper.find('[data-region-id]').exists()).toBe(true)
+      const draft = preview.read('mpr-ax', 'top')
+      expect(draft?.thresholdRegions).toHaveLength(1)
+      expect(preview.read('mpr-sag', 'side')).toBe(draft)
+      expect(preview.read('mpr-ax', 'unrelated')).toBeNull()
+      expect(preview.begin('mpr-ax', 'top', config.clientRevision)).toBeNull()
+      origin.dispatchEvent(createPointerEvent('pointerdown', 10, 10, 2))
+      overlay.dispatchEvent(createPointerEvent('pointerup', 90, 90, 2))
+      expect(preview.read('mpr-ax', 'top')).toBe(draft)
+      expect(tab.mprSegmentationConfig?.thresholdRegions).toHaveLength(0)
+      expect(onConfigChange).not.toHaveBeenCalled()
+      if (outcome === 'unmount') wrapper.unmount()
+      if (outcome === 'new grid') await wrapper.setProps({ volumeVersion: 'v2' })
+      if (outcome === 'reconnected') {
+        offline.value = true
+        expect(preview.busy()).toBe(false)
+        offline.value = false
+      }
+      if (outcome === 'new tab') tab.key = 'study-2'
+      if (outcome === 'new edit') tab.mprSegmentationConfig = { ...config, clientRevision: 3 }
+      if (outcome === 'pointercancel' || outcome === 'lostpointercapture') {
+        overlay.dispatchEvent(createPointerEvent(outcome, 0, 0))
+      }
+      if (outcome !== 'unmount') {
+        overlay.dispatchEvent(createPointerEvent('pointerup', 65, 65))
+        await nextTick()
+        expect(wrapper.find('[data-region-id]').exists()).toBe(outcome === 'pointerup')
+        wrapper.unmount()
+      }
+      expect(preview.busy()).toBe(false)
+      expect(preview.read('mpr-ax', 'top')).toBeNull()
+      if (outcome === 'pointerup') {
+        expect(onConfigChange.mock.calls).toEqual([
+          [expect.objectContaining({ thresholdRegions: [expect.anything()] }), 'end']
+        ])
+      } else {
+        expect(onConfigChange).not.toHaveBeenCalled()
+      }
+    }
+  )
   it('removes a newly drawn threshold rectangle when it is below the minimum size', async () => {
     const wrapper = mount(ViewportVoiOverlay, {
       props: {

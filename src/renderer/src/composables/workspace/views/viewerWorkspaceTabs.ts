@@ -1,3 +1,4 @@
+import { isVolumeQuaternion } from '../volume/volumeOrientation'
 import type {
   CornerInfo,
   CornerPosition,
@@ -516,9 +517,7 @@ export function normalizeOrientationInfo(value: unknown): OrientationInfo {
     right: normalize(record.right),
     bottom: normalize(record.bottom),
     left: normalize(record.left),
-    volumeQuaternion: Array.isArray(record.volumeQuaternion) && record.volumeQuaternion.length === 4
-      ? (record.volumeQuaternion.map((item) => Number(item)) as [number, number, number, number])
-      : null
+    volumeQuaternion: isVolumeQuaternion(record.volumeQuaternion) ? [...record.volumeQuaternion] : null
   }
 }
 
@@ -623,7 +622,22 @@ export function normalizeMprCursorInfo(value: unknown): MprCursorInfo | null {
   }
 }
 
-export function normalizeMprPlaneInfo(value: unknown): MprPlaneInfo | null {
+type PlaneMatrix = NonNullable<MprPlaneInfo['imageToCanvasMatrix']>
+
+// Server bitmap matrices map integer pixel centers to integer pixel centers.
+// VOI geometry, threshold samples and masks use coordinates from the outer
+// edges of both grids. Convert once at ingestion: T(+.5) M T(-.5).
+function toEdgeMatrix(matrix: PlaneMatrix): PlaneMatrix {
+  const fromEdge = ([a, b, c]: PlaneMatrix[0]): PlaneMatrix[0] => [a, b, c - (a + b) / 2]
+  const w = fromEdge(matrix[2])
+  const toEdge = (row: PlaneMatrix[0]): PlaneMatrix[0] => {
+    const [a, b, c] = fromEdge(row)
+    return [a + w[0] / 2, b + w[1] / 2, c + w[2] / 2]
+  }
+  return [toEdge(matrix[0]), toEdge(matrix[1]), w]
+}
+
+export function normalizeMprPlaneInfo(value: unknown, origin: 'center' | 'edge' = 'center'): MprPlaneInfo | null {
   if (!value || typeof value !== 'object') {
     return null
   }
@@ -631,7 +645,7 @@ export function normalizeMprPlaneInfo(value: unknown): MprPlaneInfo | null {
   const record = value as Record<string, unknown>
   const nestedPlane = (record.mprPlane ?? record.mpr_plane ?? record.plane) as unknown
   if (nestedPlane && nestedPlane !== value) {
-    return normalizeMprPlaneInfo(nestedPlane)
+    return normalizeMprPlaneInfo(nestedPlane, origin)
   }
 
   const row = normalizeMprFrameAxisOrFallback(record.row, [0, 1, 0])
@@ -691,7 +705,9 @@ export function normalizeMprPlaneInfo(value: unknown): MprPlaneInfo | null {
     row,
     col,
     normal,
-    imageToCanvasMatrix: normalizedImageToCanvasMatrix,
+    imageToCanvasMatrix: normalizedImageToCanvasMatrix && origin === 'center'
+      ? toEdgeMatrix(normalizedImageToCanvasMatrix)
+      : normalizedImageToCanvasMatrix,
     isOblique: Boolean(record.isOblique ?? record.is_oblique ?? false)
   }
 }
@@ -825,6 +841,7 @@ export function createTab(series: FolderSeriesItem & { seriesNumber?: string | n
   return {
     key: createTabKey(series.seriesId, viewType),
     sourceRevision: series.sourceRevision,
+    montageDataVersion: viewType === 'Montage' ? series.dataVersion ?? undefined : undefined,
     seriesId: series.seriesId,
     seriesModality: series.modality,
     seriesInstanceUid: series.seriesInstanceUid,

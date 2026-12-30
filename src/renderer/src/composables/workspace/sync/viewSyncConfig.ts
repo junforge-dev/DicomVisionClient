@@ -13,12 +13,21 @@ export interface ViewSyncOptionConfig {
 
 export const VIEW_SYNC_OPTION_CONFIGS: ViewSyncOptionConfig[] = [
   { key: 'scroll', value: 'compare-sync:scroll', label: 'Scroll', icon: 'page', description: 'Sync slice scrolling' },
-  { key: 'window', value: 'compare-sync:window', label: 'Window', icon: 'window', description: 'Sync WW / WL adjustments' },
+  { key: 'window', value: 'compare-sync:window', label: 'Window', icon: 'window', description: 'Link matching, verified scales. Reset each image to its own window.' },
   { key: 'pseudocolor', value: 'compare-sync:pseudocolor', label: 'Pseudocolor', icon: 'pseudocolor', description: 'Sync pseudocolor presets' },
   { key: 'view', value: 'compare-sync:view', label: 'Zoom / Pan', icon: 'pan', description: 'Sync zoom and pan' },
   { key: 'transform', value: 'compare-sync:transform', label: 'Rotate / Mirror', icon: 'rotate', description: 'Sync 90° rotation and mirroring' },
   { key: 'reset', value: 'compare-sync:reset', label: 'Reset', icon: 'reset', description: 'Apply reset to all views in the current layout' }
 ]
+
+export const ZH_SYNC_COPY: Record<string, { label: string; description: string }> = {
+  'compare-sync:pseudocolor': { label: '伪彩', description: '同步伪彩方案' },
+  'compare-sync:reset': { label: '重置', description: '将重置操作同步到当前布局中的所有视图' },
+  'compare-sync:scroll': { label: '翻页', description: '同步切片滚动' },
+  'compare-sync:transform': { label: '旋转 / 镜像', description: '同步 90° 旋转和镜像翻转' },
+  'compare-sync:view': { label: '缩放 / 平移', description: '同步缩放和平移' },
+  'compare-sync:window': { label: '窗宽窗位', description: '仅在确认标定一致时联动，重置时各自恢复原窗。' }
+}
 
 export const COMPARE_SYNC_DEFAULTS: Record<CompareSyncSettingKey, boolean> = {
   scroll: true,

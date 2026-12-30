@@ -1,5 +1,8 @@
 ﻿<script setup lang="ts">
-import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, provide, ref, useTemplateRef, watch } from 'vue'
+import WorkspaceExportNotice from './export/WorkspaceExportNotice.vue'
+import { lazyViewerDialog, lazyViewerPane } from '../../lazyViewerPane'
+import { watchStackDrawing } from '../../composables/workspace/slices/watchStackDrawing'
+import { computed, inject, nextTick, onBeforeUnmount, provide, ref, useTemplateRef, watch } from 'vue'
 import { AIR_PLACEMENT } from '../../composables/qa/airPlacement'
 import { matchesMtfPlane } from '../../composables/workspace/core/mtfAnalysisState'
 import { WATER_CIRCLE } from '../../composables/qa/waterCircle'
@@ -19,6 +22,7 @@ import type {
   CompareSyncSettingKey,
   CornerInfo,
   DrawingScope,
+  FolderSeriesItem,
   MtfCommitPayload,
   DraftMeasurementMode,
   MeasurementDraft,
@@ -41,9 +45,11 @@ import {
   isValidArrowAnnotation,
   translateAnnotationPoints,
   updateEditedArrowPoints,
-  type AnnotationProjectionFrame,
   type AnnotationScreenPoint
 } from '../../composables/annotations/annotationGeometry'
+import { guardAnnotationEditor } from '../../composables/annotations/annotationEditor'
+import { protectBackendWork } from '../../composables/workspace/core/backendRestart'
+import { getAnnotationPointerProjection, resolvePointerContainer } from '../../composables/annotations/annotationProjection'
 import { useViewerWorkspacePointer } from '../../composables/measurements/useViewerWorkspacePointer'
 import { filterMeasurementDraftByPreferences, filterMeasurementOverlayByPreferences } from '../../composables/measurements/measurementLabelPreferences'
 import { useViewerWorkspaceShell } from '../../composables/workspace/shell/useViewerWorkspaceShell'
@@ -53,21 +59,29 @@ import ViewerTabStrip from './ViewerTabStrip.vue'
 import AppIcon from '../AppIcon.vue'
 import ViewerToolbarDock from './shell/ViewerToolbarDock.vue'
 import type { StackTool, StackToolOptionSelectBehavior } from './shell/toolbarTypes'
-import type { SurfaceRenderConfig, VolumeClipMode, VolumeRenderConfig } from '../../types/viewer'
+import type { ClipStroke } from '../../composables/workspace/volume/volumeClipFrame'
+import type { SurfaceRenderConfig, VolumeRenderConfig } from '../../types/viewer'
+import { provideVolumePresentation } from '../../composables/workspace/volume/useVolumePresentation'
 import { useViewerWorkspaceToolbar } from '../../composables/workspace/toolbar/useViewerWorkspaceToolbar'
 import type { ViewerToolbarActionPayload } from '../../composables/workspace/operations/viewActionTypes'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
+import { buildSeriesTreeGroups } from '../sidebar/seriesGrouping'
+import { seriesPositions } from '../sidebar/seriesPositions'
 import { useUiPreferences } from '../../composables/ui/useUiPreferences'
 import { usePointerDockResize } from '../../composables/ui/usePointerDockResize'
 import { applyViewportCornerInfoPreference } from '../../composables/ui/viewportCornerInfo'
-import { parseSliceLabel, useKeySliceStars } from '../../composables/workspace/slices/useKeySliceStars'
+import { isScopedDrawingVisible } from '../../composables/workspace/overlays/drawingVisibility'
+import { keySliceSource, keySliceSourceKey, parseSliceLabel, useViewerKeySliceStars } from '../../composables/workspace/slices/useKeySliceStars'
+import { useVerifiedSliceStar } from '../../composables/workspace/slices/useVerifiedSliceStar'
+import { dispatchWorkspaceStatusToast } from '../../composables/workspace/tasks/workspaceStatus'
 import { useWorkspaceQaWaterAnalysis } from '../../composables/workspace/overlays/useWorkspaceQaWaterAnalysis'
 import { isPhantomQaOperation, isExternalAirOperation } from '../../composables/qa/qaOperations'
 import { provideRampQa, RAMP_OPERATION } from '../../composables/qa/useRampQa'
-import { resolveBackendErrorDetail } from '../../composables/workspace/tasks/workspaceStatus'
 import { viewerRuntime, type DicomDropInput } from '../../platform/runtime'
-import type { FusionRegistrationExportMode, FusionRegistrationExportResponse } from '../../services/typedApi'
+import { useFusionRegistrationExport } from '../../composables/workspace/export/useFusionRegistrationExport'
 import { useWorkspaceViewExport } from '../../composables/workspace/export/useWorkspaceViewExport'
+import { useFusionRegistrationImport } from '../../composables/workspace/export/useFusionRegistrationImport'
+import { mprMipOwnerKey } from './mprMipOwnerKey'
 import { DEFAULT_MPR_LAYOUT_KEY, parseMprLayoutSelectionValue } from '../../composables/workspace/layout/mprLayoutOptions'
 import type { VolumeOrientationFace } from '../../composables/workspace/volume/volumeOrientation'
 import {
@@ -89,18 +103,20 @@ import {
 } from './asyncWorkspaceViews'
 import { buildViewportFrameStyle, resolveViewportFrameAspectRatio } from '../../composables/workspace/layout/viewportSizing'
 
-const MprMipConfigPanel = defineAsyncComponent(() => import('./MprMipConfigPanel.vue'))
-const MprSegmentationPanel = defineAsyncComponent(() => import('./MprSegmentationPanel.vue'))
-const SurfaceRenderConfigPanel = defineAsyncComponent(() => import('./SurfaceRenderConfigPanel.vue'))
-const VolumeRenderConfigPanel = defineAsyncComponent(() => import('./VolumeRenderConfigPanel.vue'))
-const MeasurementMetricsPanelContent = defineAsyncComponent(() => import('./results/MeasurementMetricsPanelContent.vue'))
-const MtfCurvePanelContent = defineAsyncComponent(() => import('./results/MtfCurvePanelContent.vue'))
-const QaWaterResultPanelContent = defineAsyncComponent(() => import('./results/QaWaterResultPanelContent.vue'))
-const RampQaPanel = defineAsyncComponent(() => import('./results/RampQaPanel.vue'))
-const FusionRegistrationSaveDialog = defineAsyncComponent(() => import('./export/FusionRegistrationSaveDialog.vue'))
-const WorkspaceExportNameDialog = defineAsyncComponent(() => import('./export/WorkspaceExportNameDialog.vue'))
-const WorkspacePngPreviewDialog = defineAsyncComponent(() => import('./export/WorkspacePngPreviewDialog.vue'))
-const WorkspaceExportNotice = defineAsyncComponent(() => import('./export/WorkspaceExportNotice.vue'))
+const MprMipConfigPanel = lazyViewerPane('MprMipConfigPanel', () => import('./MprMipConfigPanel.vue'))
+const MprSegmentationPanel = lazyViewerPane('MprSegmentationPanel', () => import('./MprSegmentationPanel.vue'))
+const SurfaceRenderConfigPanel = lazyViewerPane('SurfaceRenderConfigPanel', () => import('./SurfaceRenderConfigPanel.vue'))
+const VolumeRenderConfigPanel = lazyViewerPane('VolumeRenderConfigPanel', () => import('./VolumeRenderConfigPanel.vue'))
+const MeasurementMetricsPanelContent = lazyViewerPane('MeasurementMetricsPanelContent', () => import('./results/MeasurementMetricsPanelContent.vue'))
+const MtfCurvePanelContent = lazyViewerPane('MtfCurvePanelContent', () => import('./results/MtfCurvePanelContent.vue'))
+const QaWaterResultPanelContent = lazyViewerPane('QaWaterResultPanelContent', () => import('./results/QaWaterResultPanelContent.vue'))
+const RampQaPanel = lazyViewerPane('RampQaPanel', () => import('./results/RampQaPanel.vue'))
+const FusionRegistrationSaveDialog = lazyViewerDialog('FusionRegistrationSaveDialog',
+  () => import('./export/FusionRegistrationSaveDialog.vue'), 'close')
+const WorkspaceExportNameDialog = lazyViewerDialog('WorkspaceExportNameDialog',
+  () => import('./export/WorkspaceExportNameDialog.vue'), 'cancel')
+const WorkspacePngPreviewDialog = lazyViewerDialog('WorkspacePngPreviewDialog',
+  () => import('./export/WorkspacePngPreviewDialog.vue'), 'cancel')
 
 const props = defineProps<{
   activeOperation: string
@@ -110,6 +126,7 @@ const props = defineProps<{
   isViewLoading: boolean
   message: string
   selectedSeriesId: string
+  seriesList?: FolderSeriesItem[]
   showWindowControls: boolean
   viewerPlatform: 'desktop' | 'web'
   viewerTabs: ViewerTabItem[]
@@ -156,9 +173,9 @@ const emit = defineEmits<{
   setActiveOperation: [value: string]
   hoverViewportChange: [payload: { viewportKey: string; x: number | null; y: number | null; row?: number | null; col?: number | null }]
   triggerViewAction: [payload: ViewerToolbarActionPayload]
-  volumeConfigChange: [config: VolumeRenderConfig]
-  surfaceConfigChange: [config: SurfaceRenderConfig]
-  volumeClip: [payload: { viewportKey: string; mode: VolumeClipMode; points: MeasurementDraftPoint[] }]
+  volumeConfigChange: [config: VolumeRenderConfig, sourceViewId: string | null]
+  surfaceConfigChange: [config: SurfaceRenderConfig, sourceViewId: string | null]
+  volumeClip: [payload: ClipStroke]
   viewportDrag: [payload: {
     deltaX: number
     deltaY: number
@@ -192,13 +209,13 @@ const emit = defineEmits<{
     dismissFrameOfReferenceWarning?: boolean
     action?: 'reset' | 'save'
   }]
-  viewportWheel: [payload: number | { viewportKey: string; deltaY: number; exact?: boolean; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }]
+  viewportWheel: [payload: number | { viewportKey: string; deltaY: number; exact?: boolean; compareSlice?: number; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }]
   windowControl: [control: 'minimize' | 'fullscreen' | 'close']
   viewportLayoutChange: [payload: { layoutKey: MprLayoutKey }]
   quickPreviewSeriesDrop: [seriesId: string]
   quickPreviewSelectedSeries: []
   openSeriesView: [seriesId: string, viewType: ViewType, options?: { montageSliceIndex?: number }]
-  openKeySlice: [seriesId: string, sliceIndex: number]
+  openKeySlice: [seriesId: string, sliceIndex: number, dataVersion: string]
   montageStateChange: [payload: {
     tabKey: string
     columnCount?: number
@@ -217,6 +234,7 @@ const emit = defineEmits<{
   workspaceReady: [payload: WorkspaceReadyPayload]
 }>()
 
+const cprButtonHost = useTemplateRef<HTMLElement>('cprButtonHost')
 const viewportHostRef = useTemplateRef<HTMLElement>('viewportHostRef')
 const exportNameInputRef = ref<HTMLInputElement | null>(null)
 const activeTabRef = computed(() => props.activeTab)
@@ -226,6 +244,8 @@ const isViewLoadingRef = computed(() => props.isViewLoading)
 const selectedSeriesIdRef = computed(() => props.selectedSeriesId)
 const viewerTabsRef = computed(() => props.viewerTabs)
 const { locale, t, overlayCopy, workspaceExportCopy } = useUiLocale()
+const sourcePositions = computed(() =>
+  seriesPositions(buildSeriesTreeGroups(props.seriesList ?? [], locale.value), t('unnamedSeries')))
 const isZh = computed(() => locale.value === 'zh-CN')
 const {
   exportPreference,
@@ -247,7 +267,16 @@ const {
   getStarredSliceCount,
   isSliceStarred,
   toggleSliceStar
-} = useKeySliceStars()
+} = useViewerKeySliceStars(locale)
+const { isCheckingStar, isCheckingMontageStar, toggleVerifiedStar, toggleVerifiedMontageStar } = useVerifiedSliceStar({
+  series: () => props.seriesList ?? [],
+  tabKey: () => props.activeTab?.key,
+  isSliceStarred,
+  toggleSliceStar,
+  warn: () => dispatchWorkspaceStatusToast(isZh.value
+    ? '未添加标记，无法核对原片。请重新载入完整序列或更新服务。'
+    : 'Mark not added. Reload the full series or update the server to verify the source.', 'warning')
+})
 const DEFAULT_ANNOTATION_TEXT = ''
 const ANNOTATION_DRAG_START_THRESHOLD = 3
 const ANNOTATION_POINT_CLOSE_EPSILON = 0.0005
@@ -258,7 +287,6 @@ const RIGHT_RESULT_DOCK_MIN_WIDTH = 300
 const RIGHT_RESULT_DOCK_MAX_WIDTH = 520
 const RIGHT_RESULT_DOCK_COLLAPSE_THRESHOLD = 260
 const RIGHT_DOCK_COLLAPSED_WIDTH = 58
-const pendingDeletedMeasurementIds = ref<Partial<Record<string, string[]>>>({})
 const previousDrawingScopePreference = ref({ ...drawingScopePreference.value })
 type WorkspaceResultPanel = 'measurement' | 'mtfCurve' | 'qaWater' | 'ramp'
 
@@ -315,7 +343,6 @@ const {
     scope: drawingScopePreference.value.measurement
   }),
   emitMeasurementCreate: (payload) => {
-    clearMeasurementPendingDelete(payload.viewportKey, payload.measurementId)
     emit('measurementCreate', {
       ...payload,
       scope: drawingScopePreference.value.measurement
@@ -341,6 +368,8 @@ const {
   activeMprSegmentationConfig,
   activeSurfaceRenderConfig,
   activeVolumeRenderConfig,
+  activeVolumeViewId,
+  activeVolumeValueUnit,
   activateSegmentationSelectionMode,
   applyTool,
   areToolbarActionsDisabled,
@@ -365,6 +394,7 @@ const {
   updateActiveMprMipConfig,
   updateActiveMprSegmentationConfig
 } = useViewerWorkspaceToolbar({
+  displayedVolumeQuaternion: provideVolumePresentation(),
   activeOperation: activeOperationRef,
   activeTab: activeTabRef,
   emitSetActiveOperation: (value) => emit('setActiveOperation', value),
@@ -527,9 +557,12 @@ const rightToolbarUtilityPanelToolKey = computed(() => {
 
 const annotationStore = ref<Record<string, Partial<Record<string, AnnotationOverlay[]>>>>({})
 const draftAnnotations = ref<Partial<Record<string, AnnotationDraft | null>>>({})
-const pendingDeletedAnnotationIds = ref<Partial<Record<string, string[]>>>({})
 const annotationInteraction = ref<AnnotationInteractionState>({ kind: 'idle' })
 const annotationActivePointerId = ref<number | null>(null)
+guardAnnotationEditor(() => props.activeTab, draftAnnotations, () => {
+  releaseAnnotationPointerCapture()
+  annotationInteraction.value = { kind: 'idle' }
+})
 const activeResultPanel = ref<WorkspaceResultPanel | null>(null)
 const {
   cancelExportNameDialog,
@@ -554,16 +587,24 @@ const {
   getExportMeasurements,
   workspaceExportCopy
 })
-const isFusionRegistrationSaveDialogOpen = ref(false)
-const isFusionRegistrationSaving = ref(false)
-const fusionRegistrationSaveMode = ref<FusionRegistrationExportMode>('newDicom')
-const fusionRegistrationSeriesDescription = ref('')
-const fusionRegistrationOutputDirectory = ref('')
-const fusionRegistrationSaveError = ref<string | null>(null)
-const lastFusionRegistrationExport = ref<FusionRegistrationExportResponse | null>(null)
 const fusionRegistrationFileInputRef = ref<HTMLInputElement | null>(null)
 const isFusionRegistrationWebMode = computed(() => viewerRuntime.platform === 'web')
-const fusionRegistrationSourceSeriesDescription = computed(() => getFusionPetSeriesDescription(props.activeTab) || 'PET')
+const {
+  visible: isFusionRegistrationSaveDialogOpen, saving: isFusionRegistrationSaving, mode: fusionRegistrationSaveMode,
+  sourceName: fusionRegistrationSourceSeriesDescription, description: fusionRegistrationSeriesDescription,
+  output: fusionRegistrationOutputDirectory, error: fusionRegistrationSaveError, lastExport: lastFusionRegistrationExport,
+  reviewed: fusionRegistrationReview, deriveBlock: fusionDeriveBlock, confirmGeometry, confirmed: fusionGeometryConfirmed,
+  canRetry: canRetryRegistrationReview, retry: retryRegistrationReview,
+  blocked: fusionRegistrationBlocked, open: openFusionRegistrationSaveDialog, close: closeFusionRegistrationDialog,
+  browse: handleFusionRegistrationBrowseDirectory, save: handleFusionRegistrationSaveConfirm
+} = useFusionRegistrationExport({
+  tab: () => props.activeTab, zh: () => isZh.value, web: () => isFusionRegistrationWebMode.value,
+  sourceName: () => getFusionPetSeriesDescription(props.activeTab) || 'PET',
+  defaultDirectory: resolveFusionRegistrationDefaultOutputDirectory,
+  completeTitle: () => workspaceExportCopy.value.exportComplete,
+  notify: notice => { exportNotice.value = notice },
+  markSaved: stamp => emit('triggerViewAction', { action: 'fusionRegistrationExported', value: stamp })
+})
 const canOpenFusionRegistrationFolder = computed(() =>
   !isFusionRegistrationWebMode.value && Boolean(lastFusionRegistrationExport.value?.directoryPath && window.viewerApi?.openExportLocation)
 )
@@ -646,20 +687,6 @@ function resolveCurrentSliceIndex(viewportKey: string): number | null {
   return parseSliceLabel(tab.sliceLabel)?.index ?? null
 }
 
-function isScopedDrawingVisible(
-  scope: DrawingScope | null | undefined,
-  itemSliceIndex: number | null | undefined,
-  currentSliceIndex: number | null
-): boolean {
-  if ((scope ?? 'image') === 'series') {
-    return true
-  }
-  if (itemSliceIndex == null || currentSliceIndex == null) {
-    return true
-  }
-  return itemSliceIndex === currentSliceIndex
-}
-
 function createAnnotationId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -682,6 +709,12 @@ function isTransientDrawingOperationPath(value: string): boolean {
   )
 }
 
+watchStackDrawing(() => props.activeTab, annotationInteraction, () => {
+  releaseAnnotationPointerCapture()
+  clearDraftAnnotations()
+  annotationInteraction.value = { kind: 'idle' }
+}, 'annotation')
+
 function clearTransientDrawingDrafts(): void {
   clearDrawingDrafts()
   clearDraftAnnotations()
@@ -696,7 +729,7 @@ function handleViewportWheel(payload: Parameters<typeof handleViewportWheelCore>
 function isAnnotationOperationEnabled(): boolean {
   return (
     (props.activeTab?.viewType === 'Stack' ||
-      props.activeTab?.viewType === 'PET' ||
+      props.activeTab?.viewType === 'PET' || props.activeTab?.viewType === 'PETCTFusion' ||
       isCompareStackViewType(props.activeTab?.viewType) ||
       isLayoutViewType(props.activeTab?.viewType) ||
       isMprLikeViewType(props.activeTab?.viewType)) &&
@@ -719,35 +752,18 @@ function getAnnotations(viewportKey: string): AnnotationOverlay[] {
       ? (activeTab.annotations ?? [])
       : (activeTab.viewportAnnotations?.[viewportKey] ?? [])
 
-  const pendingDeletedIds = new Set(pendingDeletedAnnotationIds.value[viewportKey] ?? [])
   const currentSliceIndex = resolveCurrentSliceIndex(viewportKey)
   return committedAnnotations
-    .filter((annotation) => !pendingDeletedIds.has(annotation.annotationId))
     .filter((annotation) => isScopedDrawingVisible(annotation.scope, annotation.sliceIndex, currentSliceIndex))
 }
 
 function clearAllAnnotationsForActiveTab(): void {
-  pendingDeletedAnnotationIds.value = {}
   clearDraftAnnotations()
   annotationInteraction.value = { kind: 'idle' }
 }
 
 function getFusionPetSeriesDescription(tab: ViewerTabItem | null): string {
-  const fromMetadata = tab?.fusionSeriesDescriptions?.pet?.trim()
-  if (fromMetadata) {
-    return fromMetadata
-  }
-  const title = tab?.title ?? ''
-  const titleMatch = /\+\s*(.+?)(?:\s+(?:路|·)\s*PET\/CT|\s+PET\/CT|$)/i.exec(title)
-  const fromTitle = titleMatch?.[1]?.trim()
-  if (fromTitle) {
-    return fromTitle
-  }
-  return tab?.fusionInfo?.petSeriesId?.trim() || 'PET'
-}
-
-function buildFusionRegistrationSeriesDescription(tab: ViewerTabItem | null): string {
-  return `${getFusionPetSeriesDescription(tab)}_Reg`.slice(0, 64)
+  return tab?.fusionSeriesDescriptions?.pet?.trim() || 'PET'
 }
 
 async function resolveFusionRegistrationDefaultOutputDirectory(): Promise<string> {
@@ -763,119 +779,6 @@ async function resolveFusionRegistrationDefaultOutputDirectory(): Promise<string
   return defaultDirectory === 'Browser default downloads' ? '' : defaultDirectory
 }
 
-async function openFusionRegistrationSaveDialog(): Promise<void> {
-  if (!props.activeTab || props.activeTab.viewType !== 'PETCTFusion') {
-    return
-  }
-  fusionRegistrationSaveMode.value = 'newDicom'
-  fusionRegistrationSeriesDescription.value = buildFusionRegistrationSeriesDescription(props.activeTab)
-  fusionRegistrationSaveError.value = null
-  lastFusionRegistrationExport.value = null
-  isFusionRegistrationSaveDialogOpen.value = true
-  if (isFusionRegistrationWebMode.value) {
-    fusionRegistrationOutputDirectory.value = ''
-    return
-  }
-  try {
-    fusionRegistrationOutputDirectory.value = await resolveFusionRegistrationDefaultOutputDirectory()
-  } catch {
-    fusionRegistrationOutputDirectory.value = ''
-  }
-}
-
-async function handleFusionRegistrationBrowseDirectory(): Promise<void> {
-  try {
-    const { chooseCustomExportDirectory } = await import('../../platform/exporting')
-    const selectedDirectory = await chooseCustomExportDirectory()
-    if (selectedDirectory?.desktopDirectory) {
-      fusionRegistrationOutputDirectory.value = selectedDirectory.desktopDirectory
-      fusionRegistrationSaveError.value = null
-      return
-    }
-    if (selectedDirectory?.webDirectoryName) {
-      fusionRegistrationSaveError.value = '当前保存配准结果需要桌面文件夹路径，请选择本地文件夹。'
-    }
-  } catch (error) {
-    fusionRegistrationSaveError.value = resolveBackendErrorDetail(error) || '选择输出文件夹失败。'
-  }
-}
-
-function resolveFusionRegistrationExportViewId(tab: ViewerTabItem): string | null {
-  const overlayViewId = tab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY]
-  if (overlayViewId) {
-    return overlayViewId
-  }
-  return Object.values(tab.fusionViewIds ?? {}).find((value): value is string => Boolean(value)) ?? null
-}
-
-async function handleFusionRegistrationSaveConfirm(): Promise<void> {
-  const tab = props.activeTab
-  if (!tab || tab.viewType !== 'PETCTFusion') {
-    fusionRegistrationSaveError.value = '当前没有可保存的 PET/CT 配准视图。'
-    return
-  }
-  const viewId = resolveFusionRegistrationExportViewId(tab)
-  if (!viewId) {
-    fusionRegistrationSaveError.value = '融合视图尚未初始化，请等待图像加载完成后再保存。'
-    return
-  }
-  const outputDirectory = fusionRegistrationOutputDirectory.value.trim()
-  if (!isFusionRegistrationWebMode.value && !outputDirectory) {
-    fusionRegistrationSaveError.value = '请选择输出路径。'
-    return
-  }
-  const seriesDescription = fusionRegistrationSeriesDescription.value.trim() || buildFusionRegistrationSeriesDescription(tab)
-  isFusionRegistrationSaving.value = true
-  fusionRegistrationSaveError.value = null
-  try {
-    if (isFusionRegistrationWebMode.value) {
-      const { postFusionRegistrationExportArtifact } = await import('../../services/typedApi')
-      const { saveBinaryFile } = await import('../../platform/exporting')
-      const artifact = await postFusionRegistrationExportArtifact({
-        mode: fusionRegistrationSaveMode.value,
-        seriesDescription,
-        viewId
-      })
-      await saveBinaryFile({
-        data: artifact.data,
-        fileName: artifact.fileName,
-        mimeType: artifact.mediaType,
-        preference: { locationMode: 'default' }
-      })
-      exportNotice.value = {
-        canOpenLocation: false,
-        filePath: null,
-        message: `已生成 ${artifact.fileCount} 个文件并发送到浏览器下载。`,
-        title: workspaceExportCopy.value.exportComplete
-      }
-      emit('triggerViewAction', { action: 'fusionRegistrationSave' })
-      return
-    }
-
-    const { postFusionRegistrationExport } = await import('../../services/typedApi')
-    const result = await postFusionRegistrationExport({
-      mode: fusionRegistrationSaveMode.value,
-      outputDirectory,
-      seriesDescription,
-      viewId
-    })
-    lastFusionRegistrationExport.value = result
-    fusionRegistrationSeriesDescription.value = result.seriesDescription
-    exportNotice.value = {
-      canOpenLocation: Boolean(result.directoryPath && window.viewerApi?.openExportLocation),
-      directoryPath: result.directoryPath,
-      filePath: result.filePath ?? null,
-      message: `已保存 ${result.fileCount} 个文件到 ${result.directoryPath}`,
-      title: workspaceExportCopy.value.exportComplete
-    }
-    emit('triggerViewAction', { action: 'fusionRegistrationSave' })
-  } catch (error) {
-    fusionRegistrationSaveError.value = resolveBackendErrorDetail(error) || '保存配准结果失败。'
-  } finally {
-    isFusionRegistrationSaving.value = false
-  }
-}
-
 async function handleOpenFusionRegistrationFolder(): Promise<void> {
   const result = lastFusionRegistrationExport.value
   if (!result?.directoryPath) {
@@ -886,46 +789,52 @@ async function handleOpenFusionRegistrationFolder(): Promise<void> {
     directoryPath: result.directoryPath,
     filePath: null
   })
-  if (!opened) {
+  if (!opened && lastFusionRegistrationExport.value === result) {
     fusionRegistrationSaveError.value = workspaceExportCopy.value.openLocationFailed
   }
 }
 
+const beginRegistration = useFusionRegistrationImport(
+  () => props.activeTab,
+  () => window.confirm(isZh.value
+    ? '旧版配准文件无法核实原始 CT 和 PET 文件。请核对两组影像及患者，确认后再应用配准。'
+    : 'This older registration cannot verify both original files. Check the CT, PET and patient. Apply the registration?'),
+  registrationFile => emit('triggerViewAction', { action: 'fusionRegistrationLoad', registrationFile }),
+  () => {
+    exportNotice.value = {
+      canOpenLocation: false,
+      message: isZh.value ? '无法读取配准文件，请检查文件和 JSON 格式。' : 'Cannot read the registration file. Check the file and JSON format.',
+      title: workspaceExportCopy.value.exportFailed
+    }
+  }
+)
+let pendingRegistration: ReturnType<typeof beginRegistration>
 function handleOpenFusionRegistrationLoadFile(): void {
-  if (!props.activeTab || props.activeTab.viewType !== 'PETCTFusion') {
-    return
-  }
-  if (fusionRegistrationFileInputRef.value) {
-    fusionRegistrationFileInputRef.value.value = ''
-    fusionRegistrationFileInputRef.value.click()
-  }
+  const input = fusionRegistrationFileInputRef.value
+  if (!input) return
+  pendingRegistration = beginRegistration()
+  if (!pendingRegistration) return
+  input.value = ''
+  input.click()
 }
 
 async function handleFusionRegistrationFileSelected(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0] ?? null
   input.value = ''
-  if (!file) {
-    return
-  }
-  if (!file.name.toLowerCase().endsWith('.br')) {
+  const processFile = pendingRegistration
+  pendingRegistration = undefined
+  if (!processFile) return
+  if (file && !file.name.toLowerCase().endsWith('.br')) {
+    void processFile(null)
     exportNotice.value = {
       canOpenLocation: false,
-      message: '请选择 DicomVision .br 配准文件。',
+      message: isZh.value ? '请选择 DicomVision .br 配准文件。' : 'Choose a DicomVision .br registration file.',
       title: workspaceExportCopy.value.exportFailed
     }
     return
   }
-  try {
-    const parsed = JSON.parse(await file.text()) as Record<string, unknown>
-    emit('triggerViewAction', { action: 'fusionRegistrationLoad', registrationFile: parsed })
-  } catch {
-    exportNotice.value = {
-      canOpenLocation: false,
-      message: '配准文件不是有效的 JSON。',
-      title: workspaceExportCopy.value.exportFailed
-    }
-  }
+  await processFile(file)
 }
 
 function handleToolbarViewAction(payload: ViewerToolbarActionPayload): void {
@@ -974,17 +883,7 @@ function commitAnnotation(viewportKey: string, annotation: AnnotationOverlay | A
   })
 }
 
-function markAnnotationPendingDelete(viewportKey: string, annotationId: string): void {
-  const nextIds = new Set(pendingDeletedAnnotationIds.value[viewportKey] ?? [])
-  nextIds.add(annotationId)
-  pendingDeletedAnnotationIds.value = {
-    ...pendingDeletedAnnotationIds.value,
-    [viewportKey]: Array.from(nextIds)
-  }
-}
-
 function emitAnnotationDelete(viewportKey: string, annotationId: string): void {
-  markAnnotationPendingDelete(viewportKey, annotationId)
   emit('annotationOperation', {
     viewportKey,
     annotationId,
@@ -1050,12 +949,8 @@ function getVisibleCommittedMeasurements(viewportKey: string, includeSelectedLab
   const committedMeasurements = getCommittedMeasurements(viewportKey)
   const draft = draftMeasurements.value[viewportKey]
   const editingMeasurementId = draft?.measurementId
-  const pendingDeletedIds = new Set(pendingDeletedMeasurementIds.value[viewportKey] ?? [])
   const currentSliceIndex = resolveCurrentSliceIndex(viewportKey)
-  const visibleCommittedMeasurements = pendingDeletedIds.size
-    ? committedMeasurements.filter((measurement) => !pendingDeletedIds.has(measurement.measurementId))
-    : committedMeasurements
-  const scopedMeasurements = visibleCommittedMeasurements.filter((measurement) =>
+  const scopedMeasurements = committedMeasurements.filter((measurement) =>
     isScopedDrawingVisible(measurement.scope, measurement.sliceIndex, currentSliceIndex)
   )
   if (!editingMeasurementId) {
@@ -1113,87 +1008,6 @@ function getMprCornerInfo(viewportKey: string) {
   )
 }
 
-function resolvePointerContainer(event: PointerEvent): HTMLElement | null {
-  const target = event.target
-  if (!(target instanceof Element)) {
-    return null
-  }
-
-  return target.closest('.viewer-viewport')
-}
-
-function resolveViewportImageElement(event: PointerEvent): HTMLImageElement | null {
-  const container = resolvePointerContainer(event)
-  if (!container) {
-    return null
-  }
-
-  const image = container.querySelector<HTMLImageElement>('.viewer-image')
-  return image instanceof HTMLImageElement ? image : null
-}
-
-function getRenderedImageRect(imageElement: HTMLImageElement): DOMRect {
-  const rect = imageElement.getBoundingClientRect()
-  const naturalWidth = imageElement.naturalWidth
-  const naturalHeight = imageElement.naturalHeight
-  if (!naturalWidth || !naturalHeight || !rect.width || !rect.height) {
-    return rect
-  }
-
-  const elementAspectRatio = rect.width / rect.height
-  const imageAspectRatio = naturalWidth / naturalHeight
-
-  if (elementAspectRatio > imageAspectRatio) {
-    const renderedWidth = rect.height * imageAspectRatio
-    const offsetX = (rect.width - renderedWidth) / 2
-    return new DOMRect(rect.left + offsetX, rect.top, renderedWidth, rect.height)
-  }
-
-  const renderedHeight = rect.width / imageAspectRatio
-  const offsetY = (rect.height - renderedHeight) / 2
-  return new DOMRect(rect.left, rect.top + offsetY, rect.width, renderedHeight)
-}
-
-interface AnnotationPointerProjection {
-  sourcePoint: MeasurementDraftPoint
-  screenPoint: AnnotationScreenPoint
-  frame: AnnotationProjectionFrame
-}
-
-function getAnnotationPointerProjection(event: PointerEvent): AnnotationPointerProjection | null {
-  const imageElement = resolveViewportImageElement(event)
-  if (!imageElement) {
-    return null
-  }
-
-  const rect = getRenderedImageRect(imageElement)
-  if (!rect.width || !rect.height) {
-    return null
-  }
-
-  const frame: AnnotationProjectionFrame = {
-    left: rect.left,
-    top: rect.top,
-    width: rect.width,
-    height: rect.height,
-    naturalWidth: imageElement.naturalWidth || rect.width,
-    naturalHeight: imageElement.naturalHeight || rect.height
-  }
-  const screenPoint = {
-    x: event.clientX,
-    y: event.clientY
-  }
-
-  return {
-    sourcePoint: {
-      x: Math.max(0, Math.min(1, (screenPoint.x - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (screenPoint.y - rect.top) / rect.height))
-    },
-    screenPoint,
-    frame
-  }
-}
-
 function setAnnotationPointerCapture(pointerTarget: HTMLElement, pointerId: number): void {
   pointerTarget.setPointerCapture(pointerId)
   annotationActivePointerId.value = pointerId
@@ -1225,7 +1039,7 @@ function updateSelectedAnnotation(
   const draft = getDraftAnnotation(viewportKey)
   const current = draft?.annotationId === annotationId
     ? ({ ...draft, annotationId } as AnnotationOverlay)
-    : findAnnotation(viewportKey, annotationId)
+    : null
   if (!current) {
     return
   }
@@ -1606,10 +1420,12 @@ provideSingleCtActivity()
 const localAiPrepared = ref(false)
 const localAiDialog = ref<InstanceType<typeof LocalAiDialog> | null>(null)
 const renalFiles = ref<InstanceType<typeof RenalReviewFileDialog> | null>(null)
+const editing = computed(() => isMprSegmentationProcessing.value || Object.values(draftMeasurements.value).some(Boolean) ||
+  Object.values(draftAnnotations.value).some(Boolean) || annotationActivePointerId.value != null)
+protectBackendWork(() => editing.value || isFusionRegistrationSaving.value || isFusionRegistrationSaveDialogOpen.value)
 const localAiTarget = computed(() => localAiDisplayTarget.value ? {
   ...localAiDisplayTarget.value,
-  editing: isMprSegmentationProcessing.value || Object.values(draftMeasurements.value).some(Boolean) ||
-    Object.values(draftAnnotations.value).some(Boolean) || annotationActivePointerId.value != null
+  editing: editing.value
 } : null)
 function openLocalAi(batch = false): void {
   if (!ctAiEnabled.value) return
@@ -1824,20 +1640,51 @@ function handleCopySelectedMtf(): void {
   })
 }
 
-function isStackCurrentSliceStarred(tab: ViewerTabItem): boolean {
-  const slice = parseSliceLabel(tab.sliceLabel)
-  return Boolean(slice && isSliceStarred(tab.seriesId, slice.index))
+function stackStarSource() {
+  const tab = props.activeTab
+  if (tab?.viewType !== 'Stack' && tab?.viewType !== 'PET') return null
+  return keySliceSource(props.seriesList?.find(row => row.seriesId === tab.seriesId), tab.viewId)
 }
+
+const shownStack = computed(stackStarSource)
 
 function handleStackSliceStar(payload: { sliceIndex: number }): void {
-  if (props.activeTab?.viewType !== 'Stack' && props.activeTab?.viewType !== 'PET') {
-    return
-  }
-  toggleSliceStar(props.activeTab.seriesId, payload.sliceIndex)
+  const source = stackStarSource()
+  if (source?.sliceIndex === payload.sliceIndex) void toggleVerifiedStar(source)
 }
 
-function handleCompareSliceStar(payload: { seriesId: string; sliceIndex: number }): void {
-  toggleSliceStar(payload.seriesId, payload.sliceIndex)
+function openStackStar(sliceIndex: number): void {
+  const source = stackStarSource()
+  if (source && isSliceStarred(source, sliceIndex)) emit('openKeySlice', source.seriesId, sliceIndex, source.dataVersion)
+}
+
+function compareStarSource(seriesId: string, pane: string) {
+  const tab = props.activeTab
+  if (tab?.viewType !== 'CompareStack' || (pane !== 'compare-a' && pane !== 'compare-b') ||
+      tab.compareSeriesIds?.[pane] !== seriesId) return null
+  return keySliceSource(props.seriesList?.find(row => row.seriesId === seriesId), tab.compareViewIds?.[pane], pane)
+}
+
+function handleCompareSliceStar(payload: { viewportKey: string; seriesId: string; sliceIndex: number }): void {
+  const source = compareStarSource(payload.seriesId, payload.viewportKey)
+  if (source?.sliceIndex === payload.sliceIndex) void toggleVerifiedStar(source)
+}
+
+function montageStarSource() {
+  const tab = props.activeTab
+  if (tab?.viewType !== 'Montage') return null
+  const source = props.seriesList?.find(row => row.seriesId === tab.seriesId)
+  return source && keySliceSourceKey(source) && source.dataVersion === tab.montageDataVersion ? source : null
+}
+
+function handleMontageSlice(payload: { seriesId: string; sliceIndex: number; dataVersion?: string }, open: boolean): void {
+  const source = montageStarSource()
+  const index = payload.sliceIndex
+  if (!source?.dataVersion || source.seriesId !== payload.seriesId || source.dataVersion !== payload.dataVersion ||
+      !Number.isSafeInteger(index) || index < 0 || index >= source.instanceCount) return
+  if (open) return emit('openKeySlice', source.seriesId, index, source.dataVersion)
+
+  void toggleVerifiedMontageStar(source, index)
 }
 
 function getViewportAnnotations(viewportKey: string): AnnotationOverlay[] {
@@ -1877,25 +1724,6 @@ function handleCopySelectedMeasurement(viewportKey: string): void {
   void copySelectedMeasurement(viewportKey)
 }
 
-function markMeasurementPendingDelete(viewportKey: string, measurementId: string): void {
-  const nextIds = new Set(pendingDeletedMeasurementIds.value[viewportKey] ?? [])
-  nextIds.add(measurementId)
-  pendingDeletedMeasurementIds.value = {
-    ...pendingDeletedMeasurementIds.value,
-    [viewportKey]: Array.from(nextIds)
-  }
-}
-
-function clearMeasurementPendingDelete(viewportKey: string, measurementId: string | undefined): void {
-  if (!measurementId) {
-    return
-  }
-  pendingDeletedMeasurementIds.value = {
-    ...pendingDeletedMeasurementIds.value,
-    [viewportKey]: (pendingDeletedMeasurementIds.value[viewportKey] ?? []).filter((id) => id !== measurementId)
-  }
-}
-
 function clearLocalDraftMeasurement(viewportKey: string): void {
   draftMeasurements.value = {
     ...draftMeasurements.value,
@@ -1904,7 +1732,6 @@ function clearLocalDraftMeasurement(viewportKey: string): void {
 }
 
 function emitMeasurementDeleteRequest(payload: { viewportKey: string; measurementId: string }): void {
-  markMeasurementPendingDelete(payload.viewportKey, payload.measurementId)
   emit('measurementDelete', payload)
 }
 
@@ -1912,9 +1739,6 @@ function deleteSelectedMeasurementFromViewport(viewportKey?: string, measurement
   const targetViewportKey = viewportKey ?? activeViewportKey.value
   const beforeDraft = draftMeasurements.value[targetViewportKey]
   const targetMeasurementId = measurementId?.trim() || beforeDraft?.measurementId
-  if (targetMeasurementId) {
-    markMeasurementPendingDelete(targetViewportKey, targetMeasurementId)
-  }
   const deleted = deleteSelectedMeasurement(targetViewportKey, targetMeasurementId)
   if (targetMeasurementId) {
     clearLocalDraftMeasurement(targetViewportKey)
@@ -1924,7 +1748,6 @@ function deleteSelectedMeasurementFromViewport(viewportKey?: string, measurement
     beforeDraft?.measurementId !== afterDraft?.measurementId ? beforeDraft?.measurementId : undefined
   )
   if (deletedMeasurementId) {
-    markMeasurementPendingDelete(targetViewportKey, deletedMeasurementId)
     if (!deleted) {
       emitMeasurementDeleteRequest({
         viewportKey: targetViewportKey,
@@ -2009,12 +1832,10 @@ watch(
   (value) => {
     const previousValue = previousDrawingScopePreference.value
     if (value.measurement !== previousValue.measurement) {
-      pendingDeletedMeasurementIds.value = {}
       clearTransientDrawingDrafts()
       handleToolbarViewAction({ action: 'clearMeasurements' })
     }
     if (value.annotation !== previousValue.annotation) {
-      pendingDeletedAnnotationIds.value = {}
       clearTransientDrawingDrafts()
       handleToolbarViewAction({ action: 'clearAnnotations' })
     }
@@ -2210,14 +2031,16 @@ onBeforeUnmount(() => {
         <div class="text-xs font-semibold uppercase tracking-[0.28em] text-[var(--theme-text-muted)]">{{ t('viewerWorkspace') }}</div>
         <div class="text-3xl font-semibold tracking-[0.08em] text-[var(--theme-text-primary)]">{{ isQuickPreviewDropActive ? t('dropQuickPreview') : t('waitingSeries') }}</div>
         <div class="mx-auto h-px w-24" :style="{ background: 'linear-gradient(to right, transparent, color-mix(in srgb, var(--theme-accent) 45%, transparent), transparent)' }"></div>
-        <p class="text-sm leading-7 text-[var(--theme-text-secondary)]">
+        <p role="status" class="text-sm leading-7 text-[var(--theme-text-secondary)]">
           {{ isQuickPreviewDropActive ? t('dropQuickPreviewDesc') : message || t('waitingSeriesDesc') }}
         </p>
       </div>
     </div>
 
     <div v-else class="flex h-full min-h-0 flex-col gap-0">
-      <div v-if="activeTab?.viewType === 'MPR' || activeTab?.viewType === '4D'" class="flex shrink-0 items-center justify-end border-b border-[var(--theme-border-soft)] px-3 py-1">
+      <div v-if="activeTab?.viewType === 'MPR' || activeTab?.viewType === '4D'" class="flex min-w-0 shrink-0 items-center overflow-x-auto whitespace-nowrap border-b border-[var(--theme-border-soft)] px-3 py-1 [scrollbar-width:none]">
+        <!-- Loading the last reference must not move the MPR grid during a gesture. -->
+        <div ref="cprButtonHost" class="mr-auto flex w-16 shrink-0"></div>
         <button type="button" data-testid="workspace-nodules" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[var(--theme-text-primary)]" @click="reviewNodules = true; isOrganMaskOpen = true">
           <AppIcon name="segmentation" :size="16"/>{{ isZh ? '肺结节候选' : 'Lung nodules' }}
         </button>
@@ -2243,6 +2066,7 @@ onBeforeUnmount(() => {
         :active-tab-key="activeTabKey"
         :can-scroll-tabs-left="canScrollTabsLeft"
         :can-scroll-tabs-right="canScrollTabsRight"
+        :source-positions="sourcePositions"
         :viewer-tabs="viewerTabs"
         @activate-tab="emit('activateTab', $event)"
         @close-tab="emit('closeTab', $event)"
@@ -2278,6 +2102,7 @@ onBeforeUnmount(() => {
         >
         <CompareStackView
           v-if="activeTab.viewType === 'CompareStack'"
+          :source-positions="sourcePositions"
           :active-tab="activeTab"
           :active-operation="props.activeOperation"
           :active-viewport-key="activeViewportKey"
@@ -2287,8 +2112,10 @@ onBeforeUnmount(() => {
           :get-draft-measurement-mode="getViewportDraftMeasurementMode"
           :get-draft-measurement="getViewportDraftMeasurement"
           :get-measurements="getViewportMeasurements"
-          :get-starred-slice-count="getStarredSliceCount"
-          :is-slice-starred="isSliceStarred"
+          :get-starred-slice-count="(id, pane) => getStarredSliceCount(compareStarSource(id, pane))"
+          :is-slice-starred="(id, index, pane) => isSliceStarred(compareStarSource(id, pane), index)"
+          :is-checking-star="(id, pane) => isCheckingStar(compareStarSource(id, pane))"
+          :star-source-index="(id, pane) => compareStarSource(id, pane)?.sliceIndex ?? null"
           @copy-annotation="handleAnnotationCopy"
           @delete-annotation="handleAnnotationDelete"
           @copy-selected-measurement="handleCopySelectedMeasurement"
@@ -2354,9 +2181,12 @@ onBeforeUnmount(() => {
           :mtf-items="getViewportMtfItems('single')"
           :qa-water-analysis="qaWaterAnalysis"
           :selected-mtf-id="selectedMtfId"
-          :is-current-slice-starred="isStackCurrentSliceStarred(activeTab)"
-          :starred-slice-count="getStarredSliceCount(activeTab.seriesId)"
-          :starred-slice-indexes="getStarredSliceIndexes(activeTab.seriesId)"
+          :star-source-index="shownStack?.sliceIndex ?? null"
+          :open-starred-slice="openStackStar"
+          :is-current-slice-starred="isSliceStarred(shownStack, shownStack?.sliceIndex)"
+          :checking-star="isCheckingStar(shownStack)"
+          :starred-slice-count="getStarredSliceCount(shownStack)"
+          :starred-slice-indexes="getStarredSliceIndexes(shownStack)"
           @copy-annotation="handleAnnotationCopy"
           @delete-annotation="handleAnnotationDelete"
           @copy-selected-measurement="handleCopySelectedMeasurement"
@@ -2383,11 +2213,12 @@ onBeforeUnmount(() => {
           v-else-if="activeTab.viewType === 'Montage'"
           :active-tab="activeTab"
           :active-operation="props.activeOperation"
-          :starred-slice-indexes="getStarredSliceIndexes(activeTab.seriesId)"
-          @open-slice="emit('openKeySlice', $event.seriesId, $event.sliceIndex)"
+          :starred-slice-indexes="getStarredSliceIndexes(montageStarSource())"
+          :is-checking-star="index => isCheckingMontageStar(montageStarSource(), index)"
+          @open-slice="handleMontageSlice($event, true)"
           @state-change="emit('montageStateChange', $event)"
           @retry-display-config="emit('retryMontageDisplayConfig', $event)"
-          @toggle-slice-star="toggleSliceStar(activeTab.seriesId, $event.sliceIndex)"
+          @toggle-slice-star="handleMontageSlice($event, false)"
           @pointer-down="handleViewportPointerDown"
           @pointer-move="handleViewportPointerMove"
           @pointer-up="handleViewportPointerUp"
@@ -2396,6 +2227,7 @@ onBeforeUnmount(() => {
 
         <MprView
           v-else-if="activeTab.viewType === 'MPR'"
+          :cpr-button-host="cprButtonHost"
           :active-tab="activeTab"
           :active-operation="isPlaying || isPlaybackPaused ? '' : props.activeOperation"
           :active-viewport-key="activeViewportKey"
@@ -2485,6 +2317,7 @@ onBeforeUnmount(() => {
 
         <FourDView
           v-else-if="activeTab.viewType === '4D'"
+          :cpr-button-host="cprButtonHost"
           :active-tab="activeTab"
           :active-operation="props.activeOperation"
           :active-viewport-key="activeViewportKey"
@@ -2589,6 +2422,7 @@ onBeforeUnmount(() => {
         <ViewerToolbarDock
           v-if="shouldShowRightToolbarDock && activeTab"
           :active-tab="activeTab"
+          :active-viewport-key="activeViewportKey"
           :active-tools="activeTools"
           :are-toolbar-actions-disabled="areToolbarActionsDisabled"
           :is-playing="isPlaying"
@@ -2644,33 +2478,51 @@ onBeforeUnmount(() => {
             <VolumeRenderConfigPanel
               v-if="rightToolbarUtilityPanelKind === 'volume' && activeVolumeRenderConfig"
               class="viewer-workspace-dock-panel"
+              :key="'volume:' + activeVolumeViewId"
+              :source-view-id="activeVolumeViewId"
               :config="activeVolumeRenderConfig"
+              :volume-value-unit="activeVolumeValueUnit"
               embedded
               @close="closeVolumeConfigPanel"
-              @config-change="emit('volumeConfigChange', $event)"
+              @config-change="(config, owner) => emit('volumeConfigChange', config, owner)"
             />
             <SurfaceRenderConfigPanel
               v-else-if="rightToolbarUtilityPanelKind === 'surface' && activeSurfaceRenderConfig"
               class="viewer-workspace-dock-panel"
+              :key="'surface:' + activeVolumeViewId"
+              :source-view-id="activeVolumeViewId"
               :config="activeSurfaceRenderConfig"
+              :volume-value-unit="activeVolumeValueUnit"
               embedded
               @close="closeVolumeConfigPanel"
-              @config-change="emit('surfaceConfigChange', $event)"
+              @config-change="(config, owner) => emit('surfaceConfigChange', config, owner)"
             />
             <MprMipConfigPanel
               v-else-if="rightToolbarUtilityPanelKind === 'mprMip' && activeMprMipConfig"
+              :key="mprMipOwnerKey(activeTab)"
               class="viewer-workspace-dock-panel"
               :config="activeMprMipConfig"
               embedded
               @config-change="updateActiveMprMipConfig"
             />
+            <div
+              v-else-if="rightToolbarUtilityPanelKind === 'segmentation' && activeTab.pendingMprPetUnit"
+              role="status"
+              data-testid="mpr-pet-unit-pending"
+              class="p-3 text-sm text-[var(--theme-text-secondary)]"
+            >
+              {{ isZh ? '正在核对 PET 单位和分割结果。若长时间未更新，请重新打开序列。' : 'Checking the PET unit and segmentation results. If they do not update, reopen the series.' }}
+            </div>
             <MprSegmentationPanel
               v-else-if="rightToolbarUtilityPanelKind === 'segmentation' && activeMprSegmentationConfig && activeTab.viewType === 'MPR'"
               class="viewer-workspace-dock-panel"
               :config="activeMprSegmentationConfig"
+              :delivery="activeTab.mprSegmentationDelivery"
+              :previewing="activeTab.mprSegmentationPreviewRevision === activeMprSegmentationConfig.clientRevision"
               :tab-key="activeTab.key"
               :panel-state="activeTab.mprSegmentationPanelState ?? null"
               :viewport-planes="activeTab.viewportPlanes ?? null"
+              :viewport-view-ids="activeTab.viewportViewIds"
               :is-processing="isMprSegmentationProcessing"
               :series-id="activeTab.seriesId"
               :series-label="activeTab.seriesTitle"
@@ -2710,19 +2562,28 @@ onBeforeUnmount(() => {
     </div>
 
     <FusionRegistrationSaveDialog
+      v-if="isFusionRegistrationSaveDialogOpen"
       v-model:mode="fusionRegistrationSaveMode"
+      v-model:confirmed="fusionGeometryConfirmed"
+      :reviewed="fusionRegistrationReview"
+      :derive-block="fusionDeriveBlock"
+      :confirm-geometry="confirmGeometry"
       v-model:output-directory="fusionRegistrationOutputDirectory"
       v-model:series-description="fusionRegistrationSeriesDescription"
       :can-open-folder="canOpenFusionRegistrationFolder"
       :error="fusionRegistrationSaveError"
+      :can-retry="canRetryRegistrationReview"
+      :blocked="fusionRegistrationBlocked"
+      :english="!isZh"
       :is-open="isFusionRegistrationSaveDialogOpen"
       :is-saving="isFusionRegistrationSaving"
       :is-web="isFusionRegistrationWebMode"
       :saved-directory="lastFusionRegistrationExport?.directoryPath ?? null"
       :source-series-description="fusionRegistrationSourceSeriesDescription"
       @browse="handleFusionRegistrationBrowseDirectory"
-      @close="isFusionRegistrationSaveDialogOpen = false"
+      @close="closeFusionRegistrationDialog"
       @open-folder="handleOpenFusionRegistrationFolder"
+      @retry="retryRegistrationReview"
       @save="handleFusionRegistrationSaveConfirm"
     />
 
@@ -2732,6 +2593,7 @@ onBeforeUnmount(() => {
       type="file"
       accept=".br,application/json"
       @change="handleFusionRegistrationFileSelected"
+      @cancel="handleFusionRegistrationFileSelected"
     />
 
     <WorkspacePngPreviewDialog v-if="pngPreview" :blob="pngPreview" :zh="isZh"

@@ -1,15 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { numericSliceMode } from './renderer-release'
 import { fixturePath } from './e2e/support/fixturePath'
-import { fileURLToPath } from 'node:url'
-import { basename, dirname, resolve } from 'node:path'
+import { clientRoot, serverRoot, serverPython } from './e2e/support/checkoutPaths'
+import { resolve } from 'node:path'
 import { defineConfig, devices } from '@playwright/test'
 
-const clientRoot = dirname(fileURLToPath(import.meta.url))
-const pairedServerDirectory = basename(clientRoot).replace('Client', 'Server')
-const serverRoot = resolve(
-  process.env.DICOM_VISION_E2E_SERVER_ROOT ?? resolve(clientRoot, '..', pairedServerDirectory)
-)
 process.env.VITE_CLIENT_SLICE_RENDERING = numericSliceMode
 const runId = process.env.DICOM_VISION_E2E_RUN_ID ??= randomUUID()
 const sampleDicomPath = fixturePath('e2e-dicom-series')
@@ -48,10 +43,11 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: `"${process.execPath}" "${prepareDicomFixtureScript}" && "${resolve(serverRoot, '.venv/bin/python')}" -m uvicorn app.main:app --host 127.0.0.1 --port ${e2eBackendPort} --lifespan ${radiomicsToken ? 'on' : 'off'}`,
+      command: `"${process.execPath}" "${prepareDicomFixtureScript}" && "${serverPython}" -m uvicorn app.main:app --host 127.0.0.1 --port ${e2eBackendPort} --lifespan ${radiomicsToken ? 'on' : 'off'}`,
       cwd: serverRoot,
       env: {
         ...process.env,
+        UVICORN_WS_PING_TIMEOUT: '65',
         LOG_LEVEL: 'WARNING',
         ...(radiomicsToken ? { APP_PORT: String(e2eBackendPort), LOCAL_AI_CAPABILITY: radiomicsToken,
           LOCAL_AI_ALLOWED_ORIGINS: JSON.stringify([e2eWebOrigin]) } : {}),

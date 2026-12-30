@@ -7,12 +7,6 @@ import PngExportSizeSettings from './PngExportSizeSettings.vue'
 import PngExportOverlaySettings from './PngExportOverlaySettings.vue'
 import RevealPngAfterSaveSetting from './RevealPngAfterSaveSetting.vue'
 
-const props = withDefaults(defineProps<{
-  mode?: 'all' | 'dicom'
-}>(), {
-  mode: 'all'
-})
-
 const { locale, settingsCopy: copy } = useUiLocale()
 const isZh = computed(() => locale.value === 'zh-CN')
 const imageFormatBadge = computed(() => (isZh.value ? '图像' : 'image'))
@@ -21,6 +15,7 @@ const {
   canOpenDefaultExportLocation,
   canPickCustomExportLocation,
   customExportLocationLabel,
+  defaultLocationLabel,
   exportCustomLocationHint,
   exportLocationDescription,
   exportLocationError,
@@ -95,8 +90,8 @@ const {
                   </div>
                   <div class="mt-2 text-xs leading-5 text-[var(--theme-text-secondary)]">{{ copy.exportDefaultHint }}</div>
                 </div>
-                <div v-if="exportLocationLabel" class="line-clamp-2 break-all text-[11px] font-medium text-[var(--theme-text-muted)]">
-                  {{ exportLocationLabel }}
+                <div v-if="defaultLocationLabel" class="line-clamp-2 break-all text-[11px] font-medium text-[var(--theme-text-muted)]">
+                  {{ defaultLocationLabel }}
                 </div>
               </div>
             </button>
@@ -130,7 +125,7 @@ const {
             <div class="flex flex-col gap-4">
               <div class="min-w-0">
                 <div class="text-xs font-semibold uppercase tracking-[0.16em] text-[var(--theme-text-muted)]">{{ copy.exportCurrentLocation }}</div>
-                <div class="mt-2 max-w-full break-words text-sm font-medium leading-6 text-[var(--theme-text-primary)] [overflow-wrap:anywhere]">{{ exportLocationLabel }}</div>
+                <div data-testid="settings-current-export-location" class="mt-2 max-w-full break-words text-sm font-medium leading-6 text-[var(--theme-text-primary)] [overflow-wrap:anywhere]">{{ exportLocationLabel }}</div>
                 <div class="mt-2 text-xs leading-6 text-[var(--theme-text-secondary)]">{{ exportLocationDescription }}</div>
               </div>
               <div class="flex flex-wrap gap-2">
@@ -198,8 +193,8 @@ const {
             </div>
           </div>
 
-          <div class="grid gap-4" :class="props.mode === 'dicom' ? 'md:grid-cols-1' : 'md:grid-cols-2'">
-            <div v-if="props.mode !== 'dicom'" class="rounded-[24px] border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] p-4">
+          <div class="grid gap-4 md:grid-cols-2">
+            <div role="group" aria-label="PNG" class="min-w-0 rounded-[24px] border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] p-4">
               <div class="mb-4 flex items-center justify-between gap-3">
                 <div>
                   <div class="text-base font-semibold text-[var(--theme-text-primary)]">PNG</div>
@@ -212,7 +207,7 @@ const {
                   <span class="text-xs font-semibold text-[var(--theme-text-primary)]">{{ copy.exportIncludePngMeasurements }}</span>
                   <input
                     type="checkbox"
-                    class="h-4 w-4 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
+                    class="h-4 w-4 shrink-0 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
                     :checked="exportPreference.includePngMeasurements"
                     @change="updateExportOverlayPreference('png', 'measurements', ($event.target as HTMLInputElement).checked)"
                   />
@@ -221,7 +216,7 @@ const {
                   <span class="text-xs font-semibold text-[var(--theme-text-primary)]">{{ copy.exportIncludePngAnnotations }}</span>
                   <input
                     type="checkbox"
-                    class="h-4 w-4 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
+                    class="h-4 w-4 shrink-0 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
                     :checked="exportPreference.includePngAnnotations"
                     @change="updateExportOverlayPreference('png', 'annotations', ($event.target as HTMLInputElement).checked)"
                   />
@@ -230,7 +225,7 @@ const {
                   <span class="text-xs font-semibold text-[var(--theme-text-primary)]">{{ copy.exportIncludePngCornerInfo }}</span>
                   <input
                     type="checkbox"
-                    class="h-4 w-4 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
+                    class="h-4 w-4 shrink-0 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
                     :checked="exportPreference.includePngCornerInfo"
                     @change="updateExportOverlayPreference('png', 'cornerInfo', ($event.target as HTMLInputElement).checked)"
                   />
@@ -238,7 +233,7 @@ const {
               </div>
             </div>
 
-            <div class="rounded-[24px] border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] p-4">
+            <div role="group" aria-label="DICOM" class="min-w-0 rounded-[24px] border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] p-4">
               <div class="mb-4 flex items-center justify-between gap-3">
                 <div>
                   <div class="text-base font-semibold text-[var(--theme-text-primary)]">DICOM</div>
@@ -251,7 +246,7 @@ const {
                   <span class="text-xs font-semibold text-[var(--theme-text-primary)]">{{ copy.exportIncludeDicomMeasurements }}</span>
                   <input
                     type="checkbox"
-                    class="h-4 w-4 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
+                    class="h-4 w-4 shrink-0 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
                     :checked="exportPreference.includeDicomMeasurements"
                     @change="updateExportOverlayPreference('dicom', 'measurements', ($event.target as HTMLInputElement).checked)"
                   />
@@ -260,7 +255,7 @@ const {
                   <span class="text-xs font-semibold text-[var(--theme-text-primary)]">{{ copy.exportIncludeDicomAnnotations }}</span>
                   <input
                     type="checkbox"
-                    class="h-4 w-4 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
+                    class="h-4 w-4 shrink-0 rounded border-[var(--theme-border-soft)] accent-[var(--theme-accent)]"
                     :checked="exportPreference.includeDicomAnnotations"
                     @change="updateExportOverlayPreference('dicom', 'annotations', ($event.target as HTMLInputElement).checked)"
                   />

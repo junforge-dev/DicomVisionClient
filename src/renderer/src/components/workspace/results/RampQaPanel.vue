@@ -53,8 +53,15 @@ async function report(format:'csv'|'print') {
 }
 function pick() {
   if(!qa || !qa.available() || busy.value) return
-  if(qa.hasRecords.value && !window.confirm(zh.value?'打开文件将替换本视图的线斜坡结果。继续？':'Replace the wire-ramp results in this view?')) return
-  restore=qa.prepareRestore()
+  restore=qa.prepareRestore((legacy, replacing) => {
+    const warning=legacy ? (zh.value
+      ? '旧版线斜坡文件的像素和几何信息一致，但缺少患者归属信息。请先核对原检查。'
+      : 'Image samples and geometry match. This older file cannot verify patient identity. Check the original study.') : ''
+    const question=replacing
+      ? (zh.value?'替换本视图的线斜坡结果？':'Replace the wire-ramp results in this view?')
+      : (zh.value?'继续导入？':'Continue importing?')
+    return window.confirm([warning,question].filter(Boolean).join('\n'))
+  })
   fileInput.value?.click()
 }
 async function load(e:Event) {

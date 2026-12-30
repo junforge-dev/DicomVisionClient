@@ -8,6 +8,7 @@ import { getSeriesValueMetaLabel } from './seriesMetadata'
 import { getSeriesFallbackLabel, getSeriesThumbnailSrc } from './seriesThumbnail'
 
 const props = defineProps<{
+  displayTitle?: string
   keySliceCount?: number
   selected: boolean
   series: FolderSeriesItem
@@ -46,7 +47,7 @@ const hasKeySlices = computed(() => (props.keySliceCount ?? 0) > 0)
         <img
           v-if="getSeriesThumbnailSrc(series)"
           :src="getSeriesThumbnailSrc(series)"
-          :alt="series.seriesDescription || t('unnamedSeries')"
+          alt=""
           loading="lazy"
           decoding="async"
           draggable="false"
@@ -56,7 +57,7 @@ const hasKeySlices = computed(() => (props.keySliceCount ?? 0) > 0)
         <span class="series-thumbnail__dot" :class="{ 'series-thumbnail__dot--active': selected }" aria-hidden="true"></span>
       </span>
       <span class="col-start-2 row-start-1 flex min-w-0 items-center gap-2">
-        <span class="min-w-0 flex-1 truncate text-sm font-semibold" :class="selected ? 'text-[var(--theme-active-foreground)]' : 'text-[var(--theme-text-primary)]'">{{ series.seriesDescription || t('unnamedSeries') }}</span>
+        <span class="min-w-0 flex-1 truncate text-sm font-semibold" :class="selected ? 'text-[var(--theme-active-foreground)]' : 'text-[var(--theme-text-primary)]'">{{ displayTitle || series.seriesDescription || t('unnamedSeries') }}</span>
         <span
           v-if="hasKeySlices"
           class="series-key-slice-chip"

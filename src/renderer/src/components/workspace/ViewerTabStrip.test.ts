@@ -2,7 +2,9 @@ import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import ViewerTabStrip from './ViewerTabStrip.vue'
-import type { ViewerTabItem } from '../../types/viewer'
+import type { FolderSeriesItem, ViewerTabItem } from '../../types/viewer'
+import { buildSeriesTreeGroups } from '../sidebar/seriesGrouping'
+import { seriesPositions } from '../sidebar/seriesPositions'
 import { createTab as createSeriesTab } from '../../composables/workspace/views/viewerWorkspaceTabs'
 
 vi.mock('../../composables/ui/useUiLocale', () => ({
@@ -11,6 +13,7 @@ vi.mock('../../composables/ui/useUiLocale', () => ({
     t: (key: string) =>
       ({
         closeView: 'Close View',
+        unnamedSeries: 'Unnamed Series',
         scrollTabsLeft: 'Scroll Tabs Left',
         scrollTabsRight: 'Scroll Tabs Right',
         viewerWorkspace: 'Viewer Workspace'
@@ -98,7 +101,46 @@ function mountTabStrip(viewerTabs: ViewerTabItem[]) {
 }
 
 describe('ViewerTabStrip labels', () => {
+  const positions = (items: FolderSeriesItem[]) =>
+    seriesPositions(buildSeriesTreeGroups(items, 'en-US'), 'Unnamed Series')
   const source = { patientName: 'Synthetic Truth', folderPath: '', instanceCount: 2 }
+
+  it('tracks a repeated series by sidebar position even when opened in reverse or alone', async () => {
+    const common = { ...source, studyInstanceUid: '1.2.3', seriesInstanceUid: '1.2.3.987654321',
+      patientGroupId: 'shared', patientId: 'Foo', seriesDescription: 'Axial', modality: 'CT' }
+    const scout = { ...common, seriesId: 'scout', seriesDescription: 'Scout' }
+    const a = { ...common, seriesId: 'private-a' }
+    const b = { ...common, seriesId: 'private-b' }
+    const first = createSeriesTab(a, 'Stack')
+    const second = createSeriesTab(b, 'Stack')
+    const wrapper = mountTabStrip([second])
+    await wrapper.setProps({ sourcePositions: positions([scout, a, b]) })
+    const labels = () => wrapper.findAll('[role="tab"]').map(t => t.attributes('aria-label'))
+    expect(labels()).toEqual([expect.stringContaining('Source [3]')])
+    await wrapper.setProps({ viewerTabs: [second, first] })
+    expect(labels()).toEqual([expect.stringContaining('Source [3]'), expect.stringContaining('Source [2]')])
+    for (const tab of wrapper.findAll('[role="tab"]')) {
+      expect(tab.attributes('title')).toBe(tab.attributes('aria-label'))
+      expect(tab.text() + tab.attributes('title')).not.toMatch(/private|987654321|::Stack/)
+    }
+    await wrapper.findAll('[role="tab"]')[1]!.trigger('keydown.enter')
+    expect(wrapper.emitted('activateTab')).toEqual([[first.key]])
+    await wrapper.setProps({ sourcePositions: positions([b, a, scout]), viewerTabs: [first] })
+    expect(labels()).toEqual([expect.stringContaining('Source [2]')])
+    await wrapper.setProps({ sourcePositions: positions([a, scout]) })
+    expect(labels()[0]).not.toContain('Source')
+  })
+
+  it('distinguishes equal item positions in separate groups without using an ID for an unnamed tab', async () => {
+    const rows = ['a', 'b'].map(key => ({ folderPath: '', instanceCount: 3, seriesId: 'private-' + key,
+      studyInstanceUid: '1.2.3', seriesInstanceUid: '1.2.3.44445555', patientGroupId: null }))
+    const wrapper = mountTabStrip(rows.map(row => createSeriesTab(row, 'Tag')))
+    await wrapper.setProps({ sourcePositions: positions(rows) })
+    const labels = wrapper.findAll('[role="tab"]').map(item => item.attributes('title'))
+    expect(labels).toEqual([expect.stringContaining('Group 1'), expect.stringContaining('Group 2')])
+    expect(wrapper.text()).toContain('Unnamed Series')
+    expect(wrapper.text() + labels.join()).not.toMatch(/private|5555|::Tag/)
+  })
 
   it.each(['Tag', 'Stack'] as const)('distinguishes %s series only while their labels collide', async (viewType) => {
     const [first, second] = ['Scout', 'Axial'].map((seriesDescription) =>
@@ -139,6 +181,7 @@ describe('ViewerTabStrip labels', () => {
     const labels = () => wrapper.findAll('[role="tab"]').map(tab => tab.text())
     const original = labels()
     expect(new Set(original).size).toBe(2)
+    expect(original.join()).not.toContain('000001')
     await wrapper.setProps({ viewerTabs: [make('c', '1.2.20000001'), make('d', '1.2.10000001')] })
     expect(labels()).toEqual(original.reverse())
     const noUid = mountTabStrip([createTab('source-a', 'Axial'), createTab('source-b', 'Axial')])

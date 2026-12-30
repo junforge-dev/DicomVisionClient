@@ -119,7 +119,7 @@ describe('workspace document controls', () => {
     const { access, wrapper, selector, click, choose } = setup(zh)
     access.restore.mockRejectedValueOnce(new Error('workspace-source-missing'))
     await choose()
-    expect(wrapper.text()).toContain(zh ? '导入文件夹' : 'folder picker')
+    expect(wrapper.text()).toContain(zh ? '确认上传到影像服务器' : 'folder picker')
     expect(wrapper.text()).not.toContain('private workspace text')
     expect(access.locate).not.toHaveBeenCalled()
     await click('locate')

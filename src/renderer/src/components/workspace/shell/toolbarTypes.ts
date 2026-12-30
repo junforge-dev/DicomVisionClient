@@ -24,6 +24,7 @@ export interface StackToolRangeTick {
 }
 
 export interface StackToolRangeControl {
+  relativeToFit?: boolean
   kind: 'zoom'
   value: number
   min: number
@@ -36,6 +37,7 @@ export interface StackToolRangeControl {
 export interface StackTool {
   key: string
   label: string
+  disabled?: boolean
   title?: string
   icon: string
   pressed?: boolean

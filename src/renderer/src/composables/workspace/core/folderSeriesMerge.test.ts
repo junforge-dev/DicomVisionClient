@@ -21,6 +21,31 @@ function createSeries(seriesId: string, overrides: Partial<FolderSeriesItem> = {
 }
 
 describe('folderSeriesMerge', () => {
+  it.each([undefined, 'volume::' + '2'.repeat(64)])('drops the cached preview when a scan changes or removes the version (%s)', dataVersion => {
+    const existing = createSeries('a', { dataVersion: 'volume::' + '1'.repeat(64), thumbnailSrc: 'prior-pixels' })
+    const incoming = createSeries('a', { thumbnailSrc: '', ...(dataVersion && { dataVersion }) })
+    const result = mergeLoadedFolderSeries([existing], [incoming])
+    for (const entry of [result.seriesList[0], result.loadedSeries[0]]) {
+      expect(entry?.dataVersion).toBe(dataVersion)
+      expect(entry?.thumbnailSrc).toBe('')
+    }
+  })
+
+  it('never copies an old grouping authority or identity from an earlier registration', () => {
+    const existing = createSeries('series-a', { patientGroupId: 'old', patientId: 'A', patientName: 'Old', studyInstanceUid: '1.2', thumbnailSrc: 'old-preview' })
+    const replacement = { seriesId: 'series-a', folderPath: '', instanceCount: 2 }
+    const { loadedSeries } = mergeLoadedFolderSeries([existing], [replacement])
+    expect(loadedSeries[0].patientGroupId).toBeUndefined()
+    expect(loadedSeries[0].patientId).toBeUndefined()
+    expect(loadedSeries[0].patientName).toBeUndefined()
+    expect(loadedSeries[0].studyInstanceUid).toBeUndefined()
+    expect(loadedSeries[0].thumbnailSrc).toBeUndefined()
+    const { loadedSeries: refreshed } = mergeLoadedFolderSeries([existing], [
+      { ...existing, patientGroupId: 'new', thumbnailSrc: '' }
+    ])
+    expect(refreshed[0].thumbnailSrc).toBe('')
+  })
+
   it('uses stable backend seriesId before folder and uid fallback', () => {
     expect(
       getFolderSeriesDedupKey(

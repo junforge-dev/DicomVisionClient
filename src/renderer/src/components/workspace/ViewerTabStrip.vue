@@ -4,11 +4,13 @@ import { VBtn, VMenu } from 'vuetify/components'
 import AppIcon from '../AppIcon.vue'
 import type { ViewerTabItem } from '../../types/viewer'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
+import { type SeriesPosition, sourceLocation } from '../sidebar/seriesPositions'
 
 const props = defineProps<{
   activeTabKey: string
   canScrollTabsLeft: boolean
   canScrollTabsRight: boolean
+  sourcePositions?: Map<string, SeriesPosition>
   viewerTabs: ViewerTabItem[]
 }>()
 
@@ -39,41 +41,50 @@ function getTabTypeLabel(tab: ViewerTabItem): string {
   return tab.viewType === 'PET' ? 'STACK' : tab.viewType
 }
 
-function fallbackLabels(tabs: ViewerTabItem[]): Map<string, string> {
-  const identities = tabs.map(tab => tab.seriesInstanceUid || tab.seriesId)
-  const ids = tabs.map((tab, i) => identities.indexOf(identities[i]) === identities.lastIndexOf(identities[i])
-    ? identities[i] : tab.key)
-  // Keep the suffix short, but include enough characters to distinguish similar UIDs.
-  return new Map(tabs.map((tab, i) => {
-    const id = ids[i]
-    let width = 4
-    while (width < id.length && ids.some((other, j) => j !== i && other.endsWith(id.slice(-width)))) width++
-    return [tab.key, id.slice(-width)]
-  }))
+function tabTitle(tab: ViewerTabItem): string {
+  const title = tab.seriesTitle.trim()
+  return title && title !== tab.seriesId && title !== tab.seriesInstanceUid && title !== tab.key
+    ? title : t('unnamedSeries')
 }
 
 const stripTabs = computed(() => {
   const groups = new Map<string, ViewerTabItem[]>()
   for (const tab of props.viewerTabs) {
-    const key = JSON.stringify([getTabTypeLabel(tab).toUpperCase(), tab.seriesTitle.trim()])
+    const key = JSON.stringify([getTabTypeLabel(tab).toUpperCase(), tabTitle(tab).normalize().replace(/\s+/g, ' ')])
     const group = groups.get(key)
     if (group) group.push(tab)
     else groups.set(key, [tab])
   }
   const details = new Map<string, string>()
   for (const group of groups.values()) {
-    if (group.length < 2) continue
-    const fallbacks = fallbackLabels(group)
+    // A restored view can precede its sidebar entry. Sort privately for a
+    // stable ordinal without putting any UID or tab-key suffix on screen.
+    const ordered = [...group].sort((a, b) =>
+      (a.seriesInstanceUid || a.seriesId).localeCompare(b.seriesInstanceUid || b.seriesId) || a.key.localeCompare(b.key))
     for (const tab of group) {
-      const detail = tab.seriesDetail
-      details.set(tab.key, detail && !group.some(other => other !== tab && other.seriesDetail === detail)
-        ? detail : [`[${fallbacks.get(tab.key)}]`, detail].filter(Boolean).join(' '))
+      const position = props.sourcePositions?.get(tab.seriesId)
+      const detail = tab.seriesDetail?.trim()
+      const peers = group.filter(other => other !== tab && other.seriesDetail?.trim() === detail)
+      let source = ''
+      if (position?.numbered || position?.sharedTitle || peers.length) {
+        if (!position || peers.some(other => other.seriesId === tab.seriesId)) {
+          source = (isZh.value ? '视图 ' : 'View ') + (ordered.indexOf(tab) + 1)
+        } else {
+          const acrossStudies = peers.some(other => {
+            const peer = props.sourcePositions?.get(other.seriesId)
+            return peer && (peer.group !== position.group || peer.study !== position.study)
+          })
+          source = sourceLocation(position, isZh.value, position.sharedTitle || acrossStudies)
+        }
+      }
+      if (source || group.length > 1) details.set(tab.key, [source, detail].filter(Boolean).join(' · '))
     }
   }
   return props.viewerTabs.map(tab => {
     const detail = details.get(tab.key)
     const type = getTabTypeLabel(tab)
-    return { tab, type, detail, label: [tab.seriesTitle, detail, type].filter(Boolean).join(' · ') }
+    const title = tabTitle(tab)
+    return { tab, title, type, detail, label: [title, detail, type].filter(Boolean).join(' · ') }
   })
 })
 
@@ -131,7 +142,7 @@ function closeOtherTabsFromMenu(): void {
       @wheel="emit('tabStripWheel', $event)"
     >
       <div
-        v-for="{ tab, type, detail, label } in stripTabs"
+        v-for="{ tab, title, type, detail, label } in stripTabs"
         :key="tab.key"
         :data-tab-key="tab.key"
         role="tab"
@@ -147,7 +158,7 @@ function closeOtherTabsFromMenu(): void {
         @keydown.space.prevent="emit('activateTab', tab.key)"
       >
         <span class="flex min-w-0 flex-1 flex-col">
-          <span class="viewer-tab-title truncate text-[13px] font-semibold">{{ tab.seriesTitle }}</span>
+          <span class="viewer-tab-title truncate text-[13px] font-semibold">{{ title }}</span>
           <span v-if="detail" class="truncate text-[11px] leading-tight">{{ detail }}</span>
         </span>
         <span class="viewer-tab-type shrink-0 text-[10px] font-semibold uppercase tracking-[0.12em]">{{ type }}</span>

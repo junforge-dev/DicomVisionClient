@@ -1,4 +1,5 @@
 import { computed, onMounted, ref, type ComputedRef } from 'vue'
+import { viewerDiagnostic } from '../../services/viewerDiagnostic'
 import { clearStoredWebExportDirectory, canChooseCustomExportDirectory, chooseCustomExportDirectory, getDefaultExportLocationLabel, openExportLocation } from '../../platform/exporting'
 import { viewerRuntime } from '../../platform/runtime'
 import { useUiPreferences, type ExportPreference } from '../ui/useUiPreferences'
@@ -12,20 +13,20 @@ export function useExportSettings(copy: ComputedRef<SettingsCopy>) {
   const exportLocationError = ref('')
   const isChoosingExportLocation = ref(false)
 
-  const exportLocationLabel = computed(() => {
-    if (exportPreference.value.locationMode === 'custom') {
-      return viewerRuntime.platform === 'desktop'
-        ? exportPreference.value.desktopDirectory || copy.value.exportCustomMissing
-        : exportPreference.value.webDirectoryName || copy.value.exportCustomMissing
-    }
-
-    return defaultExportLocationLabel.value || copy.value.exportDefaultHint
-  })
+  const defaultLocationLabel = computed(() => viewerRuntime.platform === 'web'
+    ? copy.value.exportBrowserDownloads
+    : defaultExportLocationLabel.value
+  )
 
   const customExportLocationLabel = computed(() =>
     viewerRuntime.platform === 'desktop'
       ? exportPreference.value.desktopDirectory || copy.value.exportCustomMissing
       : exportPreference.value.webDirectoryName || copy.value.exportCustomMissing
+  )
+
+  const exportLocationLabel = computed(() => exportPreference.value.locationMode === 'custom'
+    ? customExportLocationLabel.value
+    : defaultLocationLabel.value || copy.value.exportDefaultHint
   )
 
   const exportCustomLocationHint = computed(() => {
@@ -36,11 +37,10 @@ export function useExportSettings(copy: ComputedRef<SettingsCopy>) {
     return copy.value.exportCustomHint
   })
 
-  const exportLocationDescription = computed(() =>
-    viewerRuntime.platform === 'desktop'
-      ? copy.value.exportDesktopMode
-      : copy.value.exportWebMode
-  )
+  const exportLocationDescription = computed(() => {
+    if (exportPreference.value.locationMode === 'custom') return copy.value.exportCustomHint
+    return viewerRuntime.platform === 'desktop' ? copy.value.exportDesktopMode : copy.value.exportWebMode
+  })
 
   const canOpenDefaultExportLocation = computed(
     () => viewerRuntime.platform === 'desktop' && exportPreference.value.locationMode === 'default' && Boolean(defaultExportLocationLabel.value)
@@ -100,7 +100,7 @@ export function useExportSettings(copy: ComputedRef<SettingsCopy>) {
         webDirectoryName: selectedDirectory.webDirectoryName ?? exportPreference.value.webDirectoryName
       })
     } catch (error) {
-      console.error('Failed to choose export location.', error)
+      console.error(viewerDiagnostic('Failed to choose export location.', error))
       exportLocationError.value = copy.value.exportChooseFailed
     } finally {
       isChoosingExportLocation.value = false
@@ -157,10 +157,11 @@ export function useExportSettings(copy: ComputedRef<SettingsCopy>) {
   }
 
   onMounted(async () => {
+    if (viewerRuntime.platform !== 'desktop') return
     try {
       defaultExportLocationLabel.value = await getDefaultExportLocationLabel()
     } catch (error) {
-      console.error('Failed to resolve default export location.', error)
+      console.error(viewerDiagnostic('Failed to resolve default export location.', error))
       defaultExportLocationLabel.value = ''
     }
   })
@@ -169,6 +170,7 @@ export function useExportSettings(copy: ComputedRef<SettingsCopy>) {
     canOpenDefaultExportLocation,
     canPickCustomExportLocation,
     customExportLocationLabel,
+    defaultLocationLabel,
     exportCustomLocationHint,
     exportLocationDescription,
     exportLocationError,

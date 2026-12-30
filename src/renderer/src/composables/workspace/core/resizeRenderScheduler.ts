@@ -1,4 +1,9 @@
+import { shallowRef, type InjectionKey, type Ref } from 'vue'
 import type { ViewerTabItem } from '../../../types/viewer'
+
+// A previously painted surface may still be visible while a resize is
+// coalescing. Keep its file controls locked through the size transaction.
+export const VIEW_RESIZE_BUSY: InjectionKey<Readonly<Ref<boolean>>> = Symbol('view-resize-busy')
 
 interface ResizeRenderSchedulerOptions {
   clearTimeout?: (handle: ReturnType<typeof window.setTimeout>) => void
@@ -28,6 +33,8 @@ export function createResizeRenderScheduler(options: ResizeRenderSchedulerOption
   const debounceMs = Math.max(0, options.debounceMs ?? 180)
   const retryMs = Math.max(1, options.retryMs ?? 60)
   const maxFailureRetries = Math.max(0, options.maxFailureRetries ?? 3)
+  const busy = shallowRef(false)
+  let generation = 0
   let pendingTimer: ReturnType<typeof window.setTimeout> | null = null
   let renderInFlight = false
   let resizePending = false
@@ -40,7 +47,7 @@ export function createResizeRenderScheduler(options: ResizeRenderSchedulerOption
     pendingTimer = setTimer(attemptRender, delayMs)
   }
 
-  function attemptRender(): void {
+  async function attemptRender(): Promise<void> {
     pendingTimer = null
     if (!resizePending) {
       return
@@ -49,6 +56,7 @@ export function createResizeRenderScheduler(options: ResizeRenderSchedulerOption
     const tab = options.getActiveTab()
     if (!tab || !hasRenderableTabView(tab)) {
       resizePending = false
+      busy.value = false
       return
     }
     if (options.isViewLoading() || renderInFlight) {
@@ -58,31 +66,33 @@ export function createResizeRenderScheduler(options: ResizeRenderSchedulerOption
 
     resizePending = false
     renderInFlight = true
-    void Promise.resolve(options.renderTab(tab.key))
-      .then(() => {
-        failureRetryCount = 0
-      })
-      .catch(() => {
-        if (failureRetryCount < maxFailureRetries) {
-          failureRetryCount += 1
-          resizePending = true
-        }
-      })
-      .finally(() => {
-        renderInFlight = false
-        if (resizePending && pendingTimer == null) {
-          queueAttempt(retryMs)
-        }
-      })
+    const request = generation
+    try {
+      await options.renderTab(tab.key)
+      if (request === generation) failureRetryCount = 0
+    } catch {
+      if (request === generation && failureRetryCount < maxFailureRetries) {
+        failureRetryCount += 1
+        resizePending = true
+      }
+    } finally {
+      renderInFlight = false
+      if (resizePending && pendingTimer == null) queueAttempt(retryMs)
+      busy.value = resizePending
+    }
   }
 
   function schedule(): void {
+    ++generation
+    busy.value = true
     resizePending = true
     failureRetryCount = 0
     queueAttempt(debounceMs)
   }
 
   function cancel(): void {
+    ++generation
+    busy.value = false
     resizePending = false
     failureRetryCount = 0
     if (pendingTimer == null) {
@@ -93,6 +103,7 @@ export function createResizeRenderScheduler(options: ResizeRenderSchedulerOption
   }
 
   return {
+    busy,
     cancel,
     schedule
   }

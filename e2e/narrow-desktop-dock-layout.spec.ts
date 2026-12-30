@@ -63,6 +63,48 @@ test('short expanded dock scrolls crosshair options and reset without overlappin
   expect(scrolling.top).toBeGreaterThan(0)
 })
 
+for (const collapsed of [true, false]) {
+  test(`short ${collapsed ? 'collapsed' : 'expanded'} toolbar keeps all tool buttons reachable by scrolling`, async ({ page }) => {
+    await page.setViewportSize({ width: 853, height: 422 })
+    const count = collapsed ? 16 : 32
+    const controls = Array.from({ length: count }, (_, index) => `
+      <div data-v-dock-test class="viewer-toolbar-dock__tool-group ${index % 2 ? 'viewer-toolbar-dock__tool-group--compound' : ''}">
+        <button data-v-dock-test class="viewer-toolbar-dock__button">${index === count - 1 ? '重置' : index}</button>
+      </div>
+    `)
+    await page.setContent(`
+      <style>* { box-sizing: border-box; } body { margin: 0; } ${dockCss}</style>
+      <aside data-v-dock-test class="viewer-toolbar-dock ${collapsed ? 'viewer-toolbar-dock--collapsed' : ''}"
+             style="--viewer-toolbar-dock-width: 168px; height: 354px">
+        <div class="viewer-toolbar-dock__body" data-v-dock-test>
+          <div class="viewer-toolbar-dock__tools-region" data-v-dock-test>
+            <div class="viewer-toolbar-dock__tools" data-v-dock-test>${controls.join('')}</div>
+          </div>
+        </div>
+      </aside>
+    `)
+    const tools = page.locator('.viewer-toolbar-dock__tools')
+    const last = tools.getByRole('button', { name: '重置' })
+    const canHitLast = () => last.evaluate(button => {
+      const box = button.getBoundingClientRect()
+      return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+    })
+    expect(await canHitLast()).toBe(false)
+    await page.locator('.viewer-toolbar-dock__tools-region').hover()
+    await page.mouse.wheel(0, 900)
+    await expect.poll(() => tools.evaluate(list => list.scrollTop)).toBeGreaterThan(0)
+    await expect.poll(canHitLast).toBe(true)
+    expect(await tools.locator('button').evaluateAll(buttons =>
+      buttons.every(button => button.parentElement!.clientHeight >= button.offsetHeight)
+    )).toBe(true)
+
+    await page.setViewportSize({ width: 1280, height: 960 })
+    await page.locator('aside').evaluate(panel => { panel.style.height = '900px' })
+    await expect.poll(() => tools.evaluate(list => list.scrollHeight - list.clientHeight)).toBe(0)
+    expect(await canHitLast()).toBe(true)
+  })
+}
+
 test('narrow desktop preserves the full reading height while expanding the tool dock', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.setContent(`

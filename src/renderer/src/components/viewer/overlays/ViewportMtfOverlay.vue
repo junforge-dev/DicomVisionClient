@@ -269,16 +269,19 @@ function getShapeFill(item: RenderedMtfItem): string {
 
     <div
       v-if="activeRenderedItem?.mtfId && activeActionStyle"
+      :key="activeRenderedItem.mtfId"
       class="pointer-events-auto absolute z-[13] inline-flex items-center gap-1 rounded-xl border border-white/12 bg-slate-950/92 p-1 shadow-[0_12px_24px_rgba(0,0,0,0.34)]"
       :class="props.focusState === 'focus' ? 'ring-1 ring-pink-200/18' : ''"
       :style="activeActionStyle"
-      @pointerdown.stop.prevent
+      @pointerdown.stop
+      @pointerup.stop
+      @pointercancel.stop
     >
       <button
         type="button"
         class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/6 text-slate-100 transition hover:bg-white/12"
         :aria-label="overlayCopy.copyMtfRoi"
-        @click="emit('copy')"
+        @click.stop="emit('copy')"
       >
         <AppIcon name="copy" :size="16" />
       </button>
@@ -286,7 +289,7 @@ function getShapeFill(item: RenderedMtfItem): string {
         type="button"
         class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-red-300/16 bg-red-400/10 text-red-100 transition hover:bg-red-400/18"
         :aria-label="overlayCopy.deleteMtfRoi"
-        @click="emit('clear')"
+        @click.stop="emit('clear')"
       >
         <AppIcon name="trash" :size="16" />
       </button>

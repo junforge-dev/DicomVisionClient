@@ -67,6 +67,7 @@ export interface SettingsCopy {
   exportOpenLocationFailed: string
   exportCustomBadge: string
   exportDefaultBadge: string
+  exportBrowserDownloads: string
   exportDefaultHint: string
   exportCustomMissing: string
   exportDesktopMode: string
@@ -148,6 +149,7 @@ export interface WorkspaceExportCopy {
   cancel: string
   closeExportNotification: string
   editNameHint: string
+  secondaryCaptureHint: string
   export: string
   exportComplete: string
   exportFailed: string
@@ -188,6 +190,7 @@ export interface ViewerCopy {
   keySliceReviewAction: (count: number) => string
   keySliceReviewSubtitle: string
   markKeySlice: string
+  checkingKeySlice: string
   nextKeySlice: string
   previousKeySlice: string
   unmarkKeySlice: string
@@ -195,12 +198,16 @@ export interface ViewerCopy {
   loadingMprView: string
   loadingStackView: string
   loadingVolumeView: string
+  imageLoadFailed: string
   connectingVolumeStream: string
   stackPlaceholder: string
   volumePlaceholder: string
   viewportPreview: (label: string) => string
   switchSlice: string
   slice: string
+  loadingSlice: (target: number, total: number, current: number) => string
+  sliceLoadFailed: (current: number) => string
+  sliceDownloadTimeout: (current: number) => string
   playbackFps: string
   loading4dPlayback: string
   pause4dPlayback: string
@@ -336,6 +343,75 @@ export interface WorkspaceStatusCopy {
   tabTitleConnector: string
 }
 
+// Only known messages may be shown. Server, proxy and desktop errors can include paths or patient data.
+const exportFailures: ReadonlyArray<readonly [key: string, zh: string, en?: string]> = [
+  ['Corner information does not fit this image.', '图像放不下完整的角落信息。请扩大视窗或减少角落信息后重试。', 'The corner text does not fit. Enlarge the viewport or select fewer corner labels and retry.'],
+  ['No measurements on the current slice.', '当前图像没有可导出的测量。请在当前图像上完成测量，或切回测量所在的图像。', 'No measurements on this image. Make a measurement here or return to the image where you made it.'],
+  ['Cannot confirm the projection of the current measurements.', '无法确认当前测量对应的投影方式。请等待图像更新后重试。', 'Cannot confirm the projection for these measurements. Wait for the image to update and try again.'],
+  ['export-source-unverified', '当前视图或服务端无法确认原图坐标。请使用 DICOM 二次采集，或升级服务端后重试。', 'This view or server cannot confirm source coordinates. Export DICOM Secondary Capture or update the server.'],
+  ['fusion-sr-requires-derived-reference', '融合或投影图不能引用单一源影像。请选择 DICOM 二次采集。', 'This fusion or projection does not have a single source image. Use DICOM Secondary Capture.'],
+  ['sr-requires-derived-reference', '该视图的测量缺少可用的参考坐标。请选择 DICOM 二次采集。', 'These measurements have no supported spatial reference. Use DICOM Secondary Capture.'],
+  ['gsps-requires-grayscale', 'GSPS 需要原始灰阶图像。请关闭伪彩或选择 DICOM 二次采集。', 'GSPS requires an original grayscale image. Disable pseudocolor or use DICOM Secondary Capture.'],
+  ['drawing-outside-source', '标注或测量超出了原图范围。请调整位置或选择 DICOM 二次采集。', 'A drawing extends beyond the source image. Reposition it or use DICOM Secondary Capture.'],
+  ['export-frame-unconfirmed', '服务端未确认当前帧，文件未保存。请检查服务端版本和代理响应头。', 'The server did not confirm the displayed frame. No file was saved. Check the server version and proxy response headers.'],
+  ['Displayed frame changed; wait for the current image and retry.', '导出期间图像已切换。请等待当前图像显示完毕后重试。'],
+  ['export-roi-pending', '请等当前图像的 ROI 统计显示后再重试导出 PNG。', 'Wait for the ROI statistics to appear on this image, then retry the PNG export.'],
+  ['export-frame-unavailable', '无法确认当前图像与所选图层属于同一帧。请等视口更新完毕后重试。', 'Cannot confirm that the image and selected overlays belong to the same frame. Let the viewport finish updating, then retry.'],
+  ['Export frame unavailable; present a new settled frame', '要导出的图像帧已过期。请等当前图像显示完毕，再次导出。'],
+  ['Export source file changed; reload the series.', '源影像文件已变更。请重新加载序列后再导出。'],
+  ['Export source was removed or replaced; reopen the current frame.', '源序列已被移除或替换。请重新打开当前图像后再导出。'],
+  ['Export reference differs from the registered source.', '当前图像引用与已加载的源序列不一致。请重新加载序列后再导出。'],
+  ['Export source has changed; wait for the current slice and retry', '导出所用的切片已变更。请等当前切片显示完毕，再次导出。'],
+  ['Cannot export DICOM GSPS/SR for an instance with a duplicate SOPInstanceUID.', '多份源影像使用同一 SOP 实例 UID。请重新加载要使用的版本，再导出 DICOM GSPS 或 SR。'],
+  ['Cannot export DICOM GSPS/SR because source slices contain duplicate SOPInstanceUID values.', '源序列中有多张切片使用同一 SOP 实例 UID。请核对并重新加载源序列，再导出 DICOM GSPS 或 SR。'],
+  ['Cannot export DICOM GSPS/SR with ambiguous fusion sources.', '融合影像引用的源实例不唯一。请核对并重新加载融合使用的序列，再导出 DICOM GSPS 或 SR。'],
+  ['The image does not match the requested PNG size. Update the server or select Current size.', '图像与指定的 PNG 尺寸不符。请更新服务端，或选择“当前尺寸”。'],
+  ['The server did not confirm PNG guides. Update the server or disable directions and scale for export.', '服务端未确认 PNG 方向标记和比例尺。请更新服务端，或在导出设置中关闭这两个图层。'],
+  ['Another large PNG is being resized; retry shortly', '另一张大尺寸 PNG 正在处理，请稍后重试。'],
+  ['MPR SR requires a valid FrameOfReferenceUID on every source slice.', '源切片缺少有效的参考坐标系 UID，无法导出患者坐标 SR。'],
+  ['MPR SR cannot combine source slices with different FrameOfReferenceUID values.', '源切片的参考坐标系不一致，无法导出患者坐标 SR。'],
+  ['MPR SR sampling geometry does not match the registered FrameOfReferenceUID.', '当前采样平面的参考坐标系与已导入影像不匹配，无法导出患者坐标 SR。'],
+  ['Annotation extends beyond the source image; export Secondary Capture instead', '标注超出了源图像范围。请调整标注，或选择二次采集。', 'Annotation extends beyond the source image. Export Secondary Capture instead.'],
+  ['Cannot export GSPS with ambiguous patient ID qualifiers.', '患者 ID 的签发信息有歧义。请核对影像来源后再导出 GSPS。'],
+  ['DICOM GSPS export is only supported for Stack views', '请在原始切片视图中导出 DICOM GSPS。'],
+  ['DICOM GSPS export requires a source DICOM image reference', '缺少源图像引用。请重新打开原始 DICOM 图像后再导出 GSPS。'],
+  ['Export canvas exceeds the pixel budget', '导出图像的像素数超过上限。请减小输出尺寸。'],
+  ['Export reference does not match the current source frame', '引用的影像与当前源帧不符。请重新加载序列后再导出。'],
+  ['Export source was replaced; reopen the current frame.', '源影像已被替换。请重新打开当前帧。', 'Export source was replaced. Reopen the current frame.'],
+  ['Freeform ROI is not in the rendered frame', '当前画面不含所选自由曲线区域。请返回标注所在的图像。'],
+  ['Freeform ROI is not on the exported slice', '所选自由曲线区域不在当前切片上。请返回标注所在的切片。'],
+  ['Freeform ROI source frame has changed', '自由曲线区域的源帧已更改。请重新打开对应图像并核对。'],
+  ['GSPS requires an original grayscale frame; use Secondary Capture for MPR, fusion or RGB', 'GSPS 需要原始灰阶图像。MPR、融合和彩色图像可选择二次采集。', 'GSPS requires an original grayscale frame. Use Secondary Capture for MPR, fusion or RGB.'],
+  ['GSPS requires an original grayscale frame; use Secondary Capture.', 'GSPS 需要原始灰阶图像。当前图像可选择二次采集。', 'GSPS requires an original grayscale frame. Use Secondary Capture.'],
+  ['GSPS supports rotations in multiples of 90 degrees; use Secondary Capture', 'GSPS 仅支持 90° 的整数倍旋转。请调整旋转角度，或选择二次采集。', 'GSPS supports rotations in multiples of 90 degrees. Use Secondary Capture.'],
+  ['Grayscale GSPS cannot represent pseudocolor; use Secondary Capture', '灰阶 GSPS 无法保留伪彩效果。请恢复灰阶显示，或选择二次采集。', 'Grayscale GSPS cannot represent pseudocolor. Use Secondary Capture.'],
+  ['Invalid freeform boundary', '自由曲线边界无效。请重新绘制后再试。'],
+  ['Legacy freeform DICOM export requires an original single-frame slice; use Secondary Capture.', '此类自由曲线导出需要原始单帧切片。当前图像可选择二次采集。', 'Legacy freeform DICOM export requires an original single-frame slice. Use Secondary Capture.'],
+  ['MPR SR requires valid patient geometry and FrameOfReferenceUID.', '缺少有效的患者坐标或参考坐标系 UID，无法从 MPR 导出 SR。'],
+  ['Measurement extends beyond the source image; export Secondary Capture instead', '测量超出了源图像范围。请调整测量，或选择二次采集。', 'Measurement extends beyond the source image. Export Secondary Capture instead.'],
+  ['Measurement references an unavailable numeric layer', '测量所引用的数值图层不可用。请重新加载图像并核对测量。'],
+  ['No annotations or measurements available for DICOM GSPS export', '当前没有可用于 GSPS 的标注或测量。请添加后再导出。'],
+  ['No current numeric measurements available for structured export', '当前图像没有可导出的数值测量。请先完成测量。'],
+  ['No measurements available for DICOM SR export', '当前没有可用于 DICOM SR 的测量。请先完成测量。'],
+  ['No patient-space controls for this MPR ROI.', '此 MPR 区域缺少患者坐标控制点。请在对应图像上重新绘制。'],
+  ['PNG guides do not match the frozen still', 'PNG 方向或比例尺与已捕获图像不符。请等待画面稳定后重试。'],
+  ['PNG guides do not match the numeric snapshot', 'PNG 方向或比例尺与数值快照不符。请等待画面稳定后重试。'],
+  ['Presented corner text belongs to a different frame', '角标与导出图像不属于同一帧。请等待当前图像显示完毕后重试。'],
+  ['Projection measurements require a derived image reference; export Secondary Capture instead', '投影测量需要派生影像引用。可选择二次采集保存画面。', 'Projection measurements require a derived image reference. Export Secondary Capture instead.'],
+  ['Quantitative DICOM export is currently limited to the original PET Source unit. Use a screenshot/Secondary Capture export or switch to Source before exporting.', 'PET 定量 DICOM 导出需要原始单位 Source。请切回 Source，或选择截图或二次采集保存画面。'],
+  ['ROI extends beyond the source image; use Secondary Capture.', '所选区域超出了源图像范围。请调整边界，或选择二次采集。', 'ROI extends beyond the source image. Use Secondary Capture.'],
+  ['Requested ROI is not in the captured frame', '已捕获的帧不含所选区域。请返回对应图像后重试。'],
+  ['Requested overlay is not in the captured frame', '已捕获的帧不含所选图层。请返回对应图像后重试。'],
+  ['Resampled SR requires patient geometry and a FrameOfReferenceUID', '重采样图像缺少患者坐标或参考坐标系 UID，无法导出 SR。'],
+  ['Source DICOM image is missing StudyInstanceUID or SeriesInstanceUID', '源 DICOM 图像缺少检查或序列 UID。请核对原始文件。'],
+  ['The source VOI LUT is unavailable for this display', '当前显示无法取得源图像的 VOI 查找表。请重新加载序列。'],
+  ['Wait for the requested slice before exporting.', '请等待目标切片显示后再导出。'],
+  ['Pause playback and wait for the requested phase before exporting.', '请暂停播放，等待目标相位显示后再导出。'],
+  ['Desktop export did not return a saved file path.', '未收到保存路径。请检查导出目录和权限后重试。'],
+  ['Failed to render export PNG', '无法生成 PNG。请等待图像显示后重试。'],
+  ['Failed to decode rendered image for DICOM export', '无法读取导出图像。请重新加载序列后再试。'],
+]
+
 export const uiMessages = {
   'zh-CN': {
     common: {
@@ -450,6 +526,7 @@ export const uiMessages = {
       exportOpenLocationFailed: '无法打开导出位置，请检查该路径是否存在。',
       exportDefaultBadge: '默认',
       exportCustomBadge: '自定义',
+      exportBrowserDownloads: '浏览器默认下载位置',
       exportDefaultHint: '使用系统默认下载目录。',
       exportCustomMissing: '尚未选择自定义导出位置。',
       exportCustomHint: '导出文件会保存到选择的文件夹。',
@@ -517,8 +594,8 @@ export const uiMessages = {
       empty: '当前实例没有可展示的 DICOM 标签。',
       filter: '筛选',
       goTo: '跳转',
-      instance: '实例',
-      instanceNavigation: '实例导航',
+      instance: '序列内实例',
+      instanceNavigation: '序列内实例导航',
       loading: '正在读取 DICOM 标签...',
       noMatches: '没有匹配的标签结果。',
       page: '页码',
@@ -529,27 +606,12 @@ export const uiMessages = {
       cancel: '取消',
       closeExportNotification: '关闭导出提示',
       editNameHint: '名称可编辑，文件后缀由导出格式固定。',
+      secondaryCaptureHint: '当前画面将保存为二次采集图像。文件可能包含患者信息。',
       export: '导出',
       exportComplete: '导出完成',
       exportFailed: '导出失败',
       exportFailedMessage: '导出失败，请检查后端连接和导出目录权限。',
-      exportFailureDetails: new Map([
-        ['export-frame-unavailable', '无法确认当前图像与所选图层属于同一帧。请等视口更新完毕后重试。'],
-        ['Export frame unavailable; present a new settled frame', '要导出的图像帧已过期。请等当前图像显示完毕，再次导出。'],
-        ['Export source file changed; reload the series.', '源影像文件已变更。请重新加载序列后再导出。'],
-        ['Export source was removed or replaced; reopen the current frame.', '源序列已被移除或替换。请重新打开当前图像后再导出。'],
-        ['Export reference differs from the registered source.', '当前图像引用与已加载的源序列不一致。请重新加载序列后再导出。'],
-        ['Export source has changed; wait for the current slice and retry', '导出所用的切片已变更。请等当前切片显示完毕，再次导出。'],
-        ['Cannot export DICOM GSPS/SR for an instance with a duplicate SOPInstanceUID.', '多份源影像使用同一 SOP 实例 UID。请重新加载要使用的版本，再导出 DICOM GSPS 或 SR。'],
-        ['Cannot export DICOM GSPS/SR because source slices contain duplicate SOPInstanceUID values.', '源序列中有多张切片使用同一 SOP 实例 UID。请核对并重新加载源序列，再导出 DICOM GSPS 或 SR。'],
-        ['Cannot export DICOM GSPS/SR with ambiguous fusion sources.', '融合影像引用的源实例不唯一。请核对并重新加载融合使用的序列，再导出 DICOM GSPS 或 SR。'],
-        ['The image does not match the requested PNG size. Update the server or select Current size.', '图像与指定的 PNG 尺寸不符。请更新服务端，或选择“当前尺寸”。'],
-        ['The server did not confirm PNG guides. Update the server or disable directions and scale for export.', '服务端未确认 PNG 方向标记和比例尺。请更新服务端，或在导出设置中关闭这两个图层。'],
-        ['Another large PNG is being resized; retry shortly', '另一张大尺寸 PNG 正在处理，请稍后重试。'],
-        ['MPR SR requires a valid FrameOfReferenceUID on every source slice.', '源切片缺少有效的参考坐标系 UID，无法导出患者坐标 SR。'],
-        ['MPR SR cannot combine source slices with different FrameOfReferenceUID values.', '源切片的参考坐标系不一致，无法导出患者坐标 SR。'],
-        ['MPR SR sampling geometry does not match the registered FrameOfReferenceUID.', '当前采样平面的参考坐标系与已导入影像不匹配，无法导出患者坐标 SR。']
-      ]),
+      exportFailureDetails: new Map(exportFailures.map(([key, zh]) => [key, zh])),
       exportName: '文件名称',
       exportNotCompleted: '导出未完成',
       invalidFileName: '请输入有效的导出文件名。',
@@ -583,6 +645,7 @@ export const uiMessages = {
       keySliceReviewAction: (count: number) => `查看关键切片 (${count})`,
       keySliceReviewSubtitle: '查看已标记切片并快速跳转',
       markKeySlice: '标记为关键切片',
+      checkingKeySlice: '正在核对原片，点击取消标记',
       nextKeySlice: '跳到下一个关键切片',
       previousKeySlice: '跳到上一个关键切片',
       unmarkKeySlice: '取消关键切片标记',
@@ -590,12 +653,16 @@ export const uiMessages = {
       loadingMprView: '正在加载 MPR 视图...',
       loadingStackView: '正在加载 2D 视图...',
       loadingVolumeView: '正在加载 3D 视图...',
+      imageLoadFailed: '图像加载失败，请重新打开该视图。',
       connectingVolumeStream: '正在连接 3D 实时影像...',
       stackPlaceholder: '单视口预览',
       volumePlaceholder: '3D 视图预留区域',
       viewportPreview: (label: string) => `${label} 预览`,
       switchSlice: '切换切片',
       slice: '切片',
+      loadingSlice: (target, total, current) => `正在定位 ${target} / ${total}，当前显示 ${current}`,
+      sliceLoadFailed: current => `切片加载失败，当前显示第 ${current} 层。请重试。`,
+      sliceDownloadTimeout: current => `切片下载超时，当前显示第 ${current} 层。请重试。`,
       playbackFps: '4D 播放 FPS',
       loading4dPlayback: '正在加载 4D 播放',
       pause4dPlayback: '暂停 4D 播放',
@@ -841,6 +908,7 @@ export const uiMessages = {
       exportOpenLocationFailed: 'Could not open the export location. Check whether the path exists.',
       exportDefaultBadge: 'Default',
       exportCustomBadge: 'Custom',
+      exportBrowserDownloads: 'Browser default downloads',
       exportDefaultHint: 'Use the system default downloads location.',
       exportCustomMissing: 'No custom export location selected.',
       exportCustomHint: 'Save exported files to a selected folder.',
@@ -908,8 +976,8 @@ export const uiMessages = {
       empty: 'No DICOM Tags available for this instance.',
       filter: 'Filter',
       goTo: 'Go',
-      instance: 'Instance',
-      instanceNavigation: 'Instance Navigation',
+      instance: 'Series item',
+      instanceNavigation: 'Series navigation',
       loading: 'Loading DICOM Tags...',
       noMatches: 'No matching Tag results.',
       page: 'Page',
@@ -920,13 +988,12 @@ export const uiMessages = {
       cancel: 'Cancel',
       closeExportNotification: 'Close export notification',
       editNameHint: 'Edit the name. The file extension is fixed by the export format.',
+      secondaryCaptureHint: 'Save this view as a secondary capture. The file may contain patient data.',
       export: 'Export',
       exportComplete: 'Export Complete',
       exportFailed: 'Export Failed',
       exportFailedMessage: 'Export failed. Check the backend connection and export directory permissions.',
-      exportFailureDetails: new Map([
-        ['export-frame-unavailable', 'Cannot confirm that the image and selected overlays belong to the same frame. Let the viewport finish updating, then retry.']
-      ]),
+      exportFailureDetails: new Map(exportFailures.map(([key, , en]) => [key, en ?? key])),
       exportName: 'File name',
       exportNotCompleted: 'Export Not Completed',
       invalidFileName: 'Enter a valid export file name.',
@@ -960,6 +1027,7 @@ export const uiMessages = {
       keySliceReviewAction: (count: number) => `Key slices (${count})`,
       keySliceReviewSubtitle: 'Review marked slices and jump to one',
       markKeySlice: 'Mark key slice',
+      checkingKeySlice: 'Verifying source image. Click to cancel marking.',
       nextKeySlice: 'Jump to next key slice',
       previousKeySlice: 'Jump to previous key slice',
       unmarkKeySlice: 'Unmark key slice',
@@ -967,12 +1035,16 @@ export const uiMessages = {
       loadingMprView: 'Loading MPR view...',
       loadingStackView: 'Loading 2D view...',
       loadingVolumeView: 'Loading 3D view...',
+      imageLoadFailed: 'Image failed to load. Reopen this view to try again.',
       connectingVolumeStream: 'Connecting to the live 3D stream...',
       stackPlaceholder: 'Single viewport preview',
       volumePlaceholder: '3D view placeholder',
       viewportPreview: (label: string) => `${label} preview`,
       switchSlice: 'Switch slice',
       slice: 'Slice',
+      loadingSlice: (target, total, current) => `Loading ${target} / ${total}, showing ${current}`,
+      sliceLoadFailed: current => `Unable to load slice, showing slice ${current}. Try again.`,
+      sliceDownloadTimeout: current => `Slice download timed out, showing slice ${current}. Try again.`,
       playbackFps: '4D playback FPS',
       loading4dPlayback: 'Loading 4D playback',
       pause4dPlayback: 'Pause 4D playback',

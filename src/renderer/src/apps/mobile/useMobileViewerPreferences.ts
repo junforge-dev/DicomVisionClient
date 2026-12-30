@@ -1,4 +1,4 @@
-import { computed, reactive } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import type { MprViewportKey } from '../../types/viewer'
 
 export type MobileStackDefaultTool = 'scroll' | 'window' | 'pan'
@@ -121,15 +121,17 @@ function normalizePreferences(value: unknown): MobileViewerPreferences {
   }
 }
 
+const mobileStorageIssue = ref<'read' | 'write' | null>(null)
+
 function loadPreferences(): MobileViewerPreferences {
   const storage = readStorage()
-  if (!storage) {
-    return { ...DEFAULT_PREFERENCES }
-  }
-
   try {
-    return normalizePreferences(JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}'))
+    if (!storage) throw new Error('Storage unavailable')
+    const raw: unknown = JSON.parse(storage.getItem(STORAGE_KEY) ?? '{}')
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid settings')
+    return normalizePreferences(raw)
   } catch {
+    mobileStorageIssue.value = 'read'
     return { ...DEFAULT_PREFERENCES }
   }
 }
@@ -137,15 +139,14 @@ function loadPreferences(): MobileViewerPreferences {
 const state = reactive<MobileViewerPreferences>(loadPreferences())
 
 function persist(): void {
-  const storage = readStorage()
-  if (!storage) {
-    return
-  }
-
+  if (mobileStorageIssue.value === 'read') return
   try {
+    const storage = readStorage()
+    if (!storage) throw new Error('Storage unavailable')
     storage.setItem(STORAGE_KEY, JSON.stringify(normalizePreferences(state)))
+    mobileStorageIssue.value = null
   } catch {
-    // Keep the in-memory preference usable when localStorage is unavailable.
+    mobileStorageIssue.value = 'write'
   }
 }
 
@@ -273,6 +274,8 @@ export function useMobileViewerPreferences() {
   }
 
   return {
+    mobileStorageIssue: computed(() => mobileStorageIssue.value),
+    retryMobileSave: persist,
     defaultShowCornerInfo,
     defaultShowPseudocolorBar,
     defaultShowScaleBar,

@@ -7,9 +7,9 @@ import { expect, test, type Download, type Page } from '@playwright/test'
 import { mobileExportMenu, setup, surface } from './png-stack-fixture'
 
 type Frame = { interaction:string|null; at:number; view:string; revision:number; fast:boolean; token:string|null;
-  zoom:number; scale:{ label:string; lengthNorm:number } }
+  zoom:number; fitZoom:number; scale:{ label:string; lengthNorm:number } }
 type Gesture = { interactionId:string; viewId:string; actionType:string; x:number; y:number; canvasHeight:number }
-type ZoomTruth = { start:number; cssHeight:number; endY:number; expected:number; expectedMM:number; expectedRulerPx:number }
+type ZoomTruth = { start:number; fit:number; cssHeight:number; endY:number; expected:number; expectedMM:number; expectedRulerPx:number }
 const zoomText=async(p:Page)=>Number((await p.locator('.viewer-corner-line:visible').filter({hasText:/^Zoom:/}).innerText()).match(/[\d.]+/)?.[0])
 const labelMM=(s:string)=>Number.parseFloat(s)*(s.endsWith(' cm')?10:1)
 
@@ -106,7 +106,7 @@ for (const touchZoom of [false,true]) test('PNG exports only selected visible di
     if(typeof payload!=='string'||!/^4[25]/.test(payload)||!payload.includes('"image_update"'))return
     const [event,m]=JSON.parse(payload.slice(payload.indexOf('[')))
     if(event==='image_update') zoomFrames.push({interaction:m.interactionId,at:Date.now(),view:m.viewId,
-      revision:m.renderRevision,fast:m.fastPreview,token:m.exportFrameToken??null,zoom:m.transform?.zoom,scale:m.scaleBar})
+      revision:m.renderRevision,fast:m.fastPreview,token:m.exportFrameToken??null,zoom:m.transform?.zoom,fitZoom:m.transform?.fitZoom,scale:m.scaleBar})
     })
   })
   await setup(page,isMobile,info,{defaultName:true,landmarks:touchZoom})
@@ -134,13 +134,18 @@ for (const touchZoom of [false,true]) test('PNG exports only selected visible di
     if(await surface(page).evaluate(el=>el.tagName==='IMG')) {
       const startFrame=zoomFrames.filter(f=>!f.fast && f.token).at(-1)!
       expect(startFrame).toBeDefined()
-      expect(Math.abs(await zoomText(page)-startFrame.zoom)).toBeLessThanOrEqual(.0051)
+      // The wire scale and physical ruler use pixels per source pixel.
+      // The corner label uses a multiple of the fit for this 96 x 96 phantom.
+      const fit=Math.min(Math.round(box.width),Math.round(box.height))/96
+      expect(startFrame.fitZoom).toBeCloseTo(fit,9)
+      expect(startFrame.zoom).toBeCloseTo(fit,9)
+      expect(Math.abs(await zoomText(page)-startFrame.zoom/fit)).toBeLessThanOrEqual(.0051)
       expect(Math.abs(rulerBeforeZoom.marks[0].rect[2]-labelMM(rulerBeforeZoom.label.text)*startFrame.zoom)).toBeLessThanOrEqual(.51)
       // Absolute cumulative gesture contract, not an integration over move events.
       // The phantom has 1 mm square pixels; fit the largest conventional bar.
       const endY=40, expected=startFrame.zoom*Math.exp(-3.2*endY/box.height)
       const expectedMM=[100,50,20,10,5,2,1].find(mm=>mm*expected<=box.width-32)!
-      zoomTruth={start:startFrame.zoom,cssHeight:box.height,endY,expected,expectedMM,expectedRulerPx:expectedMM*expected}
+      zoomTruth={start:startFrame.zoom,fit,cssHeight:box.height,endY,expected,expectedMM,expectedRulerPx:expectedMM*expected}
     }
     const x=box.x+box.width*.45, y=box.y+box.height*.48
     const touch=await page.context().newCDPSession(page)
@@ -228,7 +233,8 @@ for (const touchZoom of [false,true]) test('PNG exports only selected visible di
       write()
       expect(final).toMatchObject({fast:false,revision:latest})
       expect(final!.zoom).toBeCloseTo(zoomTruth.expected,9)
-      expect(Math.abs(displayedZoom-zoomTruth.expected)).toBeLessThanOrEqual(.0051)
+      expect(final!.fitZoom).toBeCloseTo(zoomTruth.fit,9)
+      expect(Math.abs(displayedZoom-zoomTruth.expected/zoomTruth.fit)).toBeLessThanOrEqual(.0051)
       expect(labelMM(final!.scale.label)).toBe(zoomTruth.expectedMM)
       expect(final!.scale.lengthNorm*shown.size[0]).toBeCloseTo(zoomTruth.expectedRulerPx,6)
       expect(labelMM(shown.scale!.label.text)).toBe(zoomTruth.expectedMM)
@@ -276,4 +282,3 @@ for (const touchZoom of [false,true]) test('PNG exports only selected visible di
   const oracle=fileURLToPath(new URL('./support/png_guide_pixels.py',import.meta.url))
   execFileSync(python,['-B',oracle,info.outputDir],{encoding:'utf8'})
 })
-

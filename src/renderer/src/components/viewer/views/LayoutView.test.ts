@@ -1,7 +1,12 @@
 import { mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { resolveOperationTargets } from '../../../composables/workspace/views/viewerViewportTargets'
+import { acceptSlice, applyLocalSliceOperation, cancelStackStep, clearSliceViewports, getSliceViewport, releaseSliceViewport, rollbackRemoteStackNavigation } from '../../../rendering/slice/runtime'
+import { api } from '../../../services/api'
 import type { CornerInfo, ViewerLayoutSlot, ViewerTabItem } from '../../../types/viewer'
 import LayoutView from './LayoutView.vue'
+import { mockCanvasPaint, numericCanvasStage } from './numericPaintTestUtils'
 
 vi.mock('./ViewerCanvasStage.vue', () => ({
   default: {
@@ -80,11 +85,13 @@ function createLayoutTab(overrides: Partial<ViewerTabItem> = {}): ViewerTabItem 
   } as ViewerTabItem
 }
 
-function mountLayoutView(activeTab: ViewerTabItem) {
+function mountLayoutView(activeTab: ViewerTabItem, onViewportWheel?: (payload: { viewportKey: string; deltaY: number }) => void, renderNumeric = false) {
   return mount(LayoutView, {
+    global: renderNumeric ? { stubs: { ViewerCanvasStage: numericCanvasStage } } : undefined,
     props: {
       activeOperation: 'stack:window',
       activeTab,
+      onViewportWheel,
       activeViewportKey: 'slot-1-1',
       getAnnotations: () => [],
       getCursorClass: () => '',
@@ -95,6 +102,166 @@ function mountLayoutView(activeTab: ViewerTabItem) {
     }
   })
 }
+
+describe('LayoutView slice controls under slow transfers', () => {
+  const first = 'slot-1-1-view', second = 'slot-1-2-view'
+  let unmount: (() => void) | undefined
+  afterEach(() => {
+    unmount?.()
+    clearSliceViewports()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  function setup(sync = false, renderNumeric = false) {
+    vi.useFakeTimers()
+    const reject = new Map<string, () => void>()
+    const post = vi.spyOn(api, 'post').mockImplementation((_url, data) =>
+      new Promise((_, fail) => reject.set((data as { viewId: string }).viewId, () => fail(new Error('offline')))))
+    const tab = createLayoutTab({ layoutSyncScroll: sync })
+    tab.layoutSlots!.forEach((slot, i) => {
+      const viewId = slot.viewId!
+      slot.viewType = i ? 'PET' : 'Stack'
+      const current = i ? 0 : 1
+      slot.sliceLabel = `${current + 1} / 10`
+      slot.imageSrc = acceptSlice({
+        protocol: 'slice-v1', viewId, requestId: '', generation: 0, frameId: 'frame-' + i, dataVersion: 'v1', byteOrder: 'little',
+        geometry: { width: 1, height: 1, spacing: [1, 1], frameOfReferenceUid: null, pixelToPatient: null, patientToPixel: null },
+        layers: [{ key: 'image', dtype: 'float32', channels: 1, byteOffset: 0, byteLength: 4, unit: i ? 'source' : 'HU', monochrome1: false }],
+        metadata: { viewId, viewType: slot.viewType, seriesId: viewId, slice_info: { current, total: 10 } }
+      }, new Float32Array([current]).buffer)!.source
+    })
+    const scroll = ({ viewportKey, deltaY }: { viewportKey: string; deltaY: number }) => {
+      for (const target of resolveOperationTargets(tab, viewportKey, 'scroll')) {
+        applyLocalSliceOperation({ viewId: target.viewId, opType: 'scroll', delta: deltaY })
+      }
+    }
+    const wrapper = mountLayoutView(tab, scroll, renderNumeric)
+    unmount = () => wrapper.unmount()
+    const slider = (i = 1) => wrapper.findAll<HTMLInputElement>('.layout-view__slice-slider')[i]
+    const label = (i = 1) => wrapper.findAll('.layout-view__slice-label + span')[i].text()
+    const jump = async (layer: number) => {
+      const input = slider()
+      await input.trigger('pointerdown')
+      input.element.value = String(layer)
+      await input.trigger('input')
+      await input.trigger('pointerup')
+    }
+    return { tab, wrapper, post, reject, scroll, slider, label, jump }
+  }
+
+  it('preserves the PET layer between delivery and draw in a CT/PET layout', async () => {
+    const draw = mockCanvasPaint()
+    const { wrapper, tab, label } = setup(false, true)
+    await vi.advanceTimersByTimeAsync(50)
+    expect(new Set(draw.mock.calls.map(([frame]) => frame.header.viewId))).toEqual(new Set([first, second]))
+    const header = getSliceViewport(second)!.frame.header
+    const next = acceptSlice({
+      ...header, frameId: 'pet7', metadata: { ...header.metadata, slice_info: { current: 7, total: 10 } }
+    }, new Float32Array([7]).buffer)!
+    const layoutSlots = tab.layoutSlots!.map(slot => slot.viewId === second
+      ? { ...slot, imageSrc: next.source, sliceLabel: '8 / 10' } : slot)
+    await wrapper.setProps({ activeTab: { ...tab, layoutSlots } })
+    expect([label(0), label(1)]).toEqual(['2', '1'])
+    await vi.advanceTimersByTimeAsync(40)
+    expect([label(0), label(1)]).toEqual(['2', '8'])
+  })
+
+  it.each([false, true])('uses each requested layer for jumps and keeps numbers on visible frames (linked %s)', async linked => {
+    const { wrapper, scroll, jump, slider, label } = setup(linked)
+    scroll({ viewportKey: 'slot-1-2', deltaY: 3 })
+    await jump(8)
+    expect(wrapper.emitted('viewportWheel')).toEqual([[{ viewportKey: 'slot-1-2', deltaY: 4, exact: true }]])
+    expect([getSliceViewport(first)?.requestedIndex, getSliceViewport(second)?.requestedIndex]).toEqual([linked ? 8 : 1, 7])
+    expect([slider(0).element.value, slider().element.value]).toEqual([linked ? '9' : '2', '8'])
+    expect([label(0), label()]).toEqual(['2', '1'])
+    expect(slider().attributes('aria-valuetext')).toBe('正在定位 8 / 10，当前显示 1')
+  })
+
+  it('restores the thumb after failure and cancellation without a frame update', async () => {
+    const { reject, slider, jump, post } = setup()
+    await jump(8)
+    reject.get(second)!()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(slider().element.value).toBe('1')
+    expect(slider().attributes('aria-valuetext')).toBeUndefined()
+    await jump(9)
+    expect(getSliceViewport(second)?.requestedIndex).toBe(8)
+    const view = getSliceViewport(second)!
+    cancelStackStep(view, view.navigationGeneration!)
+    await nextTick()
+    expect(slider().element.value).toBe('1')
+    expect(post.mock.calls[1][2]?.signal?.aborted).toBe(true)
+  })
+
+  it('preserves a pending target through a tab refresh and drops it on a slot replacement', async () => {
+    const { tab, wrapper, slider, jump } = setup()
+    await jump(7)
+    await wrapper.setProps({ activeTab: { ...tab, layoutSlots: [...tab.layoutSlots!] } })
+    expect(slider().element.value).toBe('7')
+    await wrapper.setProps({ activeTab: createLayoutTab() })
+    expect(slider().element.value).toBe('1')
+    applyLocalSliceOperation({ viewId: second, opType: 'scroll', delta: 1 })
+    await nextTick()
+    expect(slider().element.value).toBe('1')
+  })
+
+  it('detaches a drag from a released slot before accepting a replacement in the same position', async () => {
+    const { wrapper, slider } = setup()
+    const oldSlider = slider()
+    await oldSlider.trigger('pointerdown')
+    oldSlider.element.value = '7'
+    await oldSlider.trigger('input')
+    releaseSliceViewport(second)
+    await nextTick()
+    expect(oldSlider.element.value).toBe('1')
+    const next = createLayoutTab()
+    next.layoutSlots![1].viewId = 'replacement'
+    next.layoutSlots![1].sliceLabel = '3 / 10'
+    await wrapper.setProps({ activeTab: next })
+    expect(slider().element).not.toBe(oldSlider.element)
+    expect(slider().element.value).toBe('3')
+  })
+
+  it('restores all linked thumbs on a cached reversal without another download', async () => {
+    const { jump, post, slider } = setup(true)
+    await jump(7)
+    await jump(1)
+    expect([slider(0).element.value, slider().element.value]).toEqual(['2', '1'])
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(post.mock.calls.every(call => call[2]?.signal?.aborted)).toBe(true)
+  })
+
+  it('reverts the rejected remote slot without changing the target in its neighbor', async () => {
+    const wrapper = mountLayoutView(createLayoutTab())
+    unmount = () => wrapper.unmount()
+    const thumbs = wrapper.findAll<HTMLInputElement>('.layout-view__slice-slider')
+    for (const thumb of thumbs) {
+      thumb.element.value = '5'
+      await thumb.trigger('input')
+      await thumb.trigger('pointerup')
+    }
+    rollbackRemoteStackNavigation('slot-1-1-view')
+    await nextTick()
+    expect(thumbs.map(thumb => thumb.element.value)).toEqual(['1', '5'])
+  })
+
+  it('leaves legacy image sliders relative', async () => {
+    const wrapper = mountLayoutView(createLayoutTab())
+    unmount = () => wrapper.unmount()
+    const slider = wrapper.get<HTMLInputElement>('.layout-view__slice-slider')
+    for (const value of ['5', '8']) {
+      slider.element.value = value
+      await slider.trigger('input')
+    }
+    expect(wrapper.emitted('viewportWheel')).toEqual([
+      [{ viewportKey: 'slot-1-1', deltaY: 4, exact: true }], [{ viewportKey: 'slot-1-1', deltaY: 3, exact: true }]
+    ])
+    expect(wrapper.get('.layout-view__slice-label + span').text()).toBe('8')
+    expect(slider.attributes('aria-valuetext')).toBeUndefined()
+  })
+})
 
 describe('LayoutView viewport display controls', () => {
   it('passes corner info and scale bar visibility to layout stages', () => {

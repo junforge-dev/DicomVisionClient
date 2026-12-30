@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
@@ -12,6 +13,7 @@ test('mobile curve requires three controls and finishes on the last double tap',
   const choose = page.waitForEvent('filechooser')
   await page.getByTestId('mobile-load-local').tap()
   await (await choose).setFiles(fixturePath('e2e-water-series'))
+  await confirmWebUpload(page)
   const canvas = page.locator('canvas.viewer-numeric-slice').first()
   await expect(canvas).toBeVisible()
   const close = page.locator('.mobile-shell__sheet-close')
@@ -45,6 +47,7 @@ for (const realSource of [false,true]) test('freeform cancellation and closure: 
       .split('\n').filter(s => s.endsWith('.dcm')).sort()[1]],{maxBuffer:2*1024*1024})
     : await readFile(files[0])
   await (await choose).setFiles(realSource ? {name:'phantom.dcm',mimeType:'application/dicom',buffer:source} : files)
+  await confirmWebUpload(page)
   await page.locator('.series-list-card > button').first().dblclick()
   const image = page.locator('canvas.viewer-numeric-slice:visible, img.viewer-image:visible').first()
   await expect(image).toBeVisible()
@@ -170,6 +173,7 @@ sys.stdout.buffer.write(build_gsps_dicom_bytes(ViewRecord(view_id="v",series_id=
     { name: 'second.dcm', mimeType: 'application/dicom', buffer: await readFile(second) },
     { name: 'path.dcm', mimeType: 'application/dicom', buffer: gsps },
   ])
+  await confirmWebUpload(page)
   await page.locator('.series-list-card > button').first().dblclick()
   const slider = page.getByRole('slider', { name: '切换切片' })
   const paths = page.locator('svg polyline[data-presentation-path]')
@@ -217,6 +221,7 @@ test('open CT curve length and both DICOM paths agree with VoxPlane', async ({ p
   const choose = page.waitForEvent('filechooser')
   await page.getByRole('button', { name: /^上传文件 / }).click()
   await (await choose).setFiles({ name: 'phantom.dcm', mimeType: 'application/dicom', buffer })
+  await confirmWebUpload(page)
   await page.locator('.series-list-card > button').first().dblclick()
   const canvas = page.locator('canvas.viewer-numeric-slice').first()
   await expect(canvas).toBeVisible()
@@ -297,6 +302,7 @@ print(f'{length:.1f} mm')
       { name: 'phantom.dcm', mimeType: 'application/dicom', buffer },
       { name: 'presentation.dcm', mimeType: 'application/dicom', buffer: await readFile(paths[1]) },
     ])
+    await confirmWebUpload(reopened)
     await reopened.locator('.series-list-card > button').first().dblclick()
     const path = reopened.locator('svg polyline[data-presentation-path]')
     await expect(path).toBeVisible()

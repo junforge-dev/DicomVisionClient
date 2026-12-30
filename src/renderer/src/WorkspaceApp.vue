@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import { VApp, VMain } from 'vuetify/components'
 import dicomFileIcon from './assets/dicom-action-icons/dicom-file.svg?raw'
@@ -8,11 +8,16 @@ import { useUiLocale } from './composables/ui/useUiLocale'
 import { useUiPreferences, type AppLocale } from './composables/ui/useUiPreferences'
 import { useViewerWorkspace } from './composables/workspace/core/useViewerWorkspace'
 import type { DicomDropInput } from './platform/runtime'
+import WebUploadReview from './components/workspace/WebUploadReview.vue'
 import { resolvePrimaryTwoDimensionalViewType } from './composables/workspace/views/seriesViewSupport'
 import { normalizeInlineSvg } from './utils/svg'
+import { webFilingLabel } from './platform/webFilingLabel'
 import { initializePwaInstall } from './platform/pwaInstall'
 import { usePointerDockResize } from './composables/ui/usePointerDockResize'
 import { createWorkspacePaneLoader } from './workspacePaneLoader'
+import { preparePaneAssets } from './preparePaneAssets'
+import { lazyViewerDialog } from './lazyViewerPane'
+import ViewerPaneStatus from './ViewerPaneStatus.vue'
 
 const SidebarBootFallback = defineComponent({
   name: 'SidebarBootFallback',
@@ -92,24 +97,21 @@ const ShellIcon = defineComponent({
   }
 })
 
-const SidebarPanel = defineAsyncComponent({
-  loader: () => import('./components/SidebarPanel.vue'),
-  loadingComponent: SidebarBootFallback,
-  delay: 0,
-  suspensible: false
-})
+const { component: SidebarPanel, state: sidebarState, load: loadSidebar } =
+  createWorkspacePaneLoader(() => import('./components/SidebarPanel.vue'), () => preparePaneAssets('SidebarPanel'))
+onMounted(loadSidebar)
 const { component: ViewerWorkspace, state: paneState, load: loadWorkspacePane } =
-  createWorkspacePaneLoader(() => import('./components/workspace/ViewerWorkspace.vue'))
+  createWorkspacePaneLoader(() => import('./components/workspace/ViewerWorkspace.vue'), () => preparePaneAssets('ViewerWorkspace'))
 onMounted(loadWorkspacePane)
-const ViewUnavailableDialog = defineAsyncComponent({
-  loader: () => import('./components/workspace/ViewUnavailableDialog.vue'),
-  delay: 0,
-  suspensible: false
-})
+const ViewUnavailableDialog = lazyViewerDialog('ViewUnavailableDialog',
+  () => import('./components/workspace/ViewUnavailableDialog.vue'), 'close')
 
-const DicomSegEditor = defineAsyncComponent(() => import('./components/workspace/segmentation/DicomSegEditor.vue'))
-const viewer = useViewerWorkspace()
+const DicomSegEditor = lazyViewerDialog('DicomSegEditor',
+  () => import('./components/workspace/segmentation/DicomSegEditor.vue'), 'close')
+const uploadReview = ref<InstanceType<typeof WebUploadReview> | null>(null)
+const viewer = useViewerWorkspace((...args) => uploadReview.value?.upload(...args) ?? Promise.resolve(null))
 const segSeriesId = ref<string | null>(null)
+watch(() => viewer.workspaceEpoch?.value, () => { segSeriesId.value = null }, { flush: 'sync' })
 const segInstanceCount = computed(() => viewer.seriesList.value.find(series => series.seriesId === segSeriesId.value)?.instanceCount ?? 1)
 const { locale } = useUiLocale()
 const {
@@ -128,8 +130,19 @@ const SIDEBAR_COLLAPSED_WIDTH = 64
 
 const isZh = computed(() => locale.value === 'zh-CN')
 const isWebPlatform = computed(() => viewer.viewerPlatform === 'web')
+const workspaceMessage = computed(() => {
+  if (viewer.message.value || isWebPlatform.value || viewer.connectionState.value !== 'starting') return viewer.message.value
+  if (viewer.isLoadingFolder.value) {
+    return isZh.value ? '影像服务启动后将继续打开已选文件。' : 'Your selection will open when the imaging service is ready.'
+  }
+  return isZh.value
+    ? '正在启动影像服务。首次启动可能需要一些时间，你可以先选择文件。'
+    : 'Starting the imaging service. The first launch can take a little longer. You can select files now.'
+})
+const siteLabel = webFilingLabel()
 const shouldShowIcpFooter = computed(
   () =>
+    Boolean(siteLabel) &&
     isWebPlatform.value &&
     !viewer.hasSelectedSeries.value &&
     viewer.seriesList.value.length === 0 &&
@@ -228,6 +241,9 @@ const dicomDropPreviewTitle = computed(() => {
   return isZh.value ? '松开以加载 DICOM 或压缩包' : 'Drop DICOM file or archive to load series'
 })
 const dicomDropPreviewHint = computed(() => {
+  if (viewer.viewerPlatform === 'web') {
+    return isZh.value ? '上传前将显示文件数量和接收服务器，供你确认。' : 'Review the file count and destination server before uploading.'
+  }
   if (dicomDropPreviewKind.value === 'folder') {
     return isZh.value ? '将扫描文件夹内容并识别可用 DICOM 序列。' : 'Folder contents will be scanned for DICOM series.'
   }
@@ -336,14 +352,19 @@ function handleOpenDicomPaths(paths: string[]): void {
     return
   }
 
-  pendingOpen = pendingOpen.then(() => viewer.loadDicomPaths(paths)).catch(() => {
+  const owner = viewer.workspaceEpoch?.value
+  pendingOpen = pendingOpen.then(() => {
+    if (owner === viewer.workspaceEpoch?.value) return viewer.loadDicomPaths(paths)
+  }).catch(() => {
+    if (owner !== viewer.workspaceEpoch?.value) return
     viewer.showStatusToast(isZh.value ? '打开 DICOM 文件失败。' : 'Failed to open DICOM files.', 'error')
   })
 }
 
 async function showStartupStatusToast(): Promise<void> {
+  const owner = viewer.workspaceEpoch?.value
   const payload = await window.viewerApi?.getStartupStatusToast?.()
-  showStatusToastFromPayload(payload)
+  if (owner === viewer.workspaceEpoch?.value) showStatusToastFromPayload(payload)
 }
 
 async function handleOpenStatusToastLocation(): Promise<void> {
@@ -352,6 +373,7 @@ async function handleOpenStatusToastLocation(): Promise<void> {
     return
   }
   const { openExportLocation } = await import('./platform/exporting')
+  if (toast !== viewer.statusToast.value) return
   const opened = await openExportLocation({
     directoryPath: toast.directoryPath ?? null,
     filePath: toast.filePath ?? null
@@ -540,7 +562,11 @@ const handleDicomFileDrop = (event: DragEvent): void => {
         :data-sidebar-resizing="isSidebarResizing ? 'true' : 'false'"
         :style="appMainLayoutStyle"
       >
-        <SidebarPanel
+        <ViewerPaneStatus v-if="sidebarState === 'failed' || sidebarState === 'exhausted'"
+          :state="sidebarState" :viewport="false" @retry="loadSidebar" />
+        <SidebarBootFallback v-else-if="!SidebarPanel" />
+        <component v-else :is="SidebarPanel"
+          :workspace-epoch="viewer.workspaceEpoch?.value"
           ref="sidebarPanelRef"
           :has-mac-window-controls="isMacDesktop"
           :viewer-folder-source-mode="viewer.viewerFolderSourceMode"
@@ -558,7 +584,7 @@ const handleDicomFileDrop = (event: DragEvent): void => {
           @open-pet-ct-fusion="viewer.openPetCtFusion"
           @open-seg="segSeriesId=$event"
           @open-series-view="viewer.openSeriesView"
-          @pacs-series-loaded="viewer.applyLoadedDicomSeries($event, { selectLoadedSeries: true, openFirstSeriesView: true })"
+          @pacs-series-loaded="viewer.applyLoadedDicomSeries($event, { requestedSeriesId: $event.seriesId, selectLoadedSeries: true, openFirstSeriesView: true })"
           @remove-series="viewer.removeSeries"
           @select-series="viewer.selectSeries"
           @toggle-sidebar="toggleSidebar"
@@ -582,16 +608,17 @@ const handleDicomFileDrop = (event: DragEvent): void => {
             : 'Retry limit reached. Keep this window open and check that the application files are available.' }}</p>
         </section>
         <WorkspaceBootFallback v-else-if="!ViewerWorkspace" />
-        <component v-else :is="ViewerWorkspace"
+        <component v-else :is="ViewerWorkspace" :key="viewer.workspaceEpoch?.value"
           :active-operation="viewer.activeOperation.value"
           :active-tab="viewer.activeTab.value"
           :active-tab-key="viewer.activeTabKey.value"
           :has-selected-series="viewer.hasSelectedSeries.value"
           :is-view-loading="viewer.isViewLoading.value"
-          :message="viewer.message.value"
+          :message="workspaceMessage"
           :selected-series-id="viewer.selectedSeriesId.value"
           :show-window-controls="hasCustomDesktopWindowControls"
           :viewer-platform="viewer.viewerPlatform"
+          :series-list="viewer.seriesList.value"
           :viewer-tabs="viewer.viewerTabs.value"
           @activate-tab="viewer.activateTab"
           @close-tab="viewer.closeTab"
@@ -638,8 +665,9 @@ const handleDicomFileDrop = (event: DragEvent): void => {
           @window-control="handleWindowControl"
         />
       </div>
+      <WebUploadReview v-if="viewer.viewerPlatform === 'web'" :key="viewer.workspaceEpoch?.value" ref="uploadReview" :is-zh="isZh" :series-list="viewer.seriesList.value" />
       <footer v-if="shouldShowIcpFooter" class="app-icp-footer">
-        <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">皖ICP备2026017376号</a>
+        <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">{{ siteLabel }}</a>
       </footer>
       <div v-if="isDicomFileDropActive" class="dicom-file-drop-overlay" aria-live="polite">
         <div class="dicom-file-drop-overlay__panel">
@@ -680,7 +708,7 @@ const handleDicomFileDrop = (event: DragEvent): void => {
         </div>
       </div>
       <div
-        v-if="viewer.statusToast.value"
+        v-if="viewer.statusToast.value && !uploadReview?.isOpen"
         class="app-status-toast"
         :data-busy="viewer.statusToast.value.busy ? 'true' : undefined"
         :data-tone="viewer.statusToast.value.tone"
@@ -721,6 +749,8 @@ const handleDicomFileDrop = (event: DragEvent): void => {
       </div>
       <DicomSegEditor v-if="segSeriesId" :key="segSeriesId" :series-id="segSeriesId" :instance-count="segInstanceCount" @close="segSeriesId=null" />
       <ViewUnavailableDialog
+        v-if="viewer.viewUnavailableNotice.value"
+        :web="isWebPlatform"
         :notice="viewer.viewUnavailableNotice.value"
         @close="viewer.dismissViewUnavailableNotice"
       />

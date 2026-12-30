@@ -69,7 +69,8 @@ export function readRampDocument(text:string):RampDocument {
 }
 
 export function matchesRampSource(page:RampPage,source:RampSourceResponse) {
-  return source.fingerprint===page.fingerprint && source.sourceSlice.index===page.index && page.entries.every(r=>
+  return !!source.fingerprint && (source.fingerprint===page.fingerprint || source.legacyFingerprint===page.fingerprint)
+    && source.sourceSlice.index===page.index && page.entries.every(r=>
     r.spacingMm===source.spacingXyMm[r.direction==='x'?0:1] && r.corners.every(([x,y])=>
       x>=-.5 && x<=source.width-.5 && y>=-.5 && y<=source.height-.5))
 }

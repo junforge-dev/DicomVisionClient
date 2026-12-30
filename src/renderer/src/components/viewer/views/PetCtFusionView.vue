@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComponentPublicInstance } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComponentPublicInstance } from 'vue'
+import { FUSION_READING } from '../../../composables/workspace/views/fusionReading'
 import AppIcon from '../../AppIcon.vue'
 import ViewerCanvasStage from './ViewerCanvasStage.vue'
 import { useUiLocale } from '../../../composables/ui/useUiLocale'
@@ -108,6 +109,7 @@ interface ManualRegistrationDragState {
   unwrappedRotationDeltaRad: number
   rotationDeltaDegrees: number
   rotationActive: boolean
+  rotationRebased: boolean
   subOpType: 'translate' | 'rotate'
   lastMoveSnapshot: ManualRegistrationDragSnapshot | null
 }
@@ -235,7 +237,15 @@ const panes = computed<FusionPaneView[]>(() =>
   }))
 )
 
-const manualRegistrationEnabled = computed(() => props.activeTab.fusionManualRegistration === true)
+const fusionReadings = inject(FUSION_READING, null)
+watch(expandedFusionPaneKey, (key, _old, onCleanup) => {
+  if (!key || !fusionReadings) return
+  const tab = props.activeTab
+  fusionReadings.expand(tab, key)
+  onCleanup(() => fusionReadings.expand(tab, null))
+}, { flush: 'sync' })
+const manualRegistrationEnabled = computed(() => props.activeTab.fusionManualRegistration === true &&
+  !fusionReadings?.recovering(props.activeTab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY]))
 const frameOfReferenceWarningVisible = computed(() =>
   props.activeTab.fusionInfo?.frameOfReferenceMatched === false &&
   props.activeTab.fusionInfo.registration.saved !== true &&
@@ -400,7 +410,12 @@ function updateManualRegistrationRotationDelta(event: PointerEvent, state: Manua
     return
   }
   if (state.startRotationAngleRad == null) {
+    const point = getManualRegistrationPoint(event)
+    state.startCanvasX = point.canvasX
+    state.startCanvasY = point.canvasY
     state.startRotationAngleRad = currentAngle
+  } else if (state.lastRotationAngleRad == null) {
+    state.rotationRebased = true
   }
   if (state.lastRotationAngleRad == null) {
     state.lastRotationAngleRad = currentAngle
@@ -469,6 +484,17 @@ function createManualRegistrationDragSnapshot(
   deltaOverride?: { deltaX: number; deltaY: number }
 ): ManualRegistrationDragSnapshot {
   const currentPoint = getManualRegistrationPoint(event)
+  if (state.rotationRebased) {
+    // After crossing the pivot the first valid sample establishes a new
+    // direction. The numeric path uses a patient vector from the original
+    // anchor, so it must describe the same accumulated turn as the bitmap.
+    const x = state.startCanvasX - state.pivotCanvasX
+    const y = state.startCanvasY - state.pivotCanvasY
+    const c = Math.cos(state.unwrappedRotationDeltaRad)
+    const s = Math.sin(state.unwrappedRotationDeltaRad)
+    currentPoint.canvasX = state.pivotCanvasX + c * x - s * y
+    currentPoint.canvasY = state.pivotCanvasY + s * x + c * y
+  }
   return {
     deltaX: deltaOverride?.deltaX ?? currentPoint.canvasX - state.startCanvasX,
     deltaY: deltaOverride?.deltaY ?? currentPoint.canvasY - state.startCanvasY,
@@ -499,16 +525,17 @@ function setManualRegistrationPreviewPoseFromSnapshot(state: ManualRegistrationD
   }
 }
 
-function createManualRegistrationRightClickTapSnapshot(
+function createStationaryRegistrationSnapshot(
   state: ManualRegistrationDragState,
   event: PointerEvent
 ): ManualRegistrationDragSnapshot {
-  const currentPoint = getManualRegistrationPoint(event)
+  // A cancelled pointer can report (0, 0), unrelated to its last sample.
+  const currentPoint = event.type === 'pointercancel' ? null : getManualRegistrationPoint(event)
   return {
     deltaX: 0,
     deltaY: 0,
-    currentCanvasX: currentPoint.canvasX,
-    currentCanvasY: currentPoint.canvasY,
+    currentCanvasX: currentPoint?.canvasX ?? state.startCanvasX,
+    currentCanvasY: currentPoint?.canvasY ?? state.startCanvasY,
     rotationDeltaDegrees: 0
   }
 }
@@ -591,10 +618,11 @@ function handlePointerDown(event: PointerEvent, viewportKey: string): void {
       unwrappedRotationDeltaRad: 0,
       rotationDeltaDegrees: 0,
       rotationActive: false,
+      rotationRebased: false,
       subOpType: event.button === 2 ? 'rotate' : 'translate',
       lastMoveSnapshot: null
     }
-    emitManualRegistrationDrag('start', event)
+    if (event.button === 0 || startRotationAngleRad != null) emitManualRegistrationDrag('start', event)
     return
   }
 
@@ -743,9 +771,10 @@ function getPaneImageRect(pane: HTMLElement): DOMRect {
     viewportRectCandidate.width > 0 && viewportRectCandidate.height > 0
       ? viewportRectCandidate
       : image?.getBoundingClientRect() ?? pane.getBoundingClientRect()
-  if (!image || !viewportRect.width || !viewportRect.height) {
+  if (!viewportRect.width || !viewportRect.height) {
     return pane.getBoundingClientRect()
   }
+  if (!image) return viewportRect
   const naturalWidth = image.naturalWidth || viewportRect.width
   const naturalHeight = image.naturalHeight || viewportRect.height
   const imageRect = getContainedImageRectFromBox(viewportRect, naturalWidth, naturalHeight)
@@ -871,8 +900,9 @@ function getCalibrationMarkerStyle(paneKey: FusionPaneKey): Record<string, strin
     }
   }
 
-  const left = imageRect.left - paneRect.left + markerPosition.x * imageRect.width
-  const top = imageRect.top - paneRect.top + markerPosition.y * imageRect.height
+  // The positioned marker uses the padding box as its CSS origin.
+  const left = imageRect.left - paneRect.left - pane.clientLeft + markerPosition.x * imageRect.width
+  const top = imageRect.top - paneRect.top - pane.clientTop + markerPosition.y * imageRect.height
   return {
     left: `${left}px`,
     top: `${top}px`
@@ -955,10 +985,15 @@ function handlePaneImageLoaded(viewportKey: string): void {
 function handlePointerMove(event: PointerEvent): void {
   const state = manualDragState.value
   if (state) {
+    if (state.pointerId !== event.pointerId) return
     event.preventDefault()
     if (state.subOpType === 'rotate') {
+      const needsAnchor = state.startRotationAngleRad == null
+      const paused = state.lastRotationAngleRad == null
       updateManualRegistrationRotationDelta(event, state)
-      if (!state.rotationActive) {
+      if (!state.rotationActive || state.lastRotationAngleRad == null) return
+      if (paused) {
+        if (needsAnchor) emitManualRegistrationDrag('start', event)
         return
       }
     }
@@ -976,16 +1011,20 @@ function finishManualDrag(event: PointerEvent): boolean {
   if (pendingManualRegistrationMoveEvent) {
     flushPendingManualRegistrationMoveNow()
   }
-  if (state.subOpType === 'rotate' && !state.lastMoveSnapshot) {
+  const started = state.subOpType !== 'rotate' || state.startRotationAngleRad != null
+  const cancelled = event.type === 'pointercancel'
+  if (started && !cancelled && state.subOpType === 'rotate' && !state.lastMoveSnapshot) {
     updateManualRegistrationRotationDelta(event, state)
   }
-  const isRightClickTap = isManualRegistrationRightClickTap(state, event)
-  const shouldExitRegistration = consumeManualRegistrationRightDoubleClick(state, event)
-  const finalSnapshot = isRightClickTap
-    ? createManualRegistrationRightClickTapSnapshot(state, event)
-    : state.lastMoveSnapshot ?? createManualRegistrationDragSnapshot(state, event)
+  const shouldExitRegistration = !cancelled && consumeManualRegistrationRightDoubleClick(state, event)
+  if (cancelled) lastManualRightClick = null
   cancelPendingManualRegistrationMove()
-  emitManualRegistrationDrag('end', event, finalSnapshot)
+  if (started) {
+    const finalSnapshot = isManualRegistrationRightClickTap(state, event) || (cancelled && !state.lastMoveSnapshot)
+      ? createStationaryRegistrationSnapshot(state, event)
+      : state.lastMoveSnapshot ?? createManualRegistrationDragSnapshot(state, event)
+    emitManualRegistrationDrag('end', event, finalSnapshot)
+  }
   const target = event.currentTarget
   if (target instanceof HTMLElement && target.hasPointerCapture(event.pointerId)) {
     target.releasePointerCapture(event.pointerId)

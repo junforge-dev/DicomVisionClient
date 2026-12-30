@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
+import AppIcon from '../../AppIcon.vue'
+import ViewportVoiOverlay from '../overlays/ViewportVoiOverlay.vue'
 import ViewerCanvasStage from './ViewerCanvasStage.vue'
+import MprVolumeLocator from '../overlays/MprVolumeLocator.vue'
 import CprWorkspace from './CprWorkspace.vue'
+import { mprSegmentationSource } from '../../../composables/measurements/mprSegmentationThreshold'
 import { confirmedCprPlanes } from '../../../rendering/slice/cpr'
 import { getSliceViewport } from '../../../rendering/slice/runtime'
 import type { WorkspaceDraft } from '../../../rendering/slice/cprCollection'
@@ -38,6 +42,7 @@ type MprDisplayViewportKey = MprViewportKey | 'volume'
 const props = withDefaults(
   defineProps<{
     activeTab: ViewerTabItem
+    cprButtonHost?: HTMLElement | null
     organMasksEnabled?: boolean
     activeOperation: string
     activeViewportKey: string
@@ -164,7 +169,7 @@ const normalizedLayoutKey = computed<MprLayoutKey>(() => {
 
 const activeLayoutConfig = computed(() => MPR_LAYOUT_CONFIGS[normalizedLayoutKey.value])
 const viewportItems = computed(() => activeLayoutConfig.value.items)
-const isPetSegmentationContext = computed(() => props.activeTab.petInfo != null)
+const isPetSegmentationContext = computed(() => mprSegmentationSource(props.activeTab) === 'PT')
 
 const maximizedViewportKey = ref<MprDisplayViewportKey | null>(null)
 const cprOpen = ref(false)
@@ -441,6 +446,7 @@ function normalizeOperation(operation: string): string {
 }
 
 function isSegmentationEditOperation(): boolean {
+  if (props.activeTab.pendingMprPetUnit) return false
   const operation = normalizeOperation(props.activeOperation)
   return operation === 'segmentation:threshold' || operation === 'segmentation:voi'
 }
@@ -539,14 +545,23 @@ watch(
 
 <template>
   <div class="relative flex h-full min-h-0 w-full flex-col">
-  <div v-if="cprPlanes.length && !cprOpen" class="flex justify-end">
-    <button type="button" class="px-2 text-xs" aria-label="CPR" :title="isZh?'曲面重建':'Curved planar reformation'" @click="cprOpen=true">CPR</button>
-  </div>
+  <Teleport v-if="cprButtonHost && cprPlanes.length && !cprOpen" :to="cprButtonHost">
+    <button
+      type="button"
+      class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-pill-bg)]"
+      aria-label="CPR"
+      :title="isZh ? '曲面重建' : 'Curved planar reformation'"
+      @click="cprOpen = true"
+    >
+      <AppIcon name="measure-curve" :size="16" />CPR
+    </button>
+  </Teleport>
   <div
     class="grid min-h-0 w-full flex-1 gap-2"
     :class="isViewportMaximized ? 'grid-cols-1 grid-rows-1' : activeLayoutConfig.containerClass"
   >
     <ViewerCanvasStage
+      :voi-overlay="ViewportVoiOverlay"
       v-for="item in visibleViewportItems"
       :key="item.key"
       :viewport-key="item.key"
@@ -557,6 +572,7 @@ watch(
       :draft-annotation="getItemDraftAnnotation(item)"
       :render-surface-active="isViewportActive(item.key)"
       :image-src="getItemImage(item)"
+      :mpr-projection="asMprViewportKey(item) ? activeTab.viewportProjections?.[asMprViewportKey(item)!] : null"
       :organ-masks-enabled="organMasksEnabled"
       :organ-view-id="asMprViewportKey(item) ? activeTab.viewportViewIds?.[asMprViewportKey(item)!] : null"
       :organ-series-id="activeTab.viewType === '4D' ? activeTab.fourDPhaseItems?.[activeTab.fourDPhaseIndex ?? 0]?.seriesId : activeTab.seriesId"
@@ -593,11 +609,15 @@ watch(
       :scale-bar="getItemScaleBar(item)"
       :pseudocolor-preset="getItemPseudocolorPreset(item)"
       :pseudocolor-window-info="getItemPseudocolorWindowInfo(item)"
-      :pseudocolor-value-decimal-places="props.activeTab.petInfo ? 2 : null"
+      :pseudocolor-value-decimal-places="isPetSegmentationContext ? 2 : null"
       :show-corner-info="props.activeTab.showCornerInfo !== false"
       :show-crosshair="props.activeTab.showCrosshair !== false"
       :show-scale-bar="item.kind !== 'volume' && props.activeTab.showScaleBar !== false"
       :show-pseudocolor-bar="props.activeTab.showPseudocolorBar !== false"
+      :volume-preset="item.kind === 'volume' ? props.activeTab.volumeRenderConfig?.preset : null"
+      :surface-preset="item.kind === 'volume' ? props.activeTab.surfaceRenderConfig?.preset : null"
+      :volume-blend-mode="item.kind === 'volume' ? props.activeTab.volumeRenderConfig?.blendMode : null"
+      :render3d-mode="item.kind === 'volume' ? props.activeTab.render3dMode : null"
       :show-volume-orientation-cube="item.kind === 'volume' && props.activeTab.showVolumeOrientationCube !== false"
       :viewport-transform="getItemTransform(item)"
       :orientation="getItemOrientation(item)"
@@ -624,7 +644,12 @@ watch(
       @update-annotation-color="emit('updateAnnotationColor', $event)"
       @update-annotation-size="emit('updateAnnotationSize', $event)"
       @update-annotation-text="emit('updateAnnotationText', $event)"
-    />
+    >
+      <template #volume-locator="{ source }">
+        <MprVolumeLocator v-if="item.kind === 'volume' && activeTab.viewType === 'MPR' && activeTab.viewId"
+          :key="activeTab.viewId" :tab="activeTab" :config="mprSegmentationConfig" :zh="isZh" :source="source" />
+      </template>
+    </ViewerCanvasStage>
   </div>
   <CprWorkspace v-if="cprOpen" :key="activeTab.key" :planes="cprPlanes" :zh="isZh" :draft="cprDraft" @close="closeCpr"/>
   </div>

@@ -8,22 +8,8 @@ LOG_DIR="${DEPLOY_LOG_DIR:-/var/log/dicomvision}"
 LOCK_FILE="${DEPLOY_LOCK_FILE:-/var/lock/dicomvision-deploy.lock}"
 
 mkdir -p "$LOG_DIR"
-
-log_file="$LOG_DIR/deploy-$(date +%Y%m%d%H%M%S).log"
-runner_script="$APP_DIR/.dicomvision-deploy-runner.sh"
-
-cat > "$runner_script" <<'SCRIPT'
-#!/usr/bin/env bash
-set -euo pipefail
-
-exec 9>"${DEPLOY_LOCK_FILE:-/var/lock/dicomvision-deploy.lock}"
-echo "Waiting for DicomVision deployment lock..."
-flock 9
-
-bash "$APP_DIR/DicomVisionClient/deploy/deploy.sh"
-SCRIPT
-
-chmod +x "$runner_script"
+log_file="$LOG_DIR/deploy-$(date +%Y%m%d%H%M%S)-$$.log"
+(umask 077; set -C; : > "$log_file")
 
 nohup env \
   APP_DIR="$APP_DIR" \
@@ -31,7 +17,13 @@ nohup env \
   WEB_PORT="$WEB_PORT" \
   SKIP_GIT_SYNC="${SKIP_GIT_SYNC:-0}" \
   DEPLOY_LOCK_FILE="$LOCK_FILE" \
-  bash "$runner_script" > "$log_file" 2>&1 < /dev/null &
+  bash -c '
+    set -euo pipefail
+    exec 9>>"$DEPLOY_LOCK_FILE"
+    echo "Waiting for DicomVision deployment lock..."
+    flock 9
+    exec bash "$APP_DIR/DicomVisionClient/deploy/deploy.sh"
+  ' >> "$log_file" 2>&1 < /dev/null &
 
 echo "Started DicomVision deployment."
 echo "PID: $!"

@@ -132,6 +132,7 @@ function createPointerHarness(
     imageNaturalWidth?: number
     viewportKey?: string
     measurements?: MeasurementOverlay[]
+    waitForServer?: boolean
   } = {}
 ) {
   const viewport = installViewport(overrides.viewportKey, {
@@ -154,6 +155,7 @@ function createPointerHarness(
   ]
 
   const createdMeasurements: Array<{
+    onUnconfirmed?: () => void
     measurementId?: string
     points: MeasurementDraftPoint[]
     toolType: MeasurementToolType
@@ -176,7 +178,7 @@ function createPointerHarness(
     emitMeasurementDraft,
     emitMeasurementCreate: (payload) => {
       createdMeasurements.push(payload)
-      committedMeasurements = upsertMeasurement(committedMeasurements, payload)
+      if (!overrides.waitForServer) committedMeasurements = upsertMeasurement(committedMeasurements, payload)
     },
     emitMeasurementDelete: vi.fn(),
     emitMtfCommit,
@@ -221,6 +223,48 @@ afterEach(() => {
 })
 
 describe('useViewerWorkspacePointer', () => {
+  it('accepts the tapped angle vertex without any intervening pointer move', () => {
+    const { pointer, viewport, createdMeasurements } = createPointerHarness({
+      activeOperation: 'stack:measure:angle', measurements: []
+    })
+    const tap = (x: number, y: number, pointerId: number) => {
+      const event = (buttons: number) => Object.assign(createPointerEvent(viewport, { x, y }, { pointerId, buttons }), { pointerType: 'touch' })
+      pointer.handleViewportPointerDown(event(1), 'single')
+      pointer.handleViewportPointerUp(event(0))
+    }
+    try {
+      tap(.25, .25, 1)
+      tap(.75, .25, 2)
+      expect(createdMeasurements).toHaveLength(0)
+      const firstLeg = pointer.draftMeasurements.value.single?.points
+      expect(firstLeg).toHaveLength(3)
+      expect(firstLeg![1]).toEqual(firstLeg![2])
+      tap(.75, .75, 3)
+      expect(createdMeasurements).toHaveLength(1)
+      const [a, b, c] = createdMeasurements[0].points
+      expect(createdMeasurements[0].toolType).toBe('angle')
+      expect(b.x - a.x).toBeCloseTo(.5)
+      expect(b.y).toBe(a.y)
+      expect(c.y - b.y).toBeCloseTo(.5)
+      expect(c.x).toBe(b.x)
+    } finally { pointer.cleanupPointerInteractions() }
+  })
+
+  it('rejects a repeated angle origin even after hovering a valid vertex', () => {
+    const { pointer, viewport, createdMeasurements } = createPointerHarness({
+      activeOperation: 'stack:measure:angle', measurements: []
+    })
+    const origin = { x: .3, y: .4 }
+    try {
+      pointer.handleViewportPointerDown(createPointerEvent(viewport, origin), 'single')
+      pointer.handleViewportPointerUp(createPointerEvent(viewport, origin, { buttons: 0 }))
+      pointer.handleViewportPointerMove(createPointerEvent(viewport, { x: .7, y: .4 }, { buttons: 0 }))
+      pointer.handleViewportPointerDown(createPointerEvent(viewport, origin), 'single')
+      expect(pointer.draftMeasurements.value.single).toBeNull()
+      expect(createdMeasurements).toHaveLength(0)
+    } finally { pointer.cleanupPointerInteractions() }
+  })
+
   it.each(['mpr-ax','fusion-pet-ax'] as const)('replays precision for a stationary %s draft only until it is cancelled', key => {
     const id = 'numeric-pane', image = 'slice:' + id + ':frame'
     const tab = (key === 'mpr-ax' ? { viewType: 'MPR', viewportViewIds: { [key]: id }, viewportImages: { [key]: image } }
@@ -251,6 +295,75 @@ describe('useViewerWorkspacePointer', () => {
       expect(receive).not.toHaveBeenCalled()
     } finally { offLocalMeasurementDraft(receive); pointer.cleanupPointerInteractions(); clearSliceViewports(); pref.value = previous }
   })
+  it('drops only the copied contour whose remote save was refused', () => {
+    const h = createPointerHarness({ waitForServer: true })
+    try {
+      h.copySelectedFreeform()
+      const first = h.createdMeasurements.at(-1)!
+      expect(h.pointer.copySelectedMeasurement('single')).toBe(true)
+      const next = h.createdMeasurements.at(-1)!
+      expect(next.measurementId).not.toBe(first.measurementId)
+      first.onUnconfirmed?.()
+      expect(h.pointer.draftMeasurements.value.single?.measurementId).toBe(next.measurementId)
+      next.onUnconfirmed?.()
+      expect(h.pointer.draftMeasurements.value.single).toBeNull()
+    } finally { h.pointer.cleanupPointerInteractions() }
+  })
+
+  it('ignores a late rejection of an earlier edit to the same contour', () => {
+    const key = 'mpr-cor'
+    const h = createPointerHarness({ viewportKey:key, waitForServer:true, activeOperation:'stack:measure:line',
+      activeTab:{viewType:'MPR', viewportImages:{ [key]:'blob:remote' }} as ViewerTabItem,
+      measurements:[{measurementId:'line', toolType:'line', points:[{x:.25,y:.5},{x:.75,y:.5}], labelLines:['10 mm']}] })
+    const event = (x:number) => createPointerEvent(h.viewport,{x,y:.5})
+    try {
+      h.pointer.handleViewportPointerDown(event(.5),key)
+      h.pointer.handleViewportPointerUp(event(.5))
+      for (const [start,end] of [[.75,.8],[.8,.9]]) {
+        h.pointer.handleViewportPointerDown(event(start),key)
+        h.pointer.handleViewportPointerMove(event(end))
+        h.pointer.handleViewportPointerUp(event(end))
+      }
+      expect(h.createdMeasurements.map(m => m.measurementId)).toEqual(['line','line'])
+      h.createdMeasurements[0].onUnconfirmed?.()
+      expect(h.pointer.draftMeasurements.value[key]?.points[1].x).toBeCloseTo(.9)
+      h.createdMeasurements[1].onUnconfirmed?.()
+      expect(h.pointer.draftMeasurements.value[key]).toBeNull()
+    } finally { h.pointer.cleanupPointerInteractions() }
+  })
+
+  it.each(['single', 'mpr-cor'])('refreshes the selected %s measurement from the final remote contour', async key => {
+    const rows = reactive<MeasurementOverlay[]>([{ measurementId: 'line', toolType: 'line',
+      points: [{ x: .25, y: .5 }, { x: .75, y: .5 }], labelLines: ['10 mm'] }])
+    const { pointer, viewport } = createPointerHarness({
+      viewportKey: key, activeOperation: 'stack:measure:line', measurements: rows, waitForServer: true,
+      activeTab: (key === 'single' ? { viewType: 'Stack', imageSrc: 'blob:image' }
+        : { viewType: 'MPR', viewportImages: { [key]: 'blob:image' } }) as ViewerTabItem
+    })
+    const event = (x: number) => createPointerEvent(viewport, { x, y: .5 })
+    try {
+      pointer.handleViewportPointerDown(event(.5), key)
+      pointer.handleViewportPointerUp(event(.5))
+      pointer.handleViewportPointerDown(event(.75), key)
+      pointer.handleViewportPointerMove(event(.8))
+      pointer.updateDraftMeasurementLabelLines(key, ['10.5 mm'], 'line')
+      expect(pointer.draftMeasurements.value[key]?.labelLines).toEqual(['10.5 mm'])
+      pointer.handleViewportPointerUp(event(.8))
+      await nextTick()
+      expect(pointer.getDraftMeasurementMode(key)).toBe('selected')
+      const draft = pointer.draftMeasurements.value[key]!
+      expect(draft.points[1].x).toBeCloseTo(.8)
+      rows[0] = { ...rows[0], points: draft.points.map(pt => ({ ...pt, x: pt.x + 1e-12 })), labelLines: ['11 mm'] }
+      await nextTick()
+      expect(pointer.draftMeasurements.value[key]?.labelLines).toEqual(['11 mm'])
+      pointer.updateDraftMeasurementLabelLines(key, ['late preview'], 'line')
+      expect(pointer.draftMeasurements.value[key]?.labelLines).toEqual(['11 mm'])
+      rows[0] = { ...rows[0], points: [{ x: .25, y: .5 }, { x: .75, y: .5 }], labelLines: ['10 mm'] }
+      await nextTick()
+      expect(pointer.draftMeasurements.value[key]?.labelLines).toEqual(['11 mm'])
+    } finally { pointer.cleanupPointerInteractions() }
+  })
+
   it('follows the numeric presentation while selected, but uses live metrics during a handle edit', async () => {
     const key = 'mpr-ax'
     const rows = reactive<MeasurementOverlay[]>([{ measurementId: 'line', toolType: 'line',
@@ -974,6 +1087,35 @@ describe('useViewerWorkspacePointer', () => {
       viewportKey: 'mpr-ax',
       x: 0.68,
       y: 0.72
+    })
+  })
+
+  it('matches a remote line and MPR cursor to sample indices on the active high-density image', () => {
+    const activate = (viewport: HTMLElement) => {
+      const image = viewport.querySelector('img')!
+      image.classList.add('viewer-image-buffer', 'viewer-image-buffer--active')
+      const hidden = document.createElement('img')
+      hidden.className = 'viewer-image viewer-image-buffer'
+      viewport.prepend(hidden)
+    }
+    const dims = { imageNaturalWidth: 400, imageNaturalHeight: 400, measurements: [] }
+    const a = createPointerHarness({ ...dims, activeOperation: 'stack:measure:line' })
+    activate(a.viewport)
+    const from = { x: 100.25 / 200, y: 100.25 / 200 }
+    const to = { x: 120.25 / 200, y: 130.25 / 200 }
+    a.pointer.handleViewportPointerDown(createPointerEvent(a.viewport, from), 'single')
+    a.pointer.handleViewportPointerMove(createPointerEvent(a.viewport, to))
+    expect(a.pointer.draftMeasurements.value.single?.points).toEqual([{ x: .5, y: .5 }, { x: .6, y: .65 }])
+
+    const b = createPointerHarness({ ...dims, activeOperation:'stack:crosshair',
+      activeTab:createMprCrosshairTab(), viewportKey:'mpr-ax' })
+    activate(b.viewport)
+    b.pointer.handleViewportPointerDown(createPointerEvent(b.viewport, from), 'mpr-ax')
+    b.pointer.handleViewportPointerMove(createPointerEvent(b.viewport, to))
+    b.pointer.handleViewportPointerUp(createPointerEvent(b.viewport, to, { buttons: 0 }))
+    expect(b.emitMprCrosshair.mock.calls.at(-1)?.[0]).toMatchObject({
+      phase: DRAG_ACTION_TYPES.end, viewportKey: 'mpr-ax', x: .6, y: .65, canvasX: 120, canvasY: 130,
+      canvasWidth: 200, canvasHeight: 200
     })
   })
 

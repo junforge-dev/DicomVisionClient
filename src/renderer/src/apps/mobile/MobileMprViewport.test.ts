@@ -1,3 +1,4 @@
+import ViewportVoiOverlay from '../../components/viewer/overlays/ViewportVoiOverlay.vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { describe, expect, it } from 'vitest'
@@ -57,18 +58,24 @@ function mountMprViewport(
     global: {
       stubs: {
         ViewerCanvasStage: {
+          name: 'ViewerCanvasStage',
           props: [
+            'measurements',
             'viewportKey',
             'isActive',
             'showCornerInfo',
             'showScaleBar',
             'activeOperation',
             'mprCrosshairPreview',
+            'mprSegmentationPet',
+            'petCornerInfo',
+            'pseudocolorValueDecimalPlaces',
             'mprSegmentationConfig',
             'mprSegmentationDefaultThresholdColor',
             'mprSegmentationDefaultVoiColor',
             'mprSegmentationOverlay',
-            'voiEditable'
+            'voiEditable',
+            'voiOverlay'
           ],
           emits: [
             'clickViewport',
@@ -145,6 +152,33 @@ async function waitForWorkspaceReadyFrame(): Promise<void> {
 }
 
 describe('MobileMprViewport', () => {
+  it.each(['PT', 'PET', 'CT'])('selects the first %s region defaults before receiving stats', async modality => {
+    const wrapper = mountMprViewport('mpr-ax', 'stack:segmentation:threshold', { ...createMprTab(), seriesModality: modality })
+    const stages = wrapper.findAllComponents({ name: 'ViewerCanvasStage' })
+    expect(stages).toHaveLength(3)
+    for (const stage of stages) {
+      expect(stage.props('mprSegmentationPet')).toBe(modality !== 'CT')
+      expect(stage.props('petCornerInfo')).toBe(modality !== 'CT')
+      expect(stage.props('pseudocolorValueDecimalPlaces')).toBe(modality === 'CT' ? null : 2)
+    }
+    wrapper.unmount()
+  })
+
+  it('filters retained MPR measurements by plane and slice while a preview is drawn', async () => {
+    const tab = createMprTab()
+    const old = { measurementId: 'prior', points: [], labelLines: ['old'], toolType: 'line' as const, sliceIndex: 0 }
+    const current = { ...old, measurementId: 'current', sliceIndex: 1 }
+    const shared = { ...old, measurementId: 'all', scope: 'series' as const }
+    tab.viewportMeasurements = { 'mpr-ax': [old, current, shared] }
+    const wrapper = mountMprViewport('mpr-cor', undefined, tab)
+    const axial = () => wrapper.findAllComponents({ name: 'ViewerCanvasStage' })
+      .find(stage => stage.props('viewportKey') === 'mpr-ax')!.props('measurements')
+    expect(axial()).toEqual([current, shared])
+    await wrapper.setProps({ activeTab: { ...tab, viewportSliceLabels: { ...tab.viewportSliceLabels, 'mpr-ax': '1 / 8' } } })
+    expect(axial()).toEqual([old, shared])
+    wrapper.unmount()
+  })
+
   it('mounts AX, COR, and SAG render surfaces and reports all viewport elements', async () => {
     const wrapper = mountMprViewport()
     await flushPromises()
@@ -425,4 +459,16 @@ describe('MobileMprViewport', () => {
     ).toBe(true)
     expect(dragEvents.some(([payload]) => (payload as { opType: string }).opType === VIEW_OPERATION_TYPES.pan)).toBe(false)
   })
+})
+
+it.each(['MPR', '4D'] as const)('passes a synchronous VOI entry to every mobile %s plane', viewType => {
+  const wrapper = mountMprViewport('mpr-ax', 'stack:scroll', { ...createMprTab(), viewType })
+  try {
+    const stages = wrapper.findAllComponents({ name: 'ViewerCanvasStage' })
+    for (const key of ['mpr-ax', 'mpr-cor', 'mpr-sag']) {
+      expect(stages.find(stage => stage.props('viewportKey') === key)?.props('voiOverlay')).toBe(ViewportVoiOverlay)
+    }
+  } finally {
+    wrapper.unmount()
+  }
 })

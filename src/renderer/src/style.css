@@ -1071,12 +1071,27 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    pointer-events: auto;
+    pointer-events: none;
     cursor: default;
   }
 
+  .viewer-corner-line--window {
+    /* Preserve a real break opportunity between the two nowrap values in WebKit. */
+    white-space: pre-wrap;
+  }
+
+  .viewer-corner-line--window > span {
+    white-space: nowrap;
+  }
+
   .viewer-corner-line--truncated {
+    pointer-events: auto;
     cursor: help;
+  }
+
+  .viewer-corner-overlay--drawing .viewer-corner-line,
+  .viewer-corner-overlay--drawing .viewer-corner-detail {
+    pointer-events: none;
   }
 
   .viewer-corner-block--empty {
@@ -1121,6 +1136,94 @@
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
     font-feature-settings: "tnum" 1;
+  }
+
+  /* The coordinate node stays in its configured corner, above or below
+     both metadata columns. Let each layer wrap as a unit on a narrow phone. */
+  .mobile-shell .viewer-corner-block .viewer-corner-line--coordinates {
+    --coordinate-gap: calc(max(4px, 30px - 2lh) + var(--viewer-coordinate-spacer, 0) * (1lh + var(--viewer-corner-gap)));
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    column-gap: 0.6ch;
+    width: calc(100cqw - 34px - var(--coordinate-inset, 0px));
+    max-width: none;
+    min-height: 1lh;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+  }
+
+  .mobile-shell :is(.viewer-corner-block--topRight, .viewer-corner-block--bottomRight) .viewer-corner-line--coordinates {
+    justify-content: flex-end;
+    margin-right: var(--coordinate-inset, 0px);
+  }
+
+  .mobile-shell :is(.viewer-corner-block--bottomLeft, .viewer-corner-block--bottomRight) .viewer-corner-line--coordinates {
+    order: -1;
+    align-content: flex-end;
+    margin-bottom: var(--coordinate-gap);
+  }
+
+  .mobile-shell :is(.viewer-corner-block--topLeft, .viewer-corner-block--topRight) .viewer-corner-line--coordinates {
+    order: 1;
+    margin-top: var(--coordinate-gap);
+  }
+
+  .mobile-shell [data-fusion-pane-key="fusion-overlay-ax"] .viewer-corner-line--coordinates {
+    min-height: 2lh;
+  }
+
+  /* Reference images have their own strip. Only the floating toggle
+     needs clearance when the strip is collapsed. */
+  .mobile-shell .mobile-petct-fusion-viewport__pane--primary {
+    --coordinate-inset: 0px;
+  }
+
+  .mobile-shell .mobile-petct-fusion-viewport--references-collapsed .mobile-petct-fusion-viewport__pane--primary {
+    --coordinate-inset: 46px;
+  }
+
+  .mobile-shell .mobile-petct-fusion-viewport__pane--primary :is(.viewer-corner-block--bottomLeft, .viewer-corner-block--bottomRight) .viewer-corner-detail {
+    max-width: min(440px, 82cqw, calc(100cqw - var(--coordinate-inset) - 5px));
+    padding-inline: 5px;
+    letter-spacing: normal;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .mobile-shell .mobile-petct-fusion-viewport__pane--primary .viewer-corner-block--bottomLeft .viewer-corner-detail {
+    left: 5px;
+  }
+
+  .mobile-shell .mobile-petct-fusion-viewport__pane--primary .viewer-corner-block--bottomRight .viewer-corner-detail {
+    right: max(5px, var(--coordinate-inset));
+  }
+
+  @container (max-height: 270px) {
+    .mobile-shell .mobile-petct-fusion-viewport--references-collapsed .mobile-petct-fusion-viewport__pane--primary .viewer-corner-block--topRight .viewer-corner-line:not(.viewer-corner-line--coordinates) {
+      width: calc(100% - 44px);
+      margin-right: 44px;
+    }
+  }
+
+  @container (max-width: 340px) {
+    .mobile-shell .mobile-petct-fusion-viewport__pane--primary .viewer-corner-line--coordinates {
+      min-height: 2lh;
+      font-size: 10px;
+      line-height: 1.15;
+      letter-spacing: 0;
+    }
+  }
+
+  @container (max-width: 280px) {
+    .mobile-shell .viewer-corner-block .viewer-corner-line--coordinates {
+      width: calc(100cqw - 22px - var(--coordinate-inset, 0px));
+      min-height: 2lh;
+      font-size: 10px;
+      line-height: 1.15;
+      letter-spacing: 0;
+    }
   }
 
   .viewer-layout--stack .viewer-corner-block {
@@ -1210,6 +1313,12 @@
 
   .viewer-corner-detail-line {
     display: block;
+  }
+
+  .viewer-corner-line--window[aria-expanded="true"] ~ .viewer-corner-detail {
+    white-space: normal;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
   }
 
   .viewer-corner-block--topLeft .viewer-corner-detail {
@@ -1336,16 +1445,12 @@
     width: 100%;
     height: 100%;
     place-items: center;
-    perspective: 520px;
   }
 
   .viewer-orientation-cube__body {
     position: relative;
     width: 44px;
     height: 44px;
-    transform-style: preserve-3d;
-    transition: transform 220ms cubic-bezier(0.2, 0.9, 0.2, 1);
-    will-change: transform;
   }
 
   .viewer-orientation-cube__face {
@@ -1384,12 +1489,6 @@
   .viewer-orientation-cube__face--bottom {
     background:
       linear-gradient(180deg, rgba(77, 113, 143, 0.92), rgba(29, 53, 74, 0.94));
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .viewer-orientation-cube__body {
-      transition: none;
-    }
   }
 
   :root[data-theme="industrial-utility"] .theme-shell-panel,

@@ -13,6 +13,7 @@ defineProps<{
   connectionToneClass: string
   selectedSeriesId: string
   seriesList: FolderSeriesItem[]
+  sourceTitles: Map<string, string>
   viewerPlatform: 'desktop' | 'web'
 }>()
 
@@ -21,7 +22,7 @@ const emit = defineEmits<{
   openSeriesView: [seriesId: string]
   removeSeries: [seriesId: string]
   selectSeries: [seriesId: string]
-  showSeriesHoverCard: [event: MouseEvent | FocusEvent, series: FolderSeriesItem, index: number]
+  showSeriesHoverCard: [event: MouseEvent | FocusEvent, series: FolderSeriesItem]
   hideSeriesHoverCard: []
   toggleSidebar: []
 }>()
@@ -48,11 +49,11 @@ const { t } = useUiLocale()
             :key="series.seriesId"
             type="button"
             class="flex w-full justify-center"
-            :aria-label="series.seriesDescription || t('unnamedSeries')"
-            :title="`${series.seriesDescription || t('unnamedSeries')} | ${getSeriesMetaLabel(series)}`"
-            @mouseenter="emit('showSeriesHoverCard', $event, series, index)"
+            :aria-label="`${sourceTitles.get(series.seriesId)} | ${getSeriesMetaLabel(series)}`"
+            :title="`${sourceTitles.get(series.seriesId)} | ${getSeriesMetaLabel(series)}`"
+            @mouseenter="emit('showSeriesHoverCard', $event, series)"
             @mouseleave="emit('hideSeriesHoverCard')"
-            @focus="emit('showSeriesHoverCard', $event, series, index)"
+            @focus="emit('showSeriesHoverCard', $event, series)"
             @blur="emit('hideSeriesHoverCard')"
             @click="emit('selectSeries', series.seriesId)"
             @dblclick="emit('openSeriesView', series.seriesId)"

@@ -90,6 +90,18 @@ async function read(event: Event) {
   working.value = true
   status.value = 'reading'
   try {
+    // Only inspect the fixed signature here. The server verifies the complete
+    // archive, source grid, current phase and active collection before append.
+    const legacy = file.size >= 8 && await file.slice(0, 8).text() === 'DVMSK001'
+    if (ticket !== epoch) return
+    if (legacy && !window.confirm(t(
+      '旧版蒙版归档缺少患者归属信息。请核对原检查与当前患者，确认后继续追加。',
+      'This older mask archive cannot verify patient identity. Check the original study and current patient. Append masks?'
+    ))) {
+      status.value = null
+      return
+    }
+    if (ticket !== epoch) return
     const appended = await apply(file)
     if (ticket === epoch) { count.value = appended; status.value = 'appended' }
   } catch (error) {

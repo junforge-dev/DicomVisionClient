@@ -1,8 +1,7 @@
 import { chmod, cp, rm } from 'node:fs/promises'
-import { existsSync, statSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, realpathSync, statSync } from 'node:fs'
+import { dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { dirname } from 'node:path'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const clientRoot = resolve(__dirname, '..')
@@ -27,7 +26,9 @@ function parseArgs() {
 }
 
 function hasServerExecutable(bundlePath) {
-  return existsSync(resolve(bundlePath, 'DicomVisionServer.exe')) || existsSync(resolve(bundlePath, 'DicomVisionServer'))
+  return ['DicomVisionServer.exe', 'DicomVisionServer'].some(name =>
+    statSync(resolve(bundlePath, name), { throwIfNoEntry: false })?.isFile()
+  )
 }
 
 function resolveServerBundlePath(candidatePath) {
@@ -59,9 +60,17 @@ function resolveServerBundlePath(candidatePath) {
   )
 }
 
-const sourceBundlePath = resolveServerBundlePath(parseArgs().bundlePath)
-await rm(targetBundlePath, { recursive: true, force: true })
-await cp(sourceBundlePath, targetBundlePath, { recursive: true })
+const sourceBundlePath = realpathSync(resolveServerBundlePath(parseArgs().bundlePath))
+const existingTarget = existsSync(targetBundlePath) ? realpathSync(targetBundlePath) : targetBundlePath
+if (sourceBundlePath !== existingTarget) {
+  if (sourceBundlePath.startsWith(existingTarget + sep) || existingTarget.startsWith(sourceBundlePath + sep)) {
+    throw new Error('Server bundle and staging directories must not overlap.')
+  }
+  await rm(targetBundlePath, { recursive: true, force: true })
+  // PyInstaller links native libraries by relative path. Node otherwise makes
+  // them absolute links back to the build machine.
+  await cp(sourceBundlePath, targetBundlePath, { recursive: true, verbatimSymlinks: true })
+}
 
 const macExecutablePath = resolve(targetBundlePath, 'DicomVisionServer')
 if (existsSync(macExecutablePath)) {

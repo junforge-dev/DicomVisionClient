@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PacsBasicPasswordOption from './PacsBasicPasswordOption.vue'
 import { ref } from 'vue'
 import { VMenu } from 'vuetify/components'
 import AppIcon from '../../AppIcon.vue'
@@ -9,7 +10,7 @@ import type {
   PacsProfilePreset,
   PacsProtocol
 } from '../../../composables/ui/useUiPreferences'
-import { pacsProfileEndpoint, pacsProfilePresetConnectionPatch } from '../../../composables/pacs/pacsProfileUtils'
+import { pacsProfileEndpoint, pacsProfilePresetConnectionPatch, pacsProfileIssue, pacsSessionNote } from '../../../composables/pacs/pacsProfileUtils'
 
 const props = defineProps<{
   isTesting: boolean
@@ -124,7 +125,7 @@ function selectQueryModel(value: DimseQueryModel): void {
         <div class="mt-1 truncate text-xs text-[var(--theme-text-muted)]" :title="pacsProfileEndpoint(profile)">{{ pacsProfileEndpoint(profile) }}</div>
       </div>
       <div class="flex flex-wrap gap-2">
-        <button type="button" class="theme-button-secondary rounded-2xl px-3 py-2 text-xs font-semibold" @click="emit('test')">
+        <button type="button" class="theme-button-secondary rounded-2xl px-3 py-2 text-xs font-semibold" :disabled="isTesting" @click="emit('test')">
           {{ isTesting ? '...' : (isZh ? '测试连接' : 'Test Connection') }}
         </button>
         <button v-if="mode !== 'create'" type="button" class="theme-button-secondary rounded-2xl px-3 py-2 text-xs font-semibold" @click="emit('cancel')">
@@ -331,15 +332,22 @@ function selectQueryModel(value: DimseQueryModel): void {
         </label>
         <label class="grid gap-1.5">
           <span class="pacs-form-label">{{ isZh ? '密码' : 'Password' }}</span>
-          <input class="pacs-input" type="password" :value="profile.password" @input="emit('updateProfile', { password: ($event.target as HTMLInputElement).value })" />
+          <input class="pacs-input" type="password" autocomplete="off" spellcheck="false" :value="profile.password" @input="emit('updateProfile', { password: ($event.target as HTMLInputElement).value })" />
         </label>
+        <PacsBasicPasswordOption :is-zh="isZh" :profile="profile" @update="emit('updateProfile', $event)" />
       </template>
       <label v-else-if="profile.protocol === 'dicomweb' && profile.authType === 'bearer'" class="grid gap-1.5 md:col-span-2">
         <span class="pacs-form-label">{{ isZh ? '访问令牌' : 'Bearer Token' }}</span>
-        <input class="pacs-input" type="password" :value="profile.bearerToken" @input="emit('updateProfile', { bearerToken: ($event.target as HTMLInputElement).value })" />
+        <input class="pacs-input" type="password" autocomplete="off" spellcheck="false" :value="profile.bearerToken" @input="emit('updateProfile', { bearerToken: ($event.target as HTMLInputElement).value })" />
       </label>
     </div>
 
+    <p v-if="profile.protocol === 'dicomweb' && profile.authType !== 'none'" class="mt-3 text-xs leading-5 text-[var(--theme-text-secondary)]">
+      {{ pacsSessionNote(isZh) }}
+    </p>
+    <p v-if="!testResult && pacsProfileIssue(profile, isZh)" class="mt-2 text-xs leading-5 text-[var(--theme-text-primary)]">
+      {{ pacsProfileIssue(profile, isZh) }}
+    </p>
     <div
       v-if="testResult"
       class="mt-4 rounded-2xl border px-4 py-3 text-sm"

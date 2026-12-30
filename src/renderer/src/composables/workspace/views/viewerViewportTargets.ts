@@ -1,5 +1,5 @@
 import type { ViewOperationType } from '@shared/viewerConstants'
-import type { CompareStackPaneKey, FusionPaneKey, MprViewportKey, ViewerTabItem } from '../../../types/viewer'
+import type { CompareStackPaneKey, FusionPaneKey, MprViewportKey, ViewerLayoutSlot, ViewerTabItem } from '../../../types/viewer'
 import {
   COMPARE_STACK_SOURCE_PANE_KEY,
   COMPARE_STACK_TARGET_PANE_KEY,
@@ -9,6 +9,7 @@ import {
   isMprViewportKey
 } from './viewerWorkspaceTabs'
 import { shouldSyncViewOperation } from '../sync/viewSyncConfig'
+import { filterWindowTargets, type WindowOwner } from '../sync/windowSync'
 
 export { COMPARE_STACK_SOURCE_PANE_KEY, COMPARE_STACK_TARGET_PANE_KEY } from './viewerWorkspaceTabs'
 
@@ -20,6 +21,7 @@ export interface ViewportOperationTarget {
   viewId: string
   viewportKey: string
   kind: ViewportOperationTargetKind
+  window?: WindowOwner
 }
 
 export function isMprLikeViewType(viewType: ViewerTabItem['viewType'] | undefined): boolean {
@@ -118,7 +120,92 @@ export function resolveLayoutSlotForViewport(tab: ViewerTabItem, viewportKey: st
   return slots.find((slot) => slot.id === viewportKey) ?? slots.find((slot) => Boolean(slot.viewId)) ?? null
 }
 
+function isPetModality(modality?: string | null): boolean {
+  const value = modality?.trim().toUpperCase()
+  return value === 'PT' || value === 'PET'
+}
+
+function isPetLayoutSlot(slot: ViewerLayoutSlot): boolean {
+  return slot.viewType === 'PET' || slot.sourceViewType === 'PET' || isPetModality(slot.seriesModality) || Boolean(slot.petInfo)
+}
+
+function compareIntensityKind(tab: ViewerTabItem, paneKey: CompareStackPaneKey): 'pet' | 'stack' | null {
+  const modality = tab.compareSeriesModalities?.[paneKey]?.trim()
+  if (tab.comparePetInfos?.[paneKey] || isPetModality(modality)) return 'pet'
+  return modality ? 'stack' : null
+}
+
+// A committed edit must not fall back to the first occupied pane while the
+// selected slot is being replaced or has lost its source.
+export function selectedPetPaneViewId(tab: ViewerTabItem, key: string): string | undefined {
+  if (tab.viewType === 'Layout') {
+    const slot = tab.layoutSlots?.find(item => item.id === key)
+    if (slot?.viewId && slot.seriesId && slot.petInfo?.seriesId === slot.seriesId) return slot.viewId
+  }
+  if (tab.viewType === 'CompareStack' && isCompareStackPaneKey(key)) {
+    const seriesId = tab.compareSeriesIds?.[key]
+    if (seriesId && tab.comparePetInfos?.[key]?.seriesId === seriesId) return tab.compareViewIds?.[key]
+  }
+}
+
+// The tab-level PET cache may still describe the previously focused pane.
+export function resolveViewportPetTarget(tab: ViewerTabItem, viewportKey: string) {
+  if (tab.viewType === 'Layout') {
+    const layoutSlot = resolveLayoutSlotForViewport(tab, viewportKey)
+    return {
+      layoutSlot, comparePaneKey: null, petInfo: layoutSlot?.petInfo,
+      isPet: layoutSlot ? isPetLayoutSlot(layoutSlot) : false
+    }
+  }
+  if (tab.viewType === 'CompareStack') {
+    const comparePaneKey = resolveComparePaneKey(viewportKey)
+    const petInfo = tab.comparePetInfos?.[comparePaneKey]
+    return {
+      layoutSlot: null, comparePaneKey, petInfo,
+      isPet: compareIntensityKind(tab, comparePaneKey) === 'pet'
+    }
+  }
+  return { layoutSlot: null, comparePaneKey: null, petInfo: tab.petInfo, isPet: tab.viewType === 'PET' || Boolean(tab.petInfo) }
+}
+
+export function isMrVolumeModality(modality?: string | null): boolean {
+  const name = modality?.trim().toUpperCase()
+  return name === 'MR' || name === 'MRI'
+}
+
+export function canRemoveVolumeBed(source: ViewerLayoutSlot | ViewerTabItem | null, viewportKey: string): boolean {
+  return !!source?.viewId && source.seriesModality?.trim().toUpperCase() === 'CT' &&
+    (!('id' in source) || source.id === viewportKey) &&
+    !source.petInfo && source.volumeRenderOptions?.supportsRemoveBed === true
+}
+
+// Layout panels have independent backends. Do not borrow a previous panel's
+// modality or transfer function while the selected one is loading.
+export function resolveVolumeTarget(tab: ViewerTabItem, viewportKey: string) {
+  const source = tab.viewType === 'Layout' ? resolveLayoutSlotForViewport(tab, viewportKey) : tab
+  return {
+    source,
+    isPet: Boolean(source?.petInfo) || isPetModality(source?.seriesModality),
+    isMr: isMrVolumeModality(source?.seriesModality)
+  }
+}
+
+function needsCompatibleIntensity(opType: ViewOperationType | string): boolean {
+  return opType === 'window' || opType === 'pseudocolor' || opType === 'petConfig'
+}
+
 export function resolveCompareOperationPaneKeys(
+  tab: ViewerTabItem,
+  viewportKey: string,
+  opType: ViewOperationType | string
+): CompareStackPaneKey[] {
+  if (tab.viewType === 'CompareStack' && opType === 'window') {
+    return resolveOperationTargets(tab, viewportKey, opType).map(target => resolveComparePaneKey(target.viewportKey))
+  }
+  return comparePaneCandidates(tab, viewportKey, opType)
+}
+
+function comparePaneCandidates(
   tab: ViewerTabItem,
   viewportKey: string,
   opType: ViewOperationType | string
@@ -131,24 +218,15 @@ export function resolveCompareOperationPaneKeys(
   const orderedPaneKeys = paneKey === COMPARE_STACK_SOURCE_PANE_KEY
     ? [COMPARE_STACK_SOURCE_PANE_KEY, COMPARE_STACK_TARGET_PANE_KEY]
     : [COMPARE_STACK_TARGET_PANE_KEY, COMPARE_STACK_SOURCE_PANE_KEY]
-  const operation = String(opType)
-  if (
-    operation !== 'window' &&
-    operation !== 'pseudocolor' &&
-    operation !== 'petConfig'
-  ) {
+  if (!needsCompatibleIntensity(opType)) {
     return orderedPaneKeys
   }
 
-  const sourceModality = String(tab.compareSeriesModalities?.[paneKey] ?? '').trim().toUpperCase()
-  if (!sourceModality) {
-    return orderedPaneKeys
-  }
-  const isPetModality = (modality: string): boolean => modality === 'PT' || modality === 'PET'
-  return orderedPaneKeys.filter((candidatePaneKey) => {
-    const candidateModality = String(tab.compareSeriesModalities?.[candidatePaneKey] ?? '').trim().toUpperCase()
-    return candidateModality && isPetModality(candidateModality) === isPetModality(sourceModality)
-  })
+  // A missing modality can arrive before PET display metadata. Keep the
+  // adjustment local until both panes have a known intensity type.
+  const kind = compareIntensityKind(tab, paneKey)
+  if (!kind) return [paneKey]
+  return orderedPaneKeys.filter(candidate => compareIntensityKind(tab, candidate) === kind)
 }
 
 export function resolveCompareOperationViewIds(
@@ -162,6 +240,19 @@ export function resolveCompareOperationViewIds(
 export function resolveOperationTargets(
   tab: ViewerTabItem,
   viewportKey: string,
+  opType: ViewOperationType | string,
+  restoreWindow = false
+): ViewportOperationTarget[] {
+  const targets = viewportCandidates(tab, viewportKey, opType)
+  if (opType !== 'window' || (tab.viewType !== 'Layout' && tab.viewType !== 'CompareStack' && tab.viewType !== 'Stack')) return targets
+  // A missing active pane must never promote the other pane to the operation owner.
+  if (tab.viewType === 'CompareStack' && targets[0]?.viewportKey !== resolveComparePaneKey(viewportKey)) return []
+  return filterWindowTargets(tab, targets, restoreWindow)
+}
+
+function viewportCandidates(
+  tab: ViewerTabItem,
+  viewportKey: string,
   opType: ViewOperationType | string
 ): ViewportOperationTarget[] {
   if (tab.viewType === 'Layout') {
@@ -170,10 +261,13 @@ export function resolveOperationTargets(
       return []
     }
 
+    const matchIntensity = needsCompatibleIntensity(opType)
     const slots = shouldSyncViewOperation(tab, opType)
       ? [
           activeSlot,
-          ...(tab.layoutSlots ?? []).filter((slot) => slot.id !== activeSlot.id && Boolean(slot.viewId))
+          ...(tab.layoutSlots ?? []).filter((slot) =>
+            slot.id !== activeSlot.id && slot.viewId && (!matchIntensity || isPetLayoutSlot(slot) === isPetLayoutSlot(activeSlot))
+          )
         ]
       : [activeSlot]
 
@@ -217,7 +311,7 @@ export function resolveOperationTargets(
     ]
   }
 
-  return resolveCompareOperationPaneKeys(tab, viewportKey, opType)
+  return comparePaneCandidates(tab, viewportKey, opType)
     .flatMap((paneKey): ViewportOperationTarget[] => {
       const viewId = tab.compareViewIds?.[paneKey] ?? ''
       return viewId

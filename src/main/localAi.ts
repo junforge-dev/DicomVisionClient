@@ -101,6 +101,24 @@ export class LocalAiHost {
     return { ...this.session.access }
   }
 
+  nativeSocketHeaders(event: InvokeEvent, url: string, headers: Record<string, string>): Record<string, string> {
+    // Electron 37 sends "file://" on a file renderer's WebSocket upgrade.
+    // The embedded server accepts the opaque origin only in desktop mode.
+    if (!this.session?.owned || !this.session.ready || !event.senderFrame?.url.startsWith('file:')) return headers
+    try {
+      const target = new URL(url)
+      if (target.protocol !== 'ws:' || target.username || target.password || target.hash ||
+          target.pathname !== '/socket.io/' || target.searchParams.getAll('EIO').join() !== '4' ||
+          target.searchParams.getAll('transport').join() !== 'websocket') return headers
+      target.protocol = 'http:'
+      if (target.origin !== this.session.access.backendOrigin) return headers
+      this.assertTrusted(event, [])
+      const origins = Object.keys(headers).filter(key => key.toLowerCase() === 'origin')
+      if (origins.length !== 1 || headers[origins[0]] !== 'file://') return headers
+      return { ...headers, [origins[0]]: 'null' }
+    } catch { return headers }
+  }
+
   nativeRequestHeaders(event: InvokeEvent, url: string, headers: Record<string, string>): Record<string, string> {
     // Chromium file renderers can omit Origin. Only attest our registered main
     // document, for a request already authenticated to its owned local service.

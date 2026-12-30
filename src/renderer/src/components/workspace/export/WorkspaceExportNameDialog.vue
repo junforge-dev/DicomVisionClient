@@ -37,7 +37,7 @@ const emit = defineEmits<{
             {{ copy.setExportName }}
           </div>
           <div class="mt-1 text-xs leading-5 text-[var(--theme-text-secondary)]">
-            {{ copy.editNameHint }}
+            {{ format === 'dicom' ? copy.secondaryCaptureHint : copy.editNameHint }}
           </div>
         </div>
         <div class="shrink-0 rounded-full border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-3 py-1 text-xs font-semibold uppercase text-[var(--theme-text-secondary)]">

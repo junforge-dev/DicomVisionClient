@@ -11,6 +11,7 @@ export interface LatestRequestGuard {
 }
 
 export interface KeyedLatestRequestGuard<Key> {
+  cancelAll: () => void
   cancel: (key: Key) => void
   finish: (key: Key, token: number) => void
   isCurrent: (key: Key, token: number) => boolean
@@ -56,6 +57,12 @@ export function createKeyedLatestRequestGuard<Key>(): KeyedLatestRequestGuard<Ke
   const activeControllers = new Map<Key, AbortController>()
 
   return {
+    cancelAll() {
+      const pending = Array.from(activeControllers.values())
+      activeControllers.clear()
+      activeTokens.clear()
+      pending.forEach(controller => controller.abort())
+    },
     cancel(key) {
       activeControllers.get(key)?.abort()
       activeTokens.delete(key)

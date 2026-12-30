@@ -1,118 +1,58 @@
-const CACHE_VERSION = 'dicomvision-web-shell-v1'
-const PRECACHE_URLS = [
-  '/',
-  '/index.html',
-  '/manifest.webmanifest',
-  '/app-icon.png',
-  '/icons/app-icon-192.png'
-]
+// Older builds cached the most recent navigation as the home page, even when it
+// came from another application. Remove only this viewer's legacy cache.
+self.addEventListener('install', event => {
+  event.waitUntil(self.skipWaiting())
+})
 
-function isSameOrigin(url) {
-  return url.origin === self.location.origin
-}
-
-function isApiOrPatientDataRequest(url) {
-  const pathname = url.pathname.toLowerCase()
-  return (
-    pathname.startsWith('/api') ||
-    pathname.startsWith('/socket.io') ||
-    pathname.startsWith('/ws') ||
-    pathname.includes('/dicom') ||
-    pathname.includes('/render')
-  )
-}
-
-function isStaticShellAsset(url) {
-  return (
-    url.pathname === '/' ||
-    url.pathname === '/index.html' ||
-    url.pathname === '/manifest.webmanifest' ||
-    url.pathname === '/app-icon.png' ||
-    url.pathname.startsWith('/icons/') ||
-    url.pathname.startsWith('/assets/')
-  )
-}
-
-function isDevelopmentModuleRequest(request, url) {
-  return (
-    request.destination === 'script' ||
-    request.destination === 'worker' ||
-    request.destination === 'sharedworker' ||
-    request.destination === 'style' ||
-    url.pathname.startsWith('/src/') ||
-    url.pathname.startsWith('/@vite') ||
-    url.pathname.startsWith('/@fs/') ||
-    url.pathname.startsWith('/node_modules/') ||
-    url.pathname.endsWith('.ts') ||
-    url.pathname.endsWith('.tsx') ||
-    url.pathname.endsWith('.vue')
-  )
-}
-
-async function networkFirstNavigation(request) {
-  try {
-    const response = await fetch(request)
-    if (response && response.ok) {
-      const cache = await caches.open(CACHE_VERSION)
-      await cache.put('/index.html', response.clone())
+self.addEventListener('activate', event => {
+  event.waitUntil((async () => {
+    try {
+      await caches.delete('dicomvision-web-shell-v1')
+    } catch {
+      // Storage can be unavailable. Keep the old worker from serving a cached response.
     }
-    return response
-  } catch (error) {
-    const cached = await caches.match('/index.html')
-    if (cached) return cached
-    const fallback = await caches.match('/')
-    if (fallback) return fallback
-    return new Response('DicomVision is unavailable offline.', {
-      status: 503,
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' }
-    })
-  }
-}
+    await self.clients.claim()
+  })())
+})
 
-async function staleWhileRevalidate(request) {
-  const cache = await caches.open(CACHE_VERSION)
-  const cached = await cache.match(request)
-  const fetchPromise = fetch(request).then((response) => {
-    if (response && response.ok && response.type === 'basic') {
-      void cache.put(request, response.clone())
+function offlinePage() {
+  const zh = self.navigator.language.toLowerCase().startsWith('zh')
+  const title = zh ? '无法连接到影像服务器' : 'Cannot reach the imaging server'
+  const message = zh ? '请检查网络连接，然后重试。' : 'Check your network connection and try again.'
+  return new Response(`<!doctype html>
+<html lang="${zh ? 'zh-CN' : 'en'}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DicomVision · ${title}</title>
+  <style>
+    body{background:#11161b;color:#eff6ff;font:1rem/1.5 system-ui;margin:0;padding:clamp(20px,12vh,120px) 24px}
+    main{max-width:32rem;margin:auto}
+    strong{color:#8fd1ff}h1{font-size:1.5rem;margin:1rem 0 .5rem}
+    p{color:#c1cdd8;margin:.5rem 0 1.5rem}
+    a{display:inline-block;padding:12px 24px;border-radius:8px;background:#8fd1ff;color:#11161b;font-weight:600;text-decoration:none}
+  </style>
+</head>
+<body>
+  <main><strong>DicomVision</strong><h1>${title}</h1><p>${message}</p><a href="">${zh ? '重试' : 'Retry'}</a></main>
+</body>
+</html>`, {
+    status: 503,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'"
     }
-    return response
   })
-  return cached || fetchPromise
 }
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE_VERSION)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
-      .then(() => self.skipWaiting())
-  )
-})
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE_VERSION).map((key) => caches.delete(key))))
-      .then(() => self.clients.claim())
-  )
-})
-
-self.addEventListener('fetch', (event) => {
+// Never persist pages, patient data, or query strings. Static assets keep the
+// server's normal HTTP caching policy. Only a failed app launch gets a fallback.
+const entries = new Set(['/', '/index.html', '/m', '/m/'])
+self.addEventListener('fetch', event => {
   const { request } = event
-  if (request.method !== 'GET') return
-
+  if (request.method !== 'GET' || request.mode !== 'navigate') return
   const url = new URL(request.url)
-  if (!isSameOrigin(url) || isApiOrPatientDataRequest(url)) return
-  if (isDevelopmentModuleRequest(request, url)) return
-
-  if (request.mode === 'navigate') {
-    event.respondWith(networkFirstNavigation(request))
-    return
-  }
-
-  if (isStaticShellAsset(url)) {
-    event.respondWith(staleWhileRevalidate(request))
-  }
+  if (url.origin !== self.location.origin || url.search || !entries.has(url.pathname)) return
+  event.respondWith(fetch(request, { cache: 'no-store' }).catch(offlinePage))
 })

@@ -1,7 +1,7 @@
-import type { AnnotationOverlay, ViewImageResponse } from '../../types/viewer'
+import type { AnnotationOverlay, MprMipAlgorithm, ViewImageResponse } from '../../types/viewer'
 import type { CprGeometry } from './cpr'
-import type { CprPatientPlane } from '@shared/generated/backendApi'
-export type { CprPatientPlane } from '@shared/generated/backendApi'
+import type { CprPatientPlane, PetSamplingBounds } from '@shared/generated/backendApi'
+export type { CprPatientPlane, PetSamplingBounds } from '@shared/generated/backendApi'
 
 export interface PatientCrosshair {
   center: Point3
@@ -35,6 +35,12 @@ export interface VoiLut {
   values: readonly number[]
 }
 
+interface ScalarWindow {
+  ww: number
+  wl: number
+  windowFunction: 'LINEAR' | 'LINEAR_EXACT' | 'SIGMOID'
+}
+
 export interface SliceHeader {
   protocol: 'slice-v1'
   viewId: string
@@ -46,7 +52,18 @@ export interface SliceHeader {
   geometry: SliceGeometry
   layers: SliceLayer[]
   metadata: Partial<ViewImageResponse> & {
+    /** The sampling that produced this plane. Full-depth PET projection has no slab thickness. */
+    projection?: { algorithm: MprMipAlgorithm | 'slice'; thickness?: number }
+    /** Map output sample centers [x, y, 1] to PET voxel centers [x, y, z]. */
+    petSamplingBounds?: PetSamplingBounds
+    /** Opaque, series-local Stack calibration identity. Older servers only supply the layer unit. */
+    windowDomain?: string
+    windowUnit?: 'HU'
+    supportsWindowCheck?: boolean
     windowFunction?: 'LINEAR' | 'LINEAR_EXACT' | 'SIGMOID' | 'LUT'
+    /** Reset values can differ from both the active and the instance's declared window. */
+    sourceWindow?: ScalarWindow
+    declaredWindow?: ScalarWindow
     voiLut?: VoiLut
     presentationPolylines?: { measurementId: string; pixelPoints: [number, number][]; labelLines: string[] }[]
     presentationAnnotations?: (Pick<AnnotationOverlay, 'annotationId' | 'toolType' | 'text' | 'color' | 'size'> & {
@@ -70,8 +87,22 @@ export interface SliceRequest {
 }
 
 const MAX_FRAME_BYTES = 128 * 1024 * 1024
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1
 const finiteMatrix = (matrix: Matrix4 | null): boolean => matrix === null ||
   (Array.isArray(matrix) && matrix.length === 4 && matrix.every(row => Array.isArray(row) && row.length === 4 && row.every(Number.isFinite)))
+
+function validPetBounds(bounds: PetSamplingBounds): boolean {
+  if (!bounds || !Array.isArray(bounds.shape) || bounds.shape.length !== 3 ||
+      !bounds.shape.every(size => Number.isSafeInteger(size) && size > 0)) return false
+  const matrix = bounds.pixelToVoxel
+  if (!Array.isArray(matrix) || matrix.length !== 3 || !matrix.every(row =>
+    Array.isArray(row) && row.length === 3 && row.every(n => Number.isFinite(n) && Number.isFinite(Math.fround(n)))
+  )) return false
+  // A plane may have a constant z coordinate. Only its two direction
+  // vectors must be independent, not the translation column.
+  const [a, b, c] = matrix
+  return a[0] * b[1] !== a[1] * b[0] || a[0] * c[1] !== a[1] * c[0] || b[0] * c[1] !== b[1] * c[0]
+}
 
 export function decodeSlice(header: SliceHeader, payload: ArrayBuffer | Uint8Array): SliceFrame {
   const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload)
@@ -95,18 +126,29 @@ export function decodeSlice(header: SliceHeader, payload: ArrayBuffer | Uint8Arr
         descriptor.byteOffset !== offset || descriptor.byteLength !== expected || expected > MAX_FRAME_BYTES ||
         offset + expected > bytes.length) throw new Error('Invalid slice layer layout')
     keys.add(descriptor.key)
-    const part = bytes.slice(offset, offset + expected)
+    // Keep exactly this layer in the cache. A pooled Uint8Array can have a
+    // nonzero byteOffset and its slice() may share the entire receive buffer.
+    const part = new Uint8Array(bytes.subarray(offset, offset + expected))
     offset += expected
-    let values: Float32Array | Uint8Array = part
-    if (scalar) {
-      values = new Float32Array(expected / 4)
+    if (!scalar) return { descriptor, values: part }
+    const values = new Float32Array(part.buffer)
+    if (!LITTLE_ENDIAN) {
       const view = new DataView(part.buffer)
       for (let index = 0; index < values.length; index++) values[index] = view.getFloat32(index * 4, true)
     }
     return { descriptor, values }
   })
   if (offset !== bytes.length) throw new Error('Unexpected slice trailing bytes')
-  const { voiLut, windowFunction, viewType } = header.metadata
+  if (header.metadata.petSamplingBounds !== undefined && !validPetBounds(header.metadata.petSamplingBounds)) {
+    throw new Error('Invalid PET sampling bounds')
+  }
+  const { voiLut, windowFunction, viewType, sourceWindow, declaredWindow } = header.metadata
+  for (const pair of [sourceWindow, declaredWindow]) {
+    if (pair !== undefined && (!pair || !Number.isFinite(pair.ww) || pair.ww <= 0 ||
+        !Number.isFinite(pair.wl) || !['LINEAR', 'LINEAR_EXACT', 'SIGMOID'].includes(pair.windowFunction))) {
+      throw new Error('Invalid scalar window')
+    }
+  }
   if (voiLut !== undefined || windowFunction === 'LUT') {
     if (!voiLut || viewType !== 'Stack' || layers.length !== 1 ||
         layers[0].descriptor.key !== 'image' || layers[0].descriptor.channels !== 1 ||

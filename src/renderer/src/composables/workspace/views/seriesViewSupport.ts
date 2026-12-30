@@ -76,6 +76,29 @@ export interface SeriesViewAvailability {
   blockedReason?: string | null
 }
 
+export function isFourDSourceConflict(capability: Partial<SeriesViewAvailability> | null | undefined): boolean {
+  return capability?.supported === false && capability.blockedCode === 'phase-source-conflict'
+}
+
+export function fourDSourceConflictText(isZh: boolean, web = true): string {
+  if (isZh) {
+    return web
+      ? '同一影像标识对应不同内容，无法自动组合 4D。请核对来源，在新标签页载入同一组完整原片。'
+      : '同一影像标识对应不同内容，无法自动组合 4D。请核对来源后重新打开同一组完整原片。'
+  }
+  return web
+    ? 'Files with the same image ID differ. 4D grouping is unavailable. Check the source and load the full set of originals in a new tab.'
+    : 'Files with the same image ID differ. 4D grouping is unavailable. Check the source and reopen the full set of originals.'
+}
+
+export function getFourDSourceConflictMessage(
+  series: FolderSeriesItem | null | undefined,
+  isZh: boolean,
+  web = true
+): string | null {
+  return isFourDSourceConflict(series?.viewCapabilities?.['4d']) ? fourDSourceConflictText(isZh, web) : null
+}
+
 function isBackendCapabilitySupported(
   series: FolderSeriesItem | null | undefined,
   capability: SeriesCapabilityKey

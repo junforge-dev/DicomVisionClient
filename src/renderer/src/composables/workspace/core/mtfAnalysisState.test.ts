@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ViewerTabItem } from '../../../types/viewer'
 import { createKeyedLatestRequestGuard } from '../requests/latestRequest'
-import { applyMtfAnalysisResultToTabs, buildMtfAnalysisRequest } from './mtfAnalysisState'
+import { applyMtfAnalysisResultToTabs, bitmapMtfPlane, buildMtfAnalysisRequest } from './mtfAnalysisState'
 
 function createTab(key: string, mtfId: string): ViewerTabItem {
   return {
@@ -24,6 +24,21 @@ function createTab(key: string, mtfId: string): ViewerTabItem {
 }
 
 describe('MTF analysis result routing', () => {
+  it('converts old bitmap matrices to edge coordinates once, including rotated unequal axes', () => {
+    const old = {
+      sopInstanceUid: 'sample', sliceIndex: 3, width: 100, height: 50,
+      matrix: [0, .8, -.4, 0, .6, .1] as [number,number,number,number,number,number]
+    }
+    // The center of sample (30,10) maps to indices (260,85) in the 500 x 250 bitmap.
+    const fixed = bitmapMtfPlane(old, 500, 250)
+    const [a,b,c,d,e,f] = fixed.matrix
+    expect((a * .305 + c * .21 + e) * 500).toBeCloseTo(260.5, 9)
+    expect((b * .305 + d * .21 + f) * 250).toBeCloseTo(85.5, 9)
+    expect(bitmapMtfPlane(fixed, 500, 250)).toBe(fixed)
+    expect(bitmapMtfPlane({ ...old, pixelOrigin: 'edge' }, 500, 250).matrix).toBe(old.matrix)
+    expect(old.matrix).toEqual([0, .8, -.4, 0, .6, .1])
+  })
+
   it('pins the backend request to the source slice shown when the ROI was committed', () => {
     expect(buildMtfAnalysisRequest({
       viewId: 'view-1',

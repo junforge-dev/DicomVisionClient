@@ -2,6 +2,7 @@ import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import PetCtFusionView from './PetCtFusionView.vue'
+import { createFusionReading, FUSION_READING } from '../../../composables/workspace/views/fusionReading'
 import type { FusionInfo, FusionPaneKey, FusionProjectionInfo, OrientationInfo, ViewerTabItem } from '../../../types/viewer'
 import {
   FUSION_CT_AXIAL_PANE_KEY,
@@ -127,7 +128,7 @@ function createFusionInfo(revision: number): FusionInfo {
   }
 }
 
-function mountFusionView(activeTab = createFusionTab()) {
+function mountFusionView(activeTab = createFusionTab(), readings?: ReturnType<typeof createFusionReading>) {
   return mount(PetCtFusionView, {
     props: {
       activeTab,
@@ -141,6 +142,7 @@ function mountFusionView(activeTab = createFusionTab()) {
       getMeasurements: () => []
     },
     global: {
+      provide: readings ? { [FUSION_READING]: readings } : {},
       stubs: {
         ViewerCanvasStage: {
           name: 'ViewerCanvasStage',
@@ -360,6 +362,22 @@ describe('PetCtFusionView', () => {
     wrapper.unmount()
   })
 
+  it('keeps a calibration mark under the pointer inside a bordered pane', async () => {
+    const wrapper = mountFusionView()
+    const pane = wrapper.find<HTMLElement>('.pet-ct-fusion-view__pane')
+    Object.defineProperties(pane.element, { clientLeft: { value: 1 }, clientTop: { value: 1 } })
+    vi.spyOn(pane.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(12, 23, 202, 102))
+    const viewport = pane.find<HTMLElement>('.viewer-viewport')
+    vi.spyOn(viewport.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(13, 24, 200, 100))
+    const marker = pane.find<HTMLButtonElement>('.pet-ct-fusion-view__marker')
+    dispatchPointerEvent(marker.element, 'pointerdown', { pointerId: 7, clientX: 113, clientY: 74 })
+    dispatchPointerEvent(marker.element, 'pointermove', { pointerId: 7, clientX: 139, clientY: 91 })
+    await nextTick()
+    expect(parseFloat(marker.element.style.left)).toBeCloseTo(126)
+    expect(parseFloat(marker.element.style.top)).toBeCloseTo(67)
+    wrapper.unmount()
+  })
+
   it('moves the calibration marker across every fusion viewport in sync', async () => {
     const wrapper = mountFusionView()
     const markers = wrapper.findAll<HTMLButtonElement>('.pet-ct-fusion-view__marker')
@@ -531,6 +549,23 @@ describe('PetCtFusionView', () => {
         .classes()
     ).toContain('pet-ct-fusion-view__pane--manual-registration-target')
 
+    wrapper.unmount()
+  })
+
+  it('suspends the manual overlay while reconnecting without changing the saved tool mode', async () => {
+    const tab = createFusionTab({ fusionManualRegistration: true, fusionViewIds: { 'fusion-overlay-ax': 'overlay' } })
+    const readings = createFusionReading(() => tab, vi.fn())
+    const wrapper = mountFusionView(tab, readings)
+    const banner = () => wrapper.find('[data-testid="fusion-registration-mode-banner"]').exists()
+    expect(banner()).toBe(true)
+    readings.disconnect([tab])
+    await nextTick()
+    expect(banner()).toBe(false)
+    expect(tab.fusionManualRegistration).toBe(true)
+    expect(wrapper.emitted('fusionRegistrationDrag')).toBeUndefined()
+    readings.release('overlay')
+    await nextTick()
+    expect(banner()).toBe(true)
     wrapper.unmount()
   })
 
@@ -1220,6 +1255,8 @@ describe('PetCtFusionView', () => {
     const nearPivotMove = wrapper.emitted('fusionRegistrationDrag')?.at(-1)?.[0] as { phase?: string; rotationDeltaDegrees?: number }
     expect(nearPivotMove.phase).toBe('move')
     expect(nearPivotMove.rotationDeltaDegrees).toBeCloseTo(90, 2)
+    expect(nearPivotMove).toMatchObject({ currentX: 100, currentY: 150 })
+    expect(wrapper.emitted('fusionRegistrationDrag')).toHaveLength(2)
     expect(overlayStage.attributes('data-layer-transform')).toBe('')
 
     stage!.vm.$emit('pointerMove', createPointerEvent('pointermove', { pointerId: 34, clientX: 50, clientY: 100, button: 2 }))
@@ -1228,7 +1265,60 @@ describe('PetCtFusionView', () => {
     const firstValidAfterPivot = wrapper.emitted('fusionRegistrationDrag')?.at(-1)?.[0] as { phase?: string; rotationDeltaDegrees?: number }
     expect(firstValidAfterPivot.phase).toBe('move')
     expect(firstValidAfterPivot.rotationDeltaDegrees).toBeCloseTo(90, 2)
+    expect(firstValidAfterPivot).toMatchObject({ currentX: 100, currentY: 150 })
 
+    // Re-entering the valid area re-anchors the pointer. A further 45°
+    // must advance both the bitmap angle and the patient vector to 135°.
+    stage!.vm.$emit('pointerMove', createPointerEvent('pointermove', { pointerId: 34, clientX: 50, clientY: 50, button: 2 }))
+    await flushManualRegistrationMoveFrame()
+    stage!.vm.$emit('pointerUp', createPointerEvent('pointerup', { pointerId: 34, clientX: 50, clientY: 50, button: 2 }))
+    for (const [operation] of wrapper.emitted('fusionRegistrationDrag')!.slice(-2)) {
+      const { currentX, currentY, rotationDeltaDegrees } = operation as Record<string, number>
+      expect(rotationDeltaDegrees).toBeCloseTo(135, 6)
+      expect(Math.atan2(currentY - 100, currentX - 100) * 180 / Math.PI).toBeCloseTo(135, 6)
+    }
+
+    wrapper.unmount()
+  })
+
+  it('only begins rotation at a valid point and cancels at the last preview outside the pivot', async () => {
+    const wrapper = mountFusionView(createFusionTab({ fusionManualRegistration: true }))
+    mockOverlayGeometry(wrapper)
+    const stage = wrapper.findAllComponents({ name: 'ViewerCanvasStage' })
+      .find(component => component.props('viewportKey') === FUSION_OVERLAY_AXIAL_PANE_KEY)!
+    const pointer = (kind: string, clientX: number, clientY: number, pointerId = 41): void => {
+      const event = createPointerEvent(kind.toLowerCase(), { pointerId, clientX, clientY, button: 2 })
+      stage.vm.$emit(kind, event, FUSION_OVERLAY_AXIAL_PANE_KEY)
+    }
+    pointer('pointerDown', 100, 100)
+    pointer('pointerMove', 117, 100)
+    pointer('pointerUp', 117, 100)
+    expect(wrapper.emitted('fusionRegistrationDrag')).toBeUndefined()
+
+    pointer('pointerDown', 100, 100)
+    pointer('pointerMove', 100, 118)
+    pointer('pointerMove', 20, 100)
+    pointer('pointerMove', 99, 100)
+    pointer('pointerMove', 100, 20, 42)
+    pointer('pointerCancel', 101, 100)
+    pointer('pointerUp', 100, 20)
+    const vector = { anchorX: 100, anchorY: 118, currentX: 20, currentY: 100, rotationDeltaDegrees: 90 }
+    expect(wrapper.emitted('fusionRegistrationDrag')).toEqual([
+      [expect.objectContaining({ phase: 'start', anchorX: 100, anchorY: 118 })],
+      [expect.objectContaining({ phase: 'move', ...vector })],
+      [expect.objectContaining({ phase: 'end', ...vector })]
+    ])
+
+    pointer('pointerDown', 150, 100)
+    pointer('pointerCancel', 0, 0)
+    expect(wrapper.emitted('fusionRegistrationDrag')!.at(-1)).toEqual([
+      expect.objectContaining({ phase: 'end', currentX: 150, currentY: 100, deltaX: 0, deltaY: 0, rotationDeltaDegrees: 0 })
+    ])
+    stage.vm.$emit('pointerDown', createPointerEvent('pointerdown', { pointerId: 43, clientX: 45, clientY: 67 }), FUSION_OVERLAY_AXIAL_PANE_KEY)
+    stage.vm.$emit('pointerCancel', createPointerEvent('pointercancel', { pointerId: 43, clientX: 0, clientY: 0 }))
+    expect(wrapper.emitted('fusionRegistrationDrag')!.at(-1)).toEqual([
+      expect.objectContaining({ phase: 'end', subOpType: 'translate', currentX: 45, currentY: 67, deltaX: 0, deltaY: 0 })
+    ])
     wrapper.unmount()
   })
 

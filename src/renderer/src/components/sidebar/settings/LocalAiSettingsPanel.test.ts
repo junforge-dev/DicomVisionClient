@@ -1,11 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import LocalAiSettingsPanel from './LocalAiSettingsPanel.vue'
-import { setApiBaseURL } from '../../../services/apiBase'
-import { setLocalAiSessionAccess } from '../../../services/localAi'
+import { invalidateApiSession, setApiBaseURL } from '../../../services/apiBase'
+import { localAiApi, setLocalAiSessionAccess } from '../../../services/localAi'
 import { setCtAiEnabled } from '../../../composables/ui/ctAiPreference'
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import type { ManagedInstallProgress, ManagedTool } from '@shared/localAi'
+import { BACKEND_RESTART, createBackendRestartGuard } from '../../../composables/workspace/core/backendRestart'
 
 const runtime = vi.hoisted(() => ({ localAi: null as null | { getSessionAccess: ReturnType<typeof vi.fn>; configureEnvironment: ReturnType<typeof vi.fn>;
   installWithProgress?: ReturnType<typeof vi.fn>; installTotalSeg?: ReturnType<typeof vi.fn>; installRadiomics?: ReturnType<typeof vi.fn>; installNodules?: ReturnType<typeof vi.fn>; cancelManagedInstall?: ReturnType<typeof vi.fn> } }))
@@ -24,6 +25,30 @@ function progressFixture() {
 }
 
 describe('managed install progress', () => {
+  it('prevents native restarts during an active task or draft, then allows an explicit choice', async () => {
+    const { bridge } = progressFixture()
+    setCtAiEnabled(true)
+    const guard = createBackendRestartGuard(() => false)
+    const pending = () => true
+    guard.blockers.add(pending)
+    const wrapper = mount(LocalAiSettingsPanel, { global: { provide: { [BACKEND_RESTART]: guard } } })
+    try {
+      const configure = wrapper.get('[data-testid="ai-configure"]')
+      expect(wrapper.find('[data-testid="restart-blocked"]').exists()).toBe(true)
+      for (const name of ['ai-configure', 'radiomics-install', 'nodules-install', 'totalseg-install']) {
+        const button = wrapper.get('[data-testid="' + name + '"]')
+        expect(button.attributes('disabled')).toBeDefined()
+        await button.trigger('click')
+      }
+      expect(bridge.configureEnvironment).not.toHaveBeenCalled()
+      expect(bridge.installWithProgress).not.toHaveBeenCalled()
+      guard.blockers.delete(pending)
+      await flushPromises()
+      expect(configure.attributes('disabled')).toBeUndefined()
+      await configure.trigger('click')
+      expect(bridge.configureEnvironment).toHaveBeenCalledOnce()
+    } finally { wrapper.unmount() }
+  })
   it.each(['totalseg', 'radiomics', 'nodules'] as const)('replaces an earlier %s failure with the cancelled retry outcome', async tool => {
     const {bridge, installs} = progressFixture()
     const prefs = useUiPreferences(), previousLocale = prefs.locale.value
@@ -90,18 +115,20 @@ describe('managed install progress', () => {
     } finally { wrapper.unmount() }
   })
 
-  it('accepts an approved native restart but never renders late bytes from the previous origin', async () => {
+  it.each(['new port', 'same port'])('accepts an approved native restart without showing late data on %s', async mode => {
     setApiBaseURL('http://127.0.0.1:8600/api/v1')
     const {bridge,installs} = progressFixture()
     const wrapper = mount(LocalAiSettingsPanel)
     try {
       await wrapper.get('[data-testid=radiomics-install]').trigger('click')
-      setApiBaseURL('http://127.0.0.1:8601/api/v1')
+      const next = mode === 'new port' ? 'http://127.0.0.1:8601' : 'http://127.0.0.1:8600'
+      if (mode === 'new port') setApiBaseURL(next + '/api/v1')
+      else invalidateApiSession()
       installs[0].emit({stage:'python',received:100,total:100})
       await flushPromises()
       expect(wrapper.find('[data-testid=radiomics-progress]').exists()).toBe(false)
       expect(bridge.cancelManagedInstall).not.toHaveBeenCalled()
-      bridge.getSessionAccess.mockResolvedValue({backendOrigin:'http://127.0.0.1:8601',capability:'ab'.repeat(32)})
+      bridge.getSessionAccess.mockResolvedValue({backendOrigin:next,capability:'ab'.repeat(32)})
       vi.stubGlobal('fetch',vi.fn(async () => Response.json({versions:{PyRadiomics:'3.1.0'},preset:'CT-native-25HU-v1'})))
       installs[0].finish(true); await flushPromises()
       expect(wrapper.get('[data-testid=radiomics-status]').text()).toContain('3.1.0')
@@ -251,6 +278,30 @@ describe('AI environment settings with CT AI enabled', () => {
     expect(fetcher.mock.calls.at(-1)?.[0]).toMatch(/\/probe$/)
     expect(wrapper.text()).toContain('2.18.0'); expect(wrapper.text()).toContain('mps'); wrapper.unmount()
   })
+  it('keeps the current session and review state when the native environment selection is cancelled', async () => {
+    setApiBaseURL('http://127.0.0.1:8600/api/v1')
+    setLocalAiSessionAccess('ab'.repeat(32))
+    setCtAiEnabled(true)
+    const authority = localAiApi.authority!.value
+    const bridge = { configureEnvironment: vi.fn(async () => false), getSessionAccess: vi.fn() }
+    runtime.localAi = bridge
+    const fetcher = vi.fn(async () => Response.json(caps))
+    vi.stubGlobal('fetch', fetcher)
+    const wrapper = mount(LocalAiSettingsPanel)
+    try {
+      await wrapper.get('[data-testid=ai-probe]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('2.18.0')
+      fetcher.mockClear()
+      await wrapper.get('[data-testid=ai-configure]').trigger('click')
+      await flushPromises()
+      expect(bridge.configureEnvironment).toHaveBeenCalledOnce()
+      expect.soft(localAiApi.authority!.value).toBe(authority)
+      expect.soft(bridge.getSessionAccess).not.toHaveBeenCalled()
+      expect.soft(fetcher).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('2.18.0')
+    } finally { wrapper.unmount() }
+  })
   it('native configure uses argument-free bridge, reacquires access, then probes', async () => {
     setApiBaseURL('http://127.0.0.1:8600/api/v1')
     runtime.localAi = { configureEnvironment: vi.fn(async () => {}), getSessionAccess: vi.fn(async () => ({ backendOrigin: 'http://127.0.0.1:8600', capability: 'ab'.repeat(32) })) }
@@ -261,6 +312,33 @@ describe('AI environment settings with CT AI enabled', () => {
     expect(runtime.localAi.configureEnvironment).toHaveBeenCalledWith()
     expect(runtime.localAi.getSessionAccess).toHaveBeenCalledWith()
     expect(fetcher.mock.calls.at(-1)?.[0]).toMatch(/\/probe$/); wrapper.unmount()
+  })
+  it.each(['unchanged', 'renewed', 'unavailable'])('preserves review only for a reselected, identical native session (%s)', async mode => {
+    const backendOrigin = 'http://127.0.0.1:8600'
+    setApiBaseURL(backendOrigin + '/api/v1')
+    setCtAiEnabled(true)
+    setLocalAiSessionAccess('ab'.repeat(32))
+    const authority = localAiApi.authority!.value
+    const bridge = {
+      configureEnvironment: vi.fn(async () => true),
+      getSessionAccess: vi.fn(async () => {
+        if (mode === 'unavailable') throw new Error('local_ai_unavailable')
+        return { backendOrigin, capability: (mode === 'renewed' ? 'cd' : 'ab').repeat(32) }
+      })
+    }
+    runtime.localAi = bridge
+    const fetcher = vi.fn(async () => Response.json(caps))
+    vi.stubGlobal('fetch', fetcher)
+    const wrapper = mount(LocalAiSettingsPanel)
+    try {
+      await wrapper.get('[data-testid=ai-configure]').trigger('click')
+      await flushPromises()
+      expect(bridge.getSessionAccess).toHaveBeenCalledOnce()
+      if (mode === 'unchanged') expect(localAiApi.authority!.value).toBe(authority)
+      else expect(localAiApi.authority!.value).not.toBe(authority)
+      if (mode === 'unavailable') expect(fetcher).not.toHaveBeenCalled()
+      else expect(fetcher).toHaveBeenCalledOnce()
+    } finally { wrapper.unmount() }
   })
   it('does not restore readiness after access is revoked during a probe', async () => {
     setApiBaseURL('http://127.0.0.1:8600/api/v1'); setLocalAiSessionAccess('ab'.repeat(32))

@@ -100,5 +100,5 @@ if (!args.skipVerify) {
     '--notarized', signingPlan.notarizeEnabled ? 'yes' : 'no',
     '--smoke', 'never'
   ])
-  console.log('Artifact structure verified. Interactive startup must be checked separately.')
+  console.log('ZIP and DMG matched. To test an isolated launch, run node scripts/verify-mac-artifact.mjs --arch ' + args.arch + ' --smoke always')
 }

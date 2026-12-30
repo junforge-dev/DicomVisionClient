@@ -1,4 +1,4 @@
-import { formatWindowNumber } from '../../../utils/windowValue'
+import { formatWindowBounds, formatWindowNumber } from '../../../utils/windowValue'
 import { normalizePseudocolorPresetKey } from '../../../constants/pseudocolor'
 import type { ViewerTabItem, WindowLevelInfo } from '../../../types/viewer'
 
@@ -40,7 +40,7 @@ export function applyMontageWindowInfoToTab(
     initialWindowInfo,
     currentWindowInfo: normalized,
     windowLabel: normalized.sourceVoiLut ? 'VOI LUT' : isPet
-      ? `${petUnitLabel} ${petWindowMin.toFixed(2)}-${petWindowMax.toFixed(2)}`
+      ? `${petUnitLabel} ${formatWindowBounds(petWindowMin, petWindowMax).join('-')}`
       : `WW ${formatWindowNumber(ww)} / WL ${formatWindowNumber(wl)}`,
     ...(tab.petInfo
       ? {

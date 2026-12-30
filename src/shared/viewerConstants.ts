@@ -49,6 +49,9 @@ export const VIEWPORT_DEFAULT_SIZE = {
   height: 720
 } as const
 
+// Part of the drag protocol. Keep in sync with the server's zoom operation.
+export const ZOOM_DRAG_LOG_SENSITIVITY = 3.2
+
 export const VIEWPORT_ZOOM_LIMITS = {
   min: 0.5,
   max: 3

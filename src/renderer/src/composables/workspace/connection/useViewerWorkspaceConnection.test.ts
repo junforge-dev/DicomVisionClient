@@ -40,6 +40,7 @@ function createSocketHarness() {
   const socketEvents = createEventTarget()
   const managerEvents = createEventTarget()
   const socket = {
+    disconnect: vi.fn(),
     on: socketEvents.on,
     off: socketEvents.off,
     io: {
@@ -50,7 +51,7 @@ function createSocketHarness() {
 
   connectSocketMock.mockReturnValue(socket)
   getSocketMock.mockReturnValue(socket)
-  return { managerEvents, socketEvents }
+  return { managerEvents, socketEvents, socket }
 }
 
 function createConnectionHarness() {
@@ -81,6 +82,35 @@ afterEach(() => {
 })
 
 describe('useViewerWorkspaceConnection reconnect lifecycle', () => {
+  it('retires the previous transport without disconnecting an unrelated current socket', () => {
+    const own = createSocketHarness()
+    const { connection } = createConnectionHarness()
+    connection.connectBackend()
+    connection.cleanupSocketListeners(true)
+    expect(own.socket.disconnect).toHaveBeenCalledOnce()
+    connection.connectBackend()
+    const other = createSocketHarness()
+    connection.cleanupSocketListeners(true)
+    expect(other.socket.disconnect).not.toHaveBeenCalled()
+  })
+
+  it('rejects callbacks captured before disconnect, same-socket reconnect or cleanup', () => {
+    const { socketEvents } = createSocketHarness()
+    const { callbacks, connection } = createConnectionHarness()
+    connection.connectBackend()
+    socketEvents.emit('connect')
+    const previous = [...socketEvents.listeners.get('hover_info')!][0]
+    socketEvents.emit('disconnect')
+    previous({ viewId: 'a', displayText: 'disconnected' })
+    socketEvents.emit('connect')
+    previous({ viewId: 'a', displayText: 'earlier' })
+    socketEvents.emit('hover_info', { viewId: 'a', displayText: 'current' })
+    const current = [...socketEvents.listeners.get('hover_info')!][0]
+    connection.cleanupSocketListeners()
+    current({ viewId: 'a', displayText: 'unmounted' })
+    expect(callbacks.onHoverInfo.mock.calls).toEqual([[{ viewId: 'a', displayText: 'current' }]])
+  })
+
   it('reports disconnect and reconnect states and asks the workspace to rebind views', () => {
     const { managerEvents, socketEvents } = createSocketHarness()
     const { callbacks, connection } = createConnectionHarness()
@@ -119,8 +149,9 @@ describe('useViewerWorkspaceConnection reconnect lifecycle', () => {
     connection.connectBackend()
 
     expect(socketEvents.listeners.get('connect')).toHaveLength(1)
-    expect(socketEvents.listeners.get('image_update')).toHaveLength(1)
+    expect(socketEvents.listeners.get('image_update')?.size ?? 0).toBe(0)
     socketEvents.emit('connect')
+    expect(socketEvents.listeners.get('image_update')).toHaveLength(1)
     managerEvents.emit('reconnect')
     expect(callbacks.onConnected).toHaveBeenCalledTimes(1)
   })

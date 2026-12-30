@@ -1,5 +1,8 @@
 ﻿<script setup lang="ts">
+import { pacsAvailable } from '../../platform/webPacs'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { viewerDiagnostic } from '../../services/viewerDiagnostic'
+import { hasValidWindow, readWindowValues } from '../../utils/windowValue'
 import AppIcon from '../AppIcon.vue'
 import { PSEUDOCOLOR_PRESET_OPTIONS } from '../../constants/pseudocolor'
 import { UI_THEME_PRESETS, type UiThemePreset } from '../../constants/uiThemes'
@@ -29,6 +32,7 @@ import {
 import { canChooseCustomExportDirectory, chooseCustomExportDirectory, getDefaultExportLocationLabel, openExportLocation } from '../../platform/exporting'
 import { viewerRuntime } from '../../platform/runtime'
 import ExportSettingsPanel from './settings/ExportSettingsPanel.vue'
+import PreferencesStorageWarning from './settings/PreferencesStorageWarning.vue'
 import PacsSettingsPanel from './settings/PacsSettingsPanel.vue'
 import LocalAiSettingsPanel from './settings/LocalAiSettingsPanel.vue'
 import MprLayoutMenuPanel from '../workspace/shell/MprLayoutMenuPanel.vue'
@@ -175,7 +179,7 @@ const SETTINGS_SECTION_SEARCH_ALIASES: Record<SettingsSection, string[]> = {
   hangingProtocol: ['挂片协议', '挂片', '布局规则', 'hanging', 'protocol', 'layout', 'rule'],
   dicomTags: ['dicom tag', 'tag', '标签', '元数据', '修改', '保存位置', 'metadata', 'edit', 'save'],
   qa: ['qa', '质控', '质量', 'mtf', '水模', 'phantom', 'water', 'quality'],
-  dicomExport: ['dicom导出', '导出', '保存', '位置', 'dicom', 'export', 'save', 'location'],
+  dicomExport: ['dicom导出', 'png', '四角信息', 'corner', '测量', 'measurements', '标注', 'annotations', '导出', '保存', '位置', 'dicom', 'export', 'save', 'location'],
   deidentifyExport: ['元数据', '字段', '脱敏', '匿名', '隐私', 'metadata', 'fields', 'deidentify', 'de-identify', 'anonymize', 'anonymous', 'privacy'],
   displayCrosshair: ['十字线', 'mpr', 'crosshair', 'axis', '定位线'],
   displayCornerInfo: ['四角信息', '角标', '患者信息', 'corner', 'corner info', 'overlay', 'patient', 'tag'],
@@ -492,6 +496,7 @@ const sections = computed<SettingsNavItem[]>(() => [
 ])
 
 function isSettingsSection(value: string | null | undefined): value is SettingsSection {
+  if (value === 'pacs' && !pacsAvailable) return false
   return Boolean(value && sections.value.some((section) => section.key === value))
 }
 
@@ -521,9 +526,9 @@ const navigationGroups = computed<SettingsNavGroup[]>(() => {
     {
       key: 'dataSource',
       title: isZh.value ? '数据源' : 'Data Sources',
-      subtitle: isZh.value ? '本地与 PACS' : 'Local and PACS',
-      icon: 'pacs',
-      items: [getSection('pacs'), getSection('localAi')]
+      subtitle: pacsAvailable ? (isZh.value ? '本地与 PACS' : 'Local and PACS') : getSection('localAi').title,
+      icon: pacsAvailable ? 'pacs' : 'segmentation',
+      items: pacsAvailable ? [getSection('pacs'), getSection('localAi')] : [getSection('localAi')]
     },
     {
       key: 'display',
@@ -605,6 +610,7 @@ const areAllCustomPresetsSelected = computed(() => (
   displayCustomWindowPresets.value.every((preset) => selectedCustomPresetIdSet.value.has(preset.id))
 ))
 const canAddCustomWindowPreset = computed(() => displayCustomWindowPresets.value.length < MAX_CUSTOM_WINDOW_PRESETS)
+const customWindowValues = computed(() => readWindowValues(customPresetWw.value, customPresetWl.value))
 const customPresetLimitLabel = computed(() => `${displayCustomWindowPresets.value.length}/${MAX_CUSTOM_WINDOW_PRESETS}`)
 const hangingProtocolRuleCountLabel = computed(() => `${hangingProtocolRules.value.length}/${MAX_HANGING_PROTOCOL_RULES}`)
 const canAddHangingProtocolRule = computed(() => hangingProtocolRules.value.length < MAX_HANGING_PROTOCOL_RULES)
@@ -1715,7 +1721,7 @@ async function handleChooseTagEditSaveLocation(): Promise<void> {
       desktopDirectory: selectedDirectory.desktopDirectory
     })
   } catch (error) {
-    console.error('Failed to choose DICOM tag edit save location.', error)
+    console.error(viewerDiagnostic('Failed to choose DICOM tag edit save location.', error))
     tagEditSaveLocationError.value = isZh.value ? '选择保存位置失败。' : 'Failed to choose save location.'
   } finally {
     isChoosingTagEditSaveLocation.value = false
@@ -1805,6 +1811,9 @@ function resetLanguageSection(): void {
 function resetWindowPresetSection(): void {
   const customPresetIds = displayCustomWindowPresets.value.map((preset) => preset.id)
   if (customPresetIds.length) {
+    if (!window.confirm(isZh.value
+      ? `恢复默认将删除全部 ${customPresetIds.length} 个自定义窗模板。继续吗？`
+      : `Resetting will delete all custom window presets (${customPresetIds.length}). Continue?`)) return
     removeCustomWindowPresets(customPresetIds)
   }
   selectedWindowPresetId.value = systemWindowPresets[0]?.id ?? 'lung'
@@ -1874,6 +1883,10 @@ function resetDeidentifyExportSection(): void {
 }
 
 function resetHangingProtocolSection(): void {
+  const count = hangingProtocolRules.value.length
+  if (count && !window.confirm(isZh.value
+    ? `恢复默认将删除全部 ${count} 条挂片规则。继续吗？`
+    : `Resetting will delete all hanging protocol rules (${count}). Continue?`)) return
   setHangingProtocolRules([])
   hangingProtocolName.value = ''
   hangingProtocolModality.value = 'CT'
@@ -1948,16 +1961,17 @@ function handleLocaleChange(nextLocale: AppLocale): void {
 }
 
 function handleAddCustomWindowPreset(): void {
-  if (!canAddCustomWindowPreset.value) {
+  const values = customWindowValues.value
+  if (!canAddCustomWindowPreset.value || !values) {
     return
   }
 
   const nextId = addCustomWindowPreset({
     zhName: customPresetZhName.value,
     enName: customPresetEnName.value,
-    ww: Number.parseFloat(customPresetWw.value),
-    wl: Number.parseFloat(customPresetWl.value)
+    ...values
   })
+  if (!nextId) return
 
   selectedWindowPresetId.value = nextId
   customPresetZhName.value = ''
@@ -2008,7 +2022,7 @@ onMounted(async () => {
   try {
     tagEditSaveDefaultLocationLabel.value = await getDefaultExportLocationLabel()
   } catch (error) {
-    console.error('Failed to resolve DICOM tag edit default save location.', error)
+    console.error(viewerDiagnostic('Failed to resolve DICOM tag edit default save location.', error))
     tagEditSaveDefaultLocationLabel.value = ''
   }
 })
@@ -2052,6 +2066,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <PreferencesStorageWarning />
         <div class="settings-dialog-layout relative grid min-h-0 flex-1 overflow-hidden">
           <aside class="theme-shell-panel-soft flex min-h-0 flex-col overflow-hidden border-b md:border-b-0 md:border-r">
             <div class="settings-nav-search-wrap shrink-0 px-3 py-3">
@@ -2324,6 +2339,7 @@ onBeforeUnmount(() => {
                               <button
                                 type="button"
                                 role="checkbox"
+                                :aria-label="getWindowPresetLabel(preset)"
                                 class="grid h-8 w-8 shrink-0 place-items-center rounded-xl border transition"
                                 :class="selectedCustomPresetIdSet.has(preset.id) ? 'border-[var(--theme-accent)] bg-[color:color-mix(in_srgb,var(--theme-accent)_18%,transparent)] text-[var(--theme-accent)]' : 'border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] text-transparent hover:border-[var(--theme-border-strong)]'"
                                 :aria-checked="selectedCustomPresetIdSet.has(preset.id)"
@@ -2334,12 +2350,14 @@ onBeforeUnmount(() => {
                               <button
                                 type="button"
                                 role="radio"
+                                :disabled="!hasValidWindow(preset)"
                                 :aria-checked="selectedWindowPresetId === preset.id"
                                 class="min-w-0 flex-1 text-left"
                                 @click="selectedWindowPresetId = preset.id"
                               >
                                 <div class="truncate text-sm font-semibold text-[var(--theme-text-primary)]">{{ getWindowPresetLabel(preset) }}</div>
-                                <div class="mt-1 text-xs text-[var(--theme-text-secondary)]">WW {{ preset.ww }} / WL {{ preset.wl }}</div>
+                                <div v-if="hasValidWindow(preset)" class="mt-1 text-xs text-[var(--theme-text-secondary)]">WW {{ preset.ww }} / WL {{ preset.wl }}</div>
+                                <div v-else class="mt-1 text-xs text-[var(--theme-text-secondary)]">{{ isZh ? '窗宽或窗位无效' : 'Invalid width or level' }}</div>
                               </button>
                               <AppIcon v-if="selectedWindowPresetId === preset.id" name="check" :size="16" class="shrink-0 text-[var(--theme-accent)]" />
                             </div>
@@ -2367,19 +2385,22 @@ onBeforeUnmount(() => {
                           </label>
                           <label class="block">
                             <span class="mb-2 block text-xs font-semibold uppercase tracking-[0.16em] text-[var(--theme-text-muted)]">{{ copy.ww }}</span>
-                            <input v-model="customPresetWw" type="number" class="w-full rounded-2xl border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-4 py-3 text-sm text-[var(--theme-text-primary)] outline-none transition placeholder:text-[var(--theme-text-muted)] focus:border-[var(--theme-border-strong)] disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canAddCustomWindowPreset" />
+                            <input v-model="customPresetWw" type="number" required step="any" class="w-full rounded-2xl border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-4 py-3 text-sm text-[var(--theme-text-primary)] outline-none transition placeholder:text-[var(--theme-text-muted)] focus:border-[var(--theme-border-strong)] disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canAddCustomWindowPreset" />
                           </label>
                           <label class="block">
                             <span class="mb-2 block text-xs font-semibold uppercase tracking-[0.16em] text-[var(--theme-text-muted)]">{{ copy.wl }}</span>
-                            <input v-model="customPresetWl" type="number" class="w-full rounded-2xl border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-4 py-3 text-sm text-[var(--theme-text-primary)] outline-none transition placeholder:text-[var(--theme-text-muted)] focus:border-[var(--theme-border-strong)] disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canAddCustomWindowPreset" />
+                            <input v-model="customPresetWl" type="number" required step="any" class="w-full rounded-2xl border border-[var(--theme-border-soft)] bg-[var(--theme-surface-card)] px-4 py-3 text-sm text-[var(--theme-text-primary)] outline-none transition placeholder:text-[var(--theme-text-muted)] focus:border-[var(--theme-border-strong)] disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canAddCustomWindowPreset" />
                           </label>
                         </div>
 
                         <div v-if="!canAddCustomWindowPreset" class="mt-3 rounded-2xl border border-[color:color-mix(in_srgb,var(--theme-accent-warm)_30%,var(--theme-border-soft))] bg-[color:color-mix(in_srgb,var(--theme-accent-warm)_10%,transparent)] px-4 py-3 text-xs leading-5 text-[var(--theme-text-secondary)]">
                           {{ isZh ? `最多只能保留 ${MAX_CUSTOM_WINDOW_PRESETS} 个自定义模板。` : `Up to ${MAX_CUSTOM_WINDOW_PRESETS} custom templates can be saved.` }}
                         </div>
+                        <div v-else-if="!customWindowValues" role="status" class="mt-3 text-xs text-[var(--theme-text-secondary)]">
+                          {{ isZh ? '请填写大于 0 的窗宽和有效的窗位。' : 'Enter a width greater than zero and a numeric level.' }}
+                        </div>
                         <div class="mt-4 flex flex-wrap gap-2">
-                          <button type="button" class="theme-button-primary rounded-2xl px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canAddCustomWindowPreset" @click="handleAddCustomWindowPreset">{{ copy.addTemplate }}</button>
+                          <button type="button" class="theme-button-primary rounded-2xl px-4 py-2 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-50" :disabled="!canAddCustomWindowPreset || !customWindowValues" @click="handleAddCustomWindowPreset">{{ copy.addTemplate }}</button>
                         </div>
                       </div>
                     </div>
@@ -2544,7 +2565,7 @@ onBeforeUnmount(() => {
                 </template>
 
                 <template v-else-if="activeSection === 'dicomExport'">
-                  <ExportSettingsPanel mode="dicom" />
+                  <ExportSettingsPanel />
                 </template>
 
                 <template v-else-if="activeSection === 'qa'">

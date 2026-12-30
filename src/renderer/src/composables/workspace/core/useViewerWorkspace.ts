@@ -1,11 +1,24 @@
+import { boundedZoom, fittedScale, zoomRange } from '../views/zoomRange'
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type ComputedRef, type Ref } from 'vue'
-import { LOCAL_AI_TARGET } from '../../segmentation/useLocalAi'
+import { checkedClipToken, clipOrigin, type ClipStroke } from '../volume/volumeClipFrame'
+import { viewerDiagnostic } from '../../../services/viewerDiagnostic'
+import { formatWindowBounds, parseWindowPresetValue } from '../../../utils/windowValue'
+import { LOCAL_AI_TARGET } from '../../segmentation/localAiTarget'
 import { ORGAN_MASKS, useOrganMasks } from '../../segmentation/useOrganMasks'
 import { WORKSPACE_DOCUMENT, useWorkspaceDocumentAccess } from './workspaceDocumentAccess'
+import { BACKEND_RESTART, createBackendRestartGuard } from './backendRestart'
 import { createStackWorkspaceStaging } from './stackWorkspaceStaging'
-import { getWorkspaceId, pinWorkspaceRequest } from '../../../services/workspaceIdentity'
+import { registrationTarget } from '../export/fusionRegistrationSource'
+import { useFusionRegistrationLoad } from '../export/useFusionRegistrationLoad'
+import { useSessionRegistrationSave } from '../export/useSessionRegistrationSave'
+import { getWorkspaceId, onWorkspaceIdRotation, pinWorkspaceRequest } from '../../../services/workspaceIdentity'
+import { acknowledgeRegistration, currentRegistration, onDicomRegistrationStart } from '../../../services/dicomRegistration'
+import { invalidateApiSession } from '../../../services/apiBase'
+import { createDicomLoadNotices } from './dicomLoadNotices'
+import { webUploadError } from '../../../platform/webUploadError'
 import type { SliceHeader } from '../../../rendering/slice/protocol'
-import { acceptNumericMetrics, acceptSlice, applyLocalSliceOperation, clientSlicesEnabled, getSliceViewport, isClientSlicesEnabled, releaseSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from '../../../rendering/slice/runtime'
+import { acceptNumericMetrics, acceptSlice, applyLocalSliceOperation, cancelLocalSliceDrag, clientSlicesEnabled, discardPendingMprBatches, getSliceViewport, hoverSlice, isClientSlicesEnabled, missingStackInstance, releaseSliceViewport, rollbackRemoteStackNavigation, slicePresentation, subscribeSliceErrors, subscribeSlices } from '../../../rendering/slice/runtime'
+import { createCompareSliceNavigation } from '../slices/compareSliceNavigation'
 import {
   DRAG_ACTION_TYPES,
   STACK_DEFAULT_OPERATION,
@@ -13,21 +26,29 @@ import {
   type ViewOperationType,
   VIEW_OPERATION_TYPES
 } from '@shared/viewerConstants'
-import { DESKTOP_DEV_BACKEND_ORIGIN } from '@shared/appConfig'
-import type { DicomUploadProgress, LoadFolderResponse } from '../../../services/typedApi'
+import { DESKTOP_DEV_BACKEND_ORIGIN, DESKTOP_STARTUP_TIMEOUT_MS } from '@shared/appConfig'
+import { createMprGesturePreview, MPR_GESTURE_PREVIEW } from '../segmentation/mprGesturePreview'
+import { wireMprSegmentationConfig } from '../../measurements/mprSegmentationThreshold'
+import { petRangeRequest, petAutoRange, petWindowGuard, petWindowTarget } from '../operations/petIntensityRange'
+import { deliveryVersion, interruptSegmentation, MPR_SEGMENTATION_OFFLINE, segmentationOffline, segmentationRejected, segmentationRejectionText, settleSegmentation, type SegmentationDelivery } from '../segmentation/mprSegmentationDelivery'
+import { DRAWING_WARNING, getDrawingFrameIdentity, getPresentedFrameIdentity, getPresentedMprDataVersion } from '../../../rendering/presentedExportFrame'
+import { rejectAnnotationEdit } from '../../annotations/annotationEditor'
+import type { DicomUploadProgress, LoadFolderResponse, postDicomUpload } from '../../../services/typedApi'
 import {
   bindViewSilentlyWithAck,
+  emitCheckedDrawing,
+  submitMprSegmentation,
   emitFourDPlaybackFps,
   emitFourDPlaybackStart,
   emitFourDPlaybackStop,
   emitMprCrosshairState,
   emitViewOperation as emitSocketViewOperation,
   emitViewOperationWithAck,
+  rebindViewTransport,
   type ViewOperationInput,
   type ViewOperationPayload
 } from '../../../services/socket'
 import {
-  COMPARE_STACK_PANE_KEYS,
   FUSION_CT_AXIAL_PANE_KEY,
   FUSION_PANE_KEYS,
   FUSION_OVERLAY_AXIAL_PANE_KEY,
@@ -50,13 +71,18 @@ import {
   resolveFusionPaneKey,
   resolveMprResetOperationViewIds,
   resolveOperationTargets,
+  resolveViewportPetTarget,
+  selectedPetPaneViewId,
+  resolveVolumeTarget,
+  canRemoveVolumeBed,
   resolveRotate3dResetViewId,
   resolveViewIdForTabViewport,
   usesContinuousDragPreview
 } from '../views/viewerViewportTargets'
 import { withViewSyncValue } from '../sync/viewSyncConfig'
+import { retainWindowTargets, windowGuard } from '../sync/windowSync'
 import { shouldRenderOnViewportReady } from './viewportReadyRender'
-import { petDisplayReset } from '../operations/petDisplayReset'
+import { automaticPetLowerBound, petDisplayReset } from '../operations/petDisplayReset'
 import {
   applyPseudocolorToTabTargets,
   applyTransformPatchToTabTargets,
@@ -77,7 +103,7 @@ import {
   initializeThreeDTransport,
   restartThreeDWebRtcTransports
 } from '../../../services/threeDWebRtcTransport'
-import { useViewerWorkspaceHover, type HoverCornerSample } from '../hover/useViewerWorkspaceHover'
+import { useViewerWorkspaceHover, type HoverCornerSample, type HoverViewportChange } from '../hover/useViewerWorkspaceHover'
 import { getTabViewportCrosshairGeometry } from '../views/mprFrameGeometry'
 import {
   resolveOptimisticMprCrosshairCenter,
@@ -86,8 +112,12 @@ import {
   type ActiveMprCrosshairDragLock,
   type IncomingMprViewportUpdate
 } from '../views/mprInteractionGuard'
-import { resolveLocalAiDisplayTarget, useViewerWorkspaceViews } from '../views/useViewerWorkspaceViews'
+import {
+  getImageUpdateRenderRevision, normalizeImageUpdateRenderIntent, resolveLocalAiDisplayTarget, useViewerWorkspaceViews
+} from '../views/useViewerWorkspaceViews'
 import { MPR_VIEWPORT_KEYS } from '../views/fourDPhaseState'
+import { createFusionReading, FUSION_READING } from '../views/fusionReading'
+import { createMprSlabReading, MPR_SLAB_READING, type SamplingReceipt } from '../views/mprSlabReading'
 import { createKeyedLatestRequestGuard, createLatestRequestGuard } from '../requests/latestRequest'
 import {
   createLayoutTemplateFromHangingProtocolRule,
@@ -95,7 +125,7 @@ import {
 } from '../layout/hangingProtocolRules'
 import { mergeLoadedFolderSeries } from './folderSeriesMerge'
 import { isLayoutStackDropSeriesSupported, resolveLayoutStackDropSeries } from './layoutDropSeries'
-import { createResizeRenderScheduler } from './resizeRenderScheduler'
+import { createResizeRenderScheduler, VIEW_RESIZE_BUSY } from './resizeRenderScheduler'
 import { createFusionAlphaCommitScheduler } from './fusionAlphaCommitScheduler'
 import {
   createMprInteractionOperationScheduler,
@@ -104,7 +134,8 @@ import {
 import { isViewerPerfDebugEnabled } from './viewerPerfDebug'
 import { applyMtfAnalysisResultToTabs, buildMtfAnalysisRequest, matchesMtfPlane } from './mtfAnalysisState'
 import { parseSliceLabel } from '../slices/useKeySliceStars'
-import { resolveInitialSeriesViewType, resolvePrimaryTwoDimensionalViewType } from '../views/seriesViewSupport'
+import { requestKeySliceIdentity, useKeySliceNavigation } from '../slices/useKeySliceNavigation'
+import { isFourDSourceConflict, resolveInitialSeriesViewType, resolvePrimaryTwoDimensionalViewType } from '../views/seriesViewSupport'
 import {
   DEFAULT_MONTAGE_TRANSFORM,
   normalizeMontageTransform,
@@ -116,6 +147,7 @@ import {
   type DicomDropInput,
   type DicomLoadSelection,
   type DicomLoadSource,
+  type DicomUploadItem,
   type WebUploadPickMode
 } from '../../../platform/runtime'
 import {
@@ -131,6 +163,7 @@ import {
   createDefaultVolumeRenderOptions,
   createDefaultMprMipConfig,
   createDefaultMprSegmentationConfig,
+  supportsHuInterval,
   createDefaultMprSegmentationPanelState,
   normalizeMprSegmentationConfig,
   normalizeMprSegmentationPanelState,
@@ -141,21 +174,18 @@ import { useUiPreferences } from '../../ui/useUiPreferences'
 import { useUiLocale } from '../../ui/useUiLocale'
 import { useVolumeConfigSync } from '../volume/useVolumeConfigSync'
 import {
-  createDefaultVolumeRenderConfig,
   normalizeVolumePresetKey,
   normalizeVolumeRenderConfig
 } from '../volume/volumeRenderConfig'
 import {
-  createDefaultSurfaceRenderConfig,
   createSurfaceRenderPresetConfig,
+  needsSourceThresholdInput,
   normalizeRender3DMode,
   normalizeSurfacePresetKey,
-  normalizeSurfaceRenderConfig
+  normalizeSurfaceRenderConfig,
+  validSurfaceThreshold
 } from '../volume/surfaceRenderConfig'
-import {
-  createVolumeOrientationQuaternion,
-  isVolumeOrientationFace
-} from '../volume/volumeOrientation'
+import { isVolumeOrientationFace } from '../volume/volumeOrientation'
 import type {
   CornerInfo,
   ConnectionState,
@@ -191,7 +221,6 @@ import type {
   ViewType,
   WindowLevelInfo,
   SurfaceRenderConfig,
-  VolumeClipMode,
   VolumeRenderConfig,
   VolumeRenderOptions,
   WorkspaceReadyPayload
@@ -218,7 +247,23 @@ const TRACKPAD_SCROLL_STEP_PX = 36
 const TRACKPAD_MOUSE_WHEEL_NOTCH_PX = 80
 const TRACKPAD_PINCH_END_DELAY_MS = 120
 
+type ViewportWheelInput = number | {
+  viewportKey: string
+  deltaY: number
+  exact?: boolean
+  compareSlice?: number
+  deltaX?: number
+  deltaMode?: number
+  ctrlKey?: boolean
+  canvasX?: number
+  canvasY?: number
+  canvasWidth?: number
+  canvasHeight?: number
+  onFourDScrollRejected?: () => void
+}
+
 interface ViewerWorkspaceState {
+  workspaceEpoch: Ref<number>
   activeOperation: Ref<string>
   activeTab: ComputedRef<ViewerTabItem | null>
   activeTabKey: Ref<string>
@@ -229,7 +274,7 @@ interface ViewerWorkspaceState {
   closeOtherTabs: (tabKey: string) => void
   connectionState: Ref<ConnectionState>
   hasSelectedSeries: ComputedRef<boolean>
-  handleViewportWheel: (payload: number | { viewportKey: string; deltaY: number; exact?: boolean; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }) => void
+  handleViewportWheel: (payload: ViewportWheelInput) => void
   handleViewportDrag: (payload: {
     deltaX: number
     deltaY: number
@@ -248,6 +293,7 @@ interface ViewerWorkspaceState {
     deltaX: number
     deltaY: number
     phase: 'start' | 'move' | 'end'
+    interrupted?: boolean
     subOpType: 'translate' | 'rotate'
     viewportKey: string
     anchorX?: number
@@ -267,7 +313,7 @@ interface ViewerWorkspaceState {
     dismissFrameOfReferenceWarning?: boolean
     action?: 'reset' | 'save'
   }) => void
-  handleHoverViewportChange: (payload: { viewportKey: string; x: number | null; y: number | null }) => void
+  handleHoverViewportChange: (payload: HoverViewportChange) => void
   handleMeasurementDraft: (payload: {
     viewportKey: string
     toolType: MeasurementToolType
@@ -277,6 +323,7 @@ interface ViewerWorkspaceState {
   }) => void
   handleMprCrosshair: (payload: MprCrosshairInteractionPayload) => void
   handleMeasurementCreate: (payload: {
+    onUnconfirmed?: () => void
     viewportKey: string
     toolType: MeasurementToolType
     points: MeasurementDraftPoint[]
@@ -304,7 +351,7 @@ interface ViewerWorkspaceState {
   handleMtfSelect: (payload: { mtfId: string | null }) => void
   handleFourDPhaseChange: (payload: { tabKey: string; phaseIndex: number }) => void
   handleFourDFpsChange: (payload: { tabKey: string; fps: number }) => void
-  handleFourDPlaybackChange: (payload: { tabKey: string; isPlaying: boolean }) => void
+  handleFourDPlaybackChange: (payload: { tabKey: string; isPlaying: boolean }) => Promise<boolean>
   handleMontageStateChange: (payload: {
     tabKey: string
     columnCount?: number
@@ -325,13 +372,9 @@ interface ViewerWorkspaceState {
     folderPath?: string
     seriesInstanceUid?: string | null
   }) => Promise<void>
-  handleVolumeConfigChange: (config: VolumeRenderConfig) => void
-  handleSurfaceConfigChange: (config: SurfaceRenderConfig) => void
-  handleVolumeClip: (payload: {
-    viewportKey: string
-    mode: VolumeClipMode | 'reset'
-    points?: MeasurementDraftPoint[]
-  }) => void
+  handleVolumeConfigChange: (config: VolumeRenderConfig, sourceViewId?: string | null) => void
+  handleSurfaceConfigChange: (config: SurfaceRenderConfig, sourceViewId?: string | null) => void
+  handleVolumeClip: (payload: ClipStroke | { viewportKey: string; mode: 'reset' }) => void
   isLoadingFolder: Ref<boolean>
   isSidebarCollapsed: Ref<boolean>
   isViewLoading: Ref<boolean>
@@ -339,8 +382,8 @@ interface ViewerWorkspaceState {
   loadDicomPaths: (paths: string[]) => Promise<void>
   message: Ref<string>
   openSeriesCompare: (sourceSeriesId: string, targetSeriesId: string) => Promise<void>
-  openPetCtFusion: (ctSeriesId: string, petSeriesId: string) => Promise<void>
-  openKeySlice: (seriesId: string, sliceIndex: number) => Promise<void>
+  openPetCtFusion: (ctSeriesId: string, petSeriesId: string, requested?: () => boolean) => Promise<void>
+  openKeySlice: ReturnType<typeof useKeySliceNavigation>['openKeySlice']
   openSeriesView: (seriesId: string, viewType: ViewType, options?: OpenSeriesViewOptions) => Promise<void>
   openLayoutView: (template: ViewerLayoutTemplate) => Promise<void>
   openView: (viewType: ViewType) => Promise<void>
@@ -391,6 +434,8 @@ interface WorkspaceStatusToastOptions {
 }
 
 interface LoadFolderSeriesOptions {
+  // PACS replies can also contain updates to related rows. A hidden PR has no target to open.
+  requestedSeriesId?: string | null
   openFirstSeriesView?: boolean
   selectLoadedSeries?: boolean
 }
@@ -406,12 +451,19 @@ interface DicomUploadToastProgress {
   percent: number | null
 }
 
-export function useViewerWorkspace(): ViewerWorkspaceState {
+type ReviewWebUpload = (
+  files: DicomUploadItem[],
+  origin: string,
+  send: typeof postDicomUpload,
+  ownerSignal: AbortSignal
+) => Promise<LoadFolderResponse | null>
+
+export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWorkspaceState {
   // These operations can be adjusted continuously from sliders/draggers. The UI
   // stays optimistic, while the backend receives only the last value in a burst.
   const VOLUME_CONFIG_DEBOUNCE_MS = 120
   const PREVIEW_PERF_IDLE_GAP_MS = 5000
-  const ROTATE3D_INTERACTION_GUARD_TTL_MS = 2500
+  const VOLUME_UNTAGGED_FRAME_TIMEOUT_MS = 2500
   const FUSION_PET_WINDOW_DRAG_RANGE_FRACTION = 0.01
   // During MPR crosshair drag, incoming render frames may lag behind the pointer.
   // Keep the active viewport locally anchored, with the timer as a missing-end fallback.
@@ -467,7 +519,11 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   let backendConnectionPromise: Promise<void> | null = null
   let removeBackendOriginChangedListener: (() => void) | null = null
   let removeBackendStatusChangedListener: (() => void) | null = null
+  let backendNotice = 0
+  let removeWorkspaceRotationListener: (() => void) | undefined
+  let removeRegistrationListener: (() => void) | undefined
   const mprSegmentationStatsTimeouts = new Map<string, ReturnType<typeof window.setTimeout>>()
+  const petUnitRefreshTimers = new Map<string, number>()
   const selectedSeries = computed(
     () => seriesList.value.find((item) => item.seriesId === selectedSeriesId.value) ?? null
   )
@@ -482,9 +538,11 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     return { ...target, registration }
   })
   provide(LOCAL_AI_TARGET, localAiDisplayTarget)
+  provide(MPR_GESTURE_PREVIEW, createMprGesturePreview(() => activeTab.value))
   const organMasks = useOrganMasks(localAiDisplayTarget, undefined, navigateReviewPoint)
   provide(ORGAN_MASKS, organMasks)
   const backendOwner = () => ({ origin: backendOrigin.value, workspace: getWorkspaceId() })
+  const workspaceEpoch = ref(0)
   let socketOwner: ReturnType<typeof backendOwner> | undefined
   const socketMatchesOwner = () => socketOwner?.origin === backendOrigin.value && socketOwner.workspace === getWorkspaceId()
   const stackStaging = createStackWorkspaceStaging({
@@ -498,7 +556,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     bind: id => socketMatchesOwner() && connectionState.value === 'connected'
       ? bindViewSilentlyWithAck(id) : Promise.resolve(false)
   })
-  provide(WORKSPACE_DOCUMENT,useWorkspaceDocumentAccess({
+  const workspaceDocument = useWorkspaceDocumentAccess({
     captureStack: stackStaging.captureStack, stageStack: stackStaging.stageStack,
     series:seriesList,tabs:viewerTabs,active:activeTabKey,selected:selectedSeriesId,
     externalBusy:computed(()=>isLoadingFolder.value || isViewLoading.value),
@@ -513,10 +571,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         throw new Error(status===409 || status===404 ? 'workspace-changed' : status===429 ? 'workspace-busy' : 'workspace-unavailable')
       }
     },
-    async tags(seriesId,index,signal) {
+    async tags(seriesId,index,signal,expectedDataVersion) {
       const pinned=pinWorkspaceRequest({origin:backendOrigin.value,workspace:getWorkspaceId()},signal)
       const {postApi}=await loadTypedApi()
-      try {return await postApi('GetDicomTagsApiV1DicomTagsPost',{seriesId,index},pinned)}
+      try {return await postApi('GetDicomTagsApiV1DicomTagsPost',{seriesId,index,expectedDataVersion},pinned)}
       catch {throw new Error('workspace-unavailable')}
     },
     async locate(signal) {
@@ -528,7 +586,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       let located=false
       await chooseWorkspaceDirectory(viewerRuntime,()=>backendOrigin.value,async source=>{
         if (!valid()) throw new Error('workspace-changed')
-        const result=await loadDicomSourceData(source,signal,undefined,{origin,workspace})
+        const result = await loadDicomSourceData(source, signal, { origin, workspace })
+        if (!result) return
         if (!valid()) throw new Error('workspace-changed')
         const added=await applyLoadedDicomSeries(result,{selectLoadedSeries:false})
         if (!added.length) throw new Error('workspace-source-missing')
@@ -537,7 +596,18 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return located
     },
     resetViewport:()=>{activeViewportKey.value='single'}
-  }))
+  })
+  provide(WORKSPACE_DOCUMENT, workspaceDocument)
+  provide(BACKEND_RESTART, createBackendRestartGuard(() =>
+    workspaceDocument.busy.value || isLoadingFolder.value || isViewLoading.value || Boolean(statusToast.value?.busy) ||
+    organMasks.working.value || organMasks.batchBusy.value || organMasks.measuring.value || organMasks.detecting.value ||
+    organMasks.locating.value || viewerTabs.value.some(tab => {
+      if (tab.fusionRegistrationDragActive || tab.tagIsLoading || tab.loadingProgress) return true
+      const pose = tab.fusionInfo?.registration
+      // An untouched registration is also marked unsaved by the server.
+      return pose?.saved === false && Boolean(pose.translateRowMm || pose.translateColMm || pose.rotationDegrees)
+    })
+  ))
   const hasSelectedSeries = computed(() => Boolean(selectedSeriesId.value))
 
   watch(
@@ -560,13 +630,24 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   )
 
   let resizeObserver: ResizeObserver | null = null
-  let observedViewerStage: HTMLElement | null = null
+  let observedSurfaces = new Set<HTMLElement>()
   let activeMprCrosshairDragLockTimer: ReturnType<typeof window.setTimeout> | null = null
   const folderLoadRequestGuard = createLatestRequestGuard()
+  const loadNotices = createDicomLoadNotices(statusToast, dismissStatusToast)
   const fourDPlaybackStartTokens = new Map<string, symbol>()
+  const requestedPlayback = new Map<string, symbol>()
+  let playbackFailureId: number | undefined
+  function dismissPlaybackFailure(): void {
+    if (playbackFailureId === statusToast.value?.id && playbackFailureId !== undefined) dismissStatusToast()
+    playbackFailureId = undefined
+  }
+  watch(activeTabKey, dismissPlaybackFailure, { flush: 'sync' })
   const FOUR_D_SHARED_MPR_OPERATION_TYPES = new Set<string>()
   const activeMprCrosshairDragLock = ref<ActiveMprCrosshairDragLock | null>(null)
-  let fusionPetWindowDragOriginMax: number | null = null
+  let fusionPetWindowDrag: { viewId: string; interactionId: string; originMax: number } | null = null
+  watch([activeTabKey, () => activeTab.value?.fusionInfo?.petUnit], () => {
+    fusionPetWindowDrag = null
+  }, { flush: 'sync' })
 
   function dismissStatusToast(): void {
     if (statusToastTimer != null) {
@@ -610,9 +691,26 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
   }
 
-  function getLayoutSlotLoadedToastMessage(): string {
-    return locale.value === 'zh-CN' ? '布局视口已加载' : 'Layout slot loaded'
+  function notifyLayoutSlotLoaded(tabKey: string): void {
+    if (activeTabKey.value !== tabKey || loadNotices.owns('upload-progress')) return
+    showStatusToast(locale.value === 'zh-CN' ? '布局视口已加载' : 'Layout slot loaded', 'success')
   }
+
+  // A successful upload or bind can precede decoding. Retire only the warning
+  // for this recovery, once a replacement is actually visible in the active pane.
+  let reopenWarning: { id: number; tabKey?: string; missingViewId?: string } | undefined
+  watch(() => {
+    const toast = statusToast.value
+    if (!toast || toast.id !== reopenWarning?.id) return
+    const tab = activeTab.value
+    if (!tab || (reopenWarning.tabKey && reopenWarning.tabKey !== tab.key)) return
+    const viewId = getActiveViewIdForTab(tab)
+    if (viewId && viewId !== reopenWarning.missingViewId && getPresentedFrameIdentity(viewId, activeViewportKey.value)) {
+      return toast.id
+    }
+  }, id => {
+    if (id !== undefined && statusToast.value?.id === id) dismissStatusToast()
+  }, { flush: 'post' })
 
   function resolveBackendErrorDetail(error: unknown): string {
     const responseData = (error as { response?: { data?: unknown } } | null)?.response?.data
@@ -641,12 +739,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         ? (responseData as { detail?: unknown }).detail
         : null
     if (detail && typeof detail === 'object') {
-      const structured = detail as { code?: unknown; message?: unknown; suggestion?: unknown }
+      const structured = detail as { code?: unknown }
       const code = typeof structured.code === 'string' && structured.code.trim() ? structured.code.trim() : null
-      const backendMessage =
-        typeof structured.message === 'string' && structured.message.trim() ? structured.message.trim() : ''
-      const backendSuggestion =
-        typeof structured.suggestion === 'string' && structured.suggestion.trim() ? structured.suggestion.trim() : null
       const localized: Record<string, { zh: string; en: string; suggestionZh?: string; suggestionEn?: string }> = {
         'mtf-view-not-supported': {
           zh: 'MTF 点源分析仅支持原始二维 Stack 或 PET 视图。',
@@ -727,23 +821,17 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
           suggestionEn: 'Return to the source slice and select the point-source ROI again.'
         }
       }
-      const copy = code ? localized[code] : null
-      return {
+      const copy = code && Object.hasOwn(localized, code) ? localized[code] : null
+      if (copy) return {
         code,
-        message: copy ? (locale.value === 'zh-CN' ? copy.zh : copy.en) : backendMessage,
-        suggestion:
-          copy
-            ? locale.value === 'zh-CN'
-              ? copy.suggestionZh ?? backendSuggestion
-              : copy.suggestionEn ?? backendSuggestion
-            : backendSuggestion
+        message: locale.value === 'zh-CN' ? copy.zh : copy.en,
+        suggestion: (locale.value === 'zh-CN' ? copy.suggestionZh : copy.suggestionEn) ?? null
       }
     }
 
-    const fallback = resolveBackendErrorDetail(error)
     return {
       code: null,
-      message: fallback || (locale.value === 'zh-CN' ? 'MTF 分析失败。' : 'MTF analysis failed.'),
+      message: locale.value === 'zh-CN' ? 'MTF 分析失败。' : 'MTF analysis failed.',
       suggestion:
         locale.value === 'zh-CN'
           ? '请重新框选一个包含完整孤立点源的 ROI。'
@@ -801,6 +889,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         durationMs: 0
       }
     )
+    loadNotices.mark('upload-progress')
   }
 
   function getActiveViewIdForTab(tab: ViewerTabItem, viewportKey = activeViewportKey.value): string {
@@ -1201,7 +1290,46 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     activeOperation.value = value
   }
 
-  const { clearPendingVolumeConfig, flushAllPendingVolumeConfig, scheduleVolumeConfigEmit } = useVolumeConfigSync<VolumeRenderConfig>({
+  const outstandingSettings = new Map<string, ViewOperationPayload>()
+  async function sendCheckedVolumeSetting(payload: ViewOperationPayload): Promise<void> {
+    const { viewId, opType } = payload
+    const key = opType + ':' + viewId
+    outstandingSettings.set(key, payload)
+    const table = opType === VIEW_OPERATION_TYPES.volumeRenderOptions
+    const clip = opType === VIEW_OPERATION_TYPES.volumeClip
+    const progress = table || clip ? activeTab.value?.loadingProgress : null
+    const drag = volumeInteractionByView.get(viewId)
+    if (drag) drag.pendingChecks++
+    const accepted = await emitViewOperationWithAck(payload).catch(() => false)
+    if (drag) drag.pendingChecks--
+    if (outstandingSettings.get(key) !== payload) return
+    outstandingSettings.delete(key)
+    if (accepted) {
+      // A refused setting leaves the previous camera's final still valid.
+      // A later gesture replaces this entry before an old acknowledgement can retire it.
+      if (drag && !drag.pendingPetConfig) drag.id = null
+      return
+    }
+    if (progress?.viewId === viewId) {
+      viewerTabs.value = viewerTabs.value.map(item =>
+        item.loadingProgress === progress ? { ...item, loadingProgress: null } : item)
+    }
+    const tab = activeTab.value
+    if (!tab || getActiveVolumeViewId(tab) !== viewId) return
+    const zh = locale.value === 'zh-CN'
+    if (clip) {
+      showStatusToast(zh
+        ? '未能确认裁剪。请检查最新画面和连接后再操作。'
+        : 'Could not confirm the cut. Check the latest image and connection before retrying.', 'warning')
+      return
+    }
+    showStatusToast(table
+      ? (zh ? '未能确认床板显示设置。请检查 CT 图像和连接。' : 'Could not confirm the table setting. Check the CT images and connection.')
+      : (zh ? '未能确认表面参数。请检查阈值范围和连接。' : 'Could not confirm the surface settings. Check the threshold and connection.'),
+      'error')
+  }
+
+  const { clearPendingVolumeConfig, discardAllPendingVolumeConfig, flushAllPendingVolumeConfig, scheduleVolumeConfigEmit } = useVolumeConfigSync<VolumeRenderConfig>({
     debounceMs: VOLUME_CONFIG_DEBOUNCE_MS,
     emitVolumeConfig: (viewId, config) => {
       emitViewOperation({
@@ -1213,12 +1341,13 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   })
   const {
     clearPendingVolumeConfig: clearPendingSurfaceConfig,
+    discardAllPendingVolumeConfig: discardAllPendingSurfaceConfig,
     flushAllPendingVolumeConfig: flushAllPendingSurfaceConfig,
     scheduleVolumeConfigEmit: scheduleSurfaceConfigEmit
   } = useVolumeConfigSync<SurfaceRenderConfig>({
     debounceMs: VOLUME_CONFIG_DEBOUNCE_MS,
     emitVolumeConfig: (viewId, config) => {
-      emitViewOperation({
+      void sendCheckedVolumeSetting({
         viewId,
         opType: VIEW_OPERATION_TYPES.surfaceConfig,
         surfaceConfig: config
@@ -1232,6 +1361,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   }
 
   function getCurrentViewportTransform(tab: ViewerTabItem, viewportKey: string): ViewTransformInfo {
+    if (isMprVolumeViewport(tab, viewportKey)) return tab.transformState ?? DEFAULT_VIEW_TRANSFORM
     if (isMprLikeViewType(tab.viewType)) {
       return tab.viewportTransformStates?.[viewportKey as MprViewportKey] ?? DEFAULT_VIEW_TRANSFORM
     }
@@ -1253,6 +1383,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       horFlip: transform?.horFlip ?? DEFAULT_VIEW_TRANSFORM.horFlip,
       verFlip: transform?.verFlip ?? DEFAULT_VIEW_TRANSFORM.verFlip,
       zoom: transform?.zoom ?? DEFAULT_VIEW_TRANSFORM.zoom,
+      ...(transform?.fitZoom != null ? { fitZoom: fittedScale(transform.fitZoom) } : {}),
       offsetX: transform?.offsetX ?? DEFAULT_VIEW_TRANSFORM.offsetX,
       offsetY: transform?.offsetY ?? DEFAULT_VIEW_TRANSFORM.offsetY
     }
@@ -1270,10 +1401,12 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (scope === 'zoom') {
       return {
         ...normalized,
-        zoom: DEFAULT_VIEW_TRANSFORM.zoom
+        zoom: fittedScale(normalized.fitZoom)
       }
     }
-    return DEFAULT_VIEW_TRANSFORM
+    return normalized.fitZoom == null
+      ? DEFAULT_VIEW_TRANSFORM
+      : { ...DEFAULT_VIEW_TRANSFORM, zoom: normalized.fitZoom, fitZoom: normalized.fitZoom }
   }
 
   function buildTransformResetPayload(transform: ViewTransformInfo, scope: ViewerTransformResetScope): ViewOperationInput {
@@ -1312,22 +1445,46 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     return config
   }
 
-  function emitMprMipConfig(viewId: string, config: MprMipConfig, actionType: 'move' | 'end' = 'end'): void {
-    const mprMipConfig = createMprMipOperationConfig(config)
-    viewInteractionOperationScheduler.emit(viewId, {
-      viewId,
-      opType: VIEW_OPERATION_TYPES.mprMipConfig,
-      actionType,
-      mprMipConfig
-    })
+  const slabReadings = createMprSlabReading(
+    key => viewerTabs.value.find(tab => tab.key === key),
+    key => {
+      if (activeTabKey.value !== key || !socketMatchesOwner()) return
+      showStatusToast(locale.value === 'zh-CN' ? '厚层设置未确认，正在重新获取影像。'
+        : 'Slab change not confirmed. Reloading the image.', 'warning')
+      void views.renderTabInBackground(key, true)
+    },
+    () => activeTab.value,
+    key => {
+      if (activeTabKey.value !== key || !socketMatchesOwner()) return
+      showStatusToast(locale.value === 'zh-CN' ? '翻层未确认，请核对当前显示的层号。'
+        : 'Slice change not confirmed. Check the displayed slice number.', 'warning')
+    }
+  )
+  provide(MPR_SLAB_READING, slabReadings)
+  const fusionReadings = createFusionReading(id => views.findTabByViewId(id), id => {
+    if (!activeTab.value || getActiveViewIdForTab(activeTab.value, activeViewportKey.value) !== id) return
+    showStatusToast(locale.value === 'zh-CN' ? '融合图像更新未确认，请核对显示的层号和色表。'
+      : 'Fusion update not confirmed. Check the displayed slice and palette.', 'warning')
+  })
+  provide(FUSION_READING, fusionReadings)
+  const samplingReceipts = new WeakMap<ViewOperationPayload, SamplingReceipt>()
+  function emitMprMipConfig(tab: ViewerTabItem, viewId: string, config: MprMipConfig, actionType: 'move' | 'end'): void {
+    const payload = { viewId, opType: VIEW_OPERATION_TYPES.mprMipConfig, actionType,
+      mprMipConfig: createMprMipOperationConfig(config) }
+    const receipt = slabReadings.begin(tab, config, actionType)
+    if (receipt) samplingReceipts.set(payload, receipt)
+    viewInteractionOperationScheduler.emit(viewId, payload)
   }
 
-  function emitMprSegmentationConfig(viewId: string, config: MprSegmentationConfig, actionType: 'move' | 'end' = 'end'): void {
+  function emitMprSegmentationConfig(
+    viewId: string, config: MprSegmentationConfig, actionType: 'move' | 'end', delivery: SegmentationDelivery | null
+  ): void {
     viewInteractionOperationScheduler.emit(viewId, {
       viewId,
       opType: VIEW_OPERATION_TYPES.mprSegmentation,
       actionType,
-      mprSegmentationConfig: normalizeMprSegmentationConfig(config)
+      ...(delivery && { expectedSegmentationDataVersion: delivery.dataVersion }),
+      mprSegmentationConfig: wireMprSegmentationConfig(config)
     })
   }
 
@@ -1372,7 +1529,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       window.setTimeout(() => {
         mprSegmentationStatsTimeouts.delete(timeoutKey)
         viewerTabs.value = viewerTabs.value.map((item) => {
-          if (item.key !== tabKey || item.mprSegmentationConfig?.clientRevision !== revision) {
+          if (item.key !== tabKey || item.mprSegmentationConfig?.clientRevision !== revision ||
+              segmentationRejected(item.mprSegmentationDelivery)) {
             return item
           }
           const currentConfig = normalizeMprSegmentationConfig(item.mprSegmentationConfig)
@@ -1411,6 +1569,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
                         sampleCount: 0,
                         effectiveThresholdHu: null,
                         effectiveThresholdValue: null,
+                        ...(region.upperThreshold !== undefined && { effectiveUpperThreshold: region.upperThreshold }),
                         intensityContext: currentConfig.intensityContext
                       }
                     }
@@ -1521,15 +1680,27 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     return advanceMontageDisplayRevision(resetTab)
   }
 
+  function volumeDisconnected(): boolean {
+    return hasStartedBackendConnection && connectionState.value !== 'connected'
+  }
+
   function triggerViewAction(payload: ViewerToolbarActionPayload): void {
     const tab = activeTab.value
     if (!tab) {
       return
     }
 
+    // Guard before changing local zoom, clearing measurements or queuing a reset.
+    if (volumeDisconnected() && payload.action !== 'displayOverlay' &&
+        (tab.viewType === '3D' || isMprVolumeViewport(tab, activeViewportKey.value) ||
+         isLayoutVolumeViewport(tab, activeViewportKey.value) || payload.action === 'volumeOrientation')) return
+    if (fusionReadings.recovering(tab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY])) return
     if (isFourDPlaybackLocked(tab)) {
       return
     }
+
+    if (['clearAnnotations', 'clearMeasurements', 'clearMtf'].includes(payload.action) &&
+        slabReadings.pending(getActiveViewIdForTab(tab, activeViewportKey.value)) != null) return
 
     if ((payload.action === 'reset' || payload.action === 'resetAll') && tab.viewType !== 'Montage' && !isStackLikeViewType(tab.viewType) && tab.viewType !== '3D' && !isMprLikeViewType(tab.viewType)) {
       return
@@ -1635,6 +1806,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
+    if (payload.action === 'fusionRegistrationExported') {
+      if (payload.value) markRegistrationSaved(payload.value)
+      return
+    }
     if (payload.action === 'fusionRegistrationReset' || payload.action === 'fusionRegistrationSave') {
       if (tab.viewType !== 'PETCTFusion') {
         return
@@ -1656,25 +1831,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         return
       }
       const presetKey = normalizePseudocolorPresetKey(match[2])
-      viewerTabs.value = viewerTabs.value.map((item) => {
-        if (item.key !== tab.key) {
-          return item
-        }
-        const nextPresets = { ...(item.fusionPseudocolorPresets ?? {}) }
-        targets.forEach((target) => {
-          nextPresets[target] = presetKey
-        })
-        const fusionInfo = item.fusionInfo
-          ? {
-              ...item.fusionInfo,
-              ...(targets.includes(FUSION_CT_AXIAL_PANE_KEY) ? { ctPseudocolorPreset: presetKey } : {}),
-              ...(targets.includes(FUSION_PET_AXIAL_PANE_KEY) ? { petPanePseudocolorPreset: presetKey } : {}),
-              ...(targets.includes(FUSION_OVERLAY_AXIAL_PANE_KEY) ? { petPseudocolorPreset: presetKey } : {}),
-              ...(targets.includes(FUSION_PET_CORONAL_MIP_PANE_KEY) ? { mipPseudocolorPreset: presetKey } : {})
-            }
-          : item.fusionInfo
-        return { ...item, fusionInfo, fusionPseudocolorPresets: nextPresets }
-      })
       const viewId = tab.fusionViewIds?.[targets[0]]
         ?? tab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY]
         ?? Object.values(tab.fusionViewIds ?? {}).find(Boolean)
@@ -1773,7 +1929,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     if (payload.action === 'fusionPetDisplayReset') {
-      if (tab.viewType !== 'PETCTFusion') {
+      if (tab.viewType !== 'PETCTFusion' || tab.pendingFusionPetUnit) {
         return
       }
       const reset = petDisplayReset(tab.petInfo, tab.fusionInfo?.petUnit)
@@ -1781,11 +1937,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       handleFusionConfigChange({
         petPanePseudocolorPreset: normalizePseudocolorPresetKey(defaultPetPseudocolorKey.value)
       })
-      handleFusionConfigChange({ petUnit: reset.petUnit })
-      handleFusionConfigChange({
-        petWindowMin: reset.petWindowMin,
-        petWindowMax: reset.petWindowMax
-      })
+      handleFusionConfigChange(reset)
       return
     }
 
@@ -1808,7 +1960,18 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     if (payload.action === 'petWindow' && payload.value) {
+      if (tab.viewType === 'CompareStack' || tab.viewType === 'Layout') {
+        if (!selectedPetPaneViewId(tab, activeViewportKey.value)) return
+        const range = petRangeRequest(payload.value)
+        if (range?.petWindowMin === 0) handlePetConfigChange(range)
+        return
+      }
       if ((tab.viewType !== 'PET' && tab.viewType !== 'MPR' && tab.viewType !== 'Montage' && tab.viewType !== '3D') || !tab.petInfo) {
+        return
+      }
+      if ((tab.viewType === 'PET' || tab.viewType === 'MPR') && tab.petInfo.supportsPetWindowCheck) {
+        const range = payload.value === 'petWindow:auto' ? petAutoRange(tab.petInfo) : petRangeRequest(payload.value)
+        if (range) applyCheckedPetConfig(tab, range)
         return
       }
       const [, maxValue] = payload.value.replace(/^petWindow:/, '').split(':')
@@ -1914,7 +2077,11 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         )
         return
       }
-      const targets = resolveOperationTargets(tab, activeViewportKey.value, VIEW_OPERATION_TYPES.transform2d)
+      // The transport uses transform2d for absolute values. Resolve linked panes
+      // by the control the user chose, not by the generic wire operation.
+      const scopeOperation = transformScope === 'zoom' ? VIEW_OPERATION_TYPES.zoom
+        : transformScope === 'pan' ? VIEW_OPERATION_TYPES.pan : VIEW_OPERATION_TYPES.transform2d
+      const targets = resolveOperationTargets(tab, activeViewportKey.value, scopeOperation)
       if (!targets.length) {
         return
       }
@@ -1955,7 +2122,13 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     if (payload.action === 'transformZoomPreset') {
-      const nextZoom = Math.max(0.1, Math.min(10, Number(payload.transformZoom ?? 1)))
+      const requested = Number(payload.transformZoom ?? 1)
+      if (!Number.isFinite(requested) || requested <= 0) return
+      const targetZoom = (key: string) => {
+        const volume = tab.viewType === '3D' || isMprVolumeViewport(tab, key) || isLayoutVolumeViewport(tab, key)
+        const basis = volume || tab.viewType === 'Montage' ? 1 : fittedScale(getCurrentViewportTransform(tab, key).fitZoom)
+        return boundedZoom(zoomRange(tab.viewType, volume), requested * basis)
+      }
       if (tab.viewType === 'Montage') {
         viewerTabs.value = viewerTabs.value.map((item) =>
           item.key === tab.key
@@ -1963,14 +2136,14 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
                 ...item,
                 montageTransformState: normalizeMontageTransform({
                   ...(item.montageTransformState ?? DEFAULT_MONTAGE_TRANSFORM),
-                  zoom: nextZoom
+                  zoom: targetZoom(activeViewportKey.value)
                 })
               }
             : item
         )
         return
       }
-      const targets = resolveOperationTargets(tab, activeViewportKey.value, VIEW_OPERATION_TYPES.transform2d)
+      const targets = resolveOperationTargets(tab, activeViewportKey.value, VIEW_OPERATION_TYPES.zoom)
       if (!targets.length) {
         return
       }
@@ -1983,9 +2156,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
               item,
               targets,
               DEFAULT_VIEW_TRANSFORM,
-              (currentTransform) => ({
+              (currentTransform, key) => ({
                 ...normalizeViewTransform(currentTransform),
-                zoom: nextZoom
+                zoom: targetZoom(key)
               })
             )
           : item
@@ -1995,7 +2168,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         emitViewOperation({
           viewId: target.viewId,
           opType: VIEW_OPERATION_TYPES.transform2d,
-          zoom: nextZoom
+          zoom: targetZoom(target.viewportKey)
         })
       })
       if (tab.viewType === '4D') {
@@ -2082,35 +2255,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if (!viewId) {
         return
       }
-      const volumeQuaternion = createVolumeOrientationQuaternion(face)
-      viewerTabs.value = viewerTabs.value.map((item) => {
-        if (item.key !== tab.key) {
-          return item
-        }
-        if (item.viewType === 'Layout') {
-          return {
-            ...item,
-            layoutSlots: item.layoutSlots?.map((slot) =>
-              slot.id === viewportKey && (slot.viewType === '3D' || slot.sourceViewType === '3D')
-                ? {
-                    ...slot,
-                    orientation: {
-                      ...(slot.orientation ?? item.orientation),
-                      volumeQuaternion
-                    }
-                  }
-                : slot
-            )
-          }
-        }
-        return {
-          ...item,
-          orientation: {
-            ...item.orientation,
-            volumeQuaternion
-          }
-        }
-      })
+      // The request may fail or be superseded. The displayed frame owns its pose.
       emitViewOperation({
         viewId,
         opType: VIEW_OPERATION_TYPES.rotate3d,
@@ -2125,7 +2270,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         return
       }
       const previousConfig = tab.mprMipConfig ?? createDefaultMprMipConfig()
-      const shouldEmitDisabled = previousConfig.enabled && !payload.config.enabled
+      // An explicit end is also a retry. The previous flag may reflect
+      // a dropped disable command while the displayed slab is still active.
+      const shouldEmitDisabled = previousConfig.enabled || payload.actionType === DRAG_ACTION_TYPES.end
       const actionType = payload.actionType === DRAG_ACTION_TYPES.move ? DRAG_ACTION_TYPES.move : DRAG_ACTION_TYPES.end
 
       viewerTabs.value = viewerTabs.value.map((item) =>
@@ -2140,22 +2287,38 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if (!payload.config.enabled) {
         if (shouldEmitDisabled) {
           viewInteractionOperationScheduler.cancel()
-          emitMprMipConfig(viewId, payload.config, DRAG_ACTION_TYPES.end)
+          emitMprMipConfig(tab, viewId, payload.config, DRAG_ACTION_TYPES.end)
         }
         return
       }
 
-      emitMprMipConfig(viewId, payload.config, actionType)
+      emitMprMipConfig(tab, viewId, payload.config, actionType)
       return
     }
 
     if (payload.action === 'mprSegmentation' && payload.segmentationConfig) {
+      // A local edit would increment clientRevision and hide the conversion
+      // response even if the server rejected the edit in the previous unit.
+      if (tab.pendingMprPetUnit || segmentationOffline(connectionState.value)) return
       const viewId = getActiveMprOperationViewId(tab)
       if (!viewId) {
         return
       }
       const previousConfig = tab.mprSegmentationConfig ?? createDefaultMprSegmentationConfig()
       const normalizedConfig = normalizeMprSegmentationConfig(payload.segmentationConfig, previousConfig)
+      if (previousConfig.supportsDataVersionCheck === true) normalizedConfig.supportsDataVersionCheck = true
+      else delete normalizedConfig.supportsDataVersionCheck
+      // Only a response for this CT view can authorize a second threshold.
+      if (previousConfig.supportsUpperThreshold !== true) delete normalizedConfig.supportsUpperThreshold
+      if (payload.segmentationConfig.thresholdRegions?.some(region => region.upperThreshold !== undefined) &&
+          (tab.petInfo || !supportsHuInterval(previousConfig) || !supportsHuInterval(normalizedConfig) ||
+           normalizedConfig.thresholdRegions.length !== payload.segmentationConfig.thresholdRegions.length)) {
+        showStatusToast(locale.value === 'zh-CN' ? '请在已确认 HU 的 CT 影像中设置上限。' :
+          'Use a CT volume with confirmed HU to set an upper bound.', 'warning')
+        return
+      }
+      if (normalizedConfig.thresholdRegions.length && tab.petInfo?.petUnit &&
+          normalizedConfig.intensityContext?.unit && normalizedConfig.intensityContext.unit !== tab.petInfo.petUnit) return
       if (payload.actionType === 'local' || payload.actionType === 'select' || payload.actionType === 'style') {
         viewerTabs.value = viewerTabs.value.map((item) =>
           item.key === tab.key
@@ -2174,6 +2337,14 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       }, normalizedConfig)
       const shouldEmitDisabled = previousConfig.enabled && !nextConfig.enabled
       const actionType = payload.actionType === DRAG_ACTION_TYPES.move ? DRAG_ACTION_TYPES.move : DRAG_ACTION_TYPES.end
+      const target = deliveryVersion(tab, getPresentedMprDataVersion(tab.viewportViewIds))
+      if (target === null) {
+        showStatusToast(locale.value === 'zh-CN' ? '等待影像显示后再调整分割。' : 'Wait for the image to appear before editing.', 'warning')
+        return
+      }
+      const delivery: SegmentationDelivery | null = target && (nextConfig.enabled || shouldEmitDisabled)
+        ? { revision: nextConfig.clientRevision, dataVersion: target, viewId, state: actionType === 'move' ? 'moving' : 'waiting' }
+        : null
       const shouldShowSegmentationProgress =
         nextConfig.enabled && nextConfig.thresholdRegions.some((region) => region.enabled)
       const shouldUpdateSegmentationProgress =
@@ -2202,6 +2373,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
                   )
                 : item.viewportLoadingProgress,
               mprSegmentationConfig: nextConfig,
+              mprSegmentationDelivery: delivery,
+              mprSegmentationBeforeMove: actionType === DRAG_ACTION_TYPES.move
+                ? item.mprSegmentationBeforeMove ?? previousConfig : null,
+              mprSegmentationPreviewRevision: actionType === DRAG_ACTION_TYPES.move ? nextConfig.clientRevision : null,
               mprSegmentationPanelState: deriveMprSegmentationPanelState(nextConfig, item.mprSegmentationPanelState)
             }
           : item
@@ -2213,12 +2388,12 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if (!nextConfig.enabled) {
         if (shouldEmitDisabled) {
           viewInteractionOperationScheduler.cancel()
-          emitMprSegmentationConfig(viewId, nextConfig, DRAG_ACTION_TYPES.end)
+          emitMprSegmentationConfig(viewId, nextConfig, DRAG_ACTION_TYPES.end, delivery)
         }
         return
       }
 
-      emitMprSegmentationConfig(viewId, nextConfig, actionType)
+      emitMprSegmentationConfig(viewId, nextConfig, actionType, delivery)
       return
     }
 
@@ -2247,22 +2422,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if (!viewId) {
         return
       }
-      const defaultSurfaceConfig = createDefaultSurfaceRenderConfig()
-      const defaultRenderOptions = createDefaultVolumeRenderOptions()
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
-          ? {
-              ...item,
-              pseudocolorPreset: DEFAULT_PSEUDOCOLOR_PRESET,
-              render3dMode: 'volume',
-              surfaceRenderConfig: defaultSurfaceConfig,
-              volumePreset: undefined,
-              volumeRenderConfig: null,
-              volumeRenderOptions: defaultRenderOptions
-            }
-          : item
-      )
-
+      // Presets, color and scalar ranges are chosen from the source by the
+      // renderer. Keep the previous configuration until its replacement arrives.
       if (payload.action === 'resetAll') {
         emitViewOperation({
           viewId,
@@ -2279,23 +2440,33 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
+    const volume = resolveVolumeTarget(tab, activeViewportKey.value)
+    if (payload.action === 'volumeBlendMode' || (payload.action === 'render3dMode' && volume.isPet)) {
+      // PET MIP and VR are blend modes within the same volume renderer.
+      // The displayed image stays authoritative if rendering fails or is delayed.
+      const config = volume.source?.volumeRenderConfig
+      if (!activeVolumeViewId || !volume.isPet || !config) return
+      const blendMode = payload.value === 'volumeBlendMode:mip' ? 'mip'
+        : payload.value === 'volumeBlendMode:composite' || payload.value === 'render3dMode:volume'
+          ? 'composite' : null
+      if (!blendMode) return
+      emitViewOperation({
+        viewId: activeVolumeViewId,
+        opType: VIEW_OPERATION_TYPES.volumeConfig,
+        volumeConfig: { ...config, blendMode }
+      })
+      return
+    }
+    if ((volume.isPet || volume.isMr) &&
+      (payload.action === 'surfacePreset' || payload.action === 'volumeRenderOptions' ||
+       (payload.action === 'render3dMode' && payload.value !== 'render3dMode:volume'))) return
+
     if (payload.action === 'render3dMode' && payload.value) {
       const viewId = getActiveVolumeViewId(tab)
       if (!viewId) {
         return
       }
       const render3dMode = normalizeRender3DMode(payload.value.replace(/^render3dMode:/, ''))
-      const surfaceConfig = normalizeSurfaceRenderConfig(tab.surfaceRenderConfig ?? createDefaultSurfaceRenderConfig())
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
-          ? {
-              ...item,
-              render3dMode,
-              surfaceRenderConfig: surfaceConfig
-            }
-          : item
-      )
-
       setActiveVolumePreprocessProgress(
         render3dMode === 'surface'
           ? (locale.value === 'zh-CN' ? '正在切换到 Surface 渲染...' : 'Switching to Surface rendering...')
@@ -2317,17 +2488,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         return
       }
       const presetKey = normalizeVolumePresetKey(payload.value)
-      const presetConfig = createDefaultVolumeRenderConfig(presetKey)
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
-          ? {
-              ...item,
-              volumePreset: `volumePreset:${presetKey}`,
-              volumeRenderConfig: presetConfig
-            }
-          : item
-      )
-
+      if (volume.isPet || (volume.isMr && !presetKey.startsWith('mr'))) return
       emitViewOperation({
         viewId,
         opType: VIEW_OPERATION_TYPES.volumePreset,
@@ -2343,16 +2504,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       }
       const presetKey = normalizeSurfacePresetKey(payload.value)
       const surfaceConfig = createSurfaceRenderPresetConfig(presetKey)
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
-          ? {
-              ...item,
-              render3dMode: 'surface',
-              surfaceRenderConfig: surfaceConfig
-            }
-          : item
-      )
-
       setActiveVolumePreprocessProgress(
         locale.value === 'zh-CN' ? '正在应用 Surface 预设...' : 'Applying Surface preset...',
         68
@@ -2368,23 +2519,16 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     if (payload.action === 'volumeRenderOptions') {
+      if (!canRemoveVolumeBed(volume.source, activeViewportKey.value)) return
       const viewId = getActiveVolumeViewId(tab)
       if (!viewId) {
         return
       }
-      const previousOptions = normalizeVolumeRenderOptions(tab.volumeRenderOptions, createDefaultVolumeRenderOptions())
+      const previousOptions = normalizeVolumeRenderOptions(volume.source?.volumeRenderOptions, createDefaultVolumeRenderOptions())
       const nextOptions: VolumeRenderOptions = {
         ...previousOptions,
         removeBed: payload.enabled ?? !previousOptions.removeBed
       }
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
-          ? {
-              ...item,
-              volumeRenderOptions: nextOptions
-            }
-          : item
-      )
 
       setActiveVolumePreprocessProgress(
         nextOptions.removeBed
@@ -2393,10 +2537,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         72
       )
 
-      emitViewOperation({
+      void sendCheckedVolumeSetting({
         viewId,
         opType: VIEW_OPERATION_TYPES.volumeRenderOptions,
-        volumeRenderOptions: nextOptions
+        volumeRenderOptions: { removeBed: nextOptions.removeBed, clip: nextOptions.clip }
       })
       return
     }
@@ -2492,14 +2636,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
     if (payload.action === 'pseudocolor' && payload.value) {
       const presetKey = normalizePseudocolorPresetKey(payload.value)
-      const activeLayoutPetSlot = tab.viewType === 'Layout'
-        ? (tab.layoutSlots ?? []).find((slot) => slot.id === activeViewportKey.value && slot.petInfo)
-          ?? (tab.layoutSlots ?? []).find((slot) => slot.petInfo)
-        : null
-      const activeComparePetPane = tab.viewType === 'CompareStack'
-        ? (isCompareStackPaneKey(activeViewportKey.value) ? activeViewportKey.value : COMPARE_STACK_PANE_KEYS[0])
-        : null
-      if (tab.petInfo || activeLayoutPetSlot?.petInfo || (activeComparePetPane && tab.comparePetInfos?.[activeComparePetPane])) {
+      const { petInfo, isPet } = resolveViewportPetTarget(tab, activeViewportKey.value)
+      if (petInfo) {
         handlePetConfigChange({ pseudocolorPreset: presetKey })
         return
       }
@@ -2530,7 +2668,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       targets.forEach((target) => {
         emitViewOperation({
           viewId: target.viewId,
-          opType: VIEW_OPERATION_TYPES.pseudocolor,
+          opType: isPet ? VIEW_OPERATION_TYPES.petConfig : VIEW_OPERATION_TYPES.pseudocolor,
           pseudocolorPreset: presetKey
         })
       })
@@ -2538,14 +2676,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     if (payload.action === 'windowPreset' && payload.value) {
-      const [wwRaw, wlRaw] = payload.value.split('|')
-      const ww = Number.parseFloat(wwRaw)
-      const wl = Number.parseFloat(wlRaw)
-      if (!Number.isFinite(ww) || !Number.isFinite(wl)) {
-        return
-      }
+      const values = parseWindowPresetValue(payload.value)
+      if (!values) return
+      const { ww, wl } = values
       if (tab.viewType === 'Montage') {
-        if (ww <= 0) return
         const nextWindowInfo = payload.restoreSourceWindow && tab.initialWindowInfo?.sourceVoiLut
           ? tab.initialWindowInfo : { ww, wl }
         viewerTabs.value = viewerTabs.value.map((item) =>
@@ -2560,16 +2694,21 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         return
       }
 
-      resolveOperationTargets(tab, activeViewportKey.value, VIEW_OPERATION_TYPES.window).forEach((target) => {
+      const targets = resolveOperationTargets(tab, activeViewportKey.value, VIEW_OPERATION_TYPES.window, payload.restoreSourceWindow)
+      if (!targets.length) warnWindowChanged()
+      targets.forEach((target) => {
+        const guard = windowGuard(target)
+        const original = payload.restoreSourceWindow ? target.window?.initial : null
         if (payload.restoreSourceWindow && applyLocalSliceOperation({
-          viewId: target.viewId, opType: 'reset', subOpType: 'window'
-        })) return
+          viewId: target.viewId, opType: 'reset', subOpType: 'window', ...guard
+        }, warnWindowChanged)) return
         emitViewOperation({
           viewId: target.viewId,
           opType: VIEW_OPERATION_TYPES.window,
+          ...guard,
           ...(payload.restoreSourceWindow ? { subOpType: 'restoreSourceWindow' } : {}),
-          ww,
-          wl
+          ww: original?.ww ?? ww,
+          wl: original?.wl ?? wl
         })
       })
       return
@@ -2803,14 +2942,16 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
   }
 
-  function handleVolumeConfigChange(config: VolumeRenderConfig): void {
+  function handleVolumeConfigChange(config: VolumeRenderConfig, sourceViewId?: string | null): void {
     const tab = activeTab.value
     const viewId = tab ? getActiveVolumeViewId(tab) : ''
-    if (!tab || !viewId) {
+    if (volumeDisconnected() || !tab || !viewId || (sourceViewId !== undefined && sourceViewId !== viewId)) {
       return
     }
 
+    const { isPet, isMr } = resolveVolumeTarget(tab, activeViewportKey.value)
     const normalizedConfig = normalizeVolumeRenderConfig(config, config.preset)
+    if (isPet || (isMr && !normalizedConfig.preset.startsWith('mr'))) return
     viewerTabs.value = viewerTabs.value.map((item) =>
       item.key === tab.key
         ? {
@@ -2824,14 +2965,31 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     scheduleVolumeConfigEmit(viewId, normalizedConfig)
   }
 
-  function handleSurfaceConfigChange(config: SurfaceRenderConfig): void {
+  function handleSurfaceConfigChange(config: SurfaceRenderConfig, sourceViewId?: string | null): void {
     const tab = activeTab.value
     const viewId = tab ? getActiveVolumeViewId(tab) : ''
-    if (!tab || !viewId) {
+    if (volumeDisconnected() || !tab || !viewId || (sourceViewId !== undefined && sourceViewId !== viewId)) {
       return
     }
 
+    const { isPet, isMr, source } = resolveVolumeTarget(tab, activeViewportKey.value)
+    if (isPet || isMr || !validSurfaceThreshold(config.isoValue)) return
+    if (sourceViewId && (source?.render3dMode !== 'surface' || source.surfaceRenderConfig?.preset !== config.preset)) return
     const normalizedConfig = normalizeSurfaceRenderConfig(config, config.preset)
+    const previous = source?.surfaceRenderConfig
+    // Thresholds in source units can only be validated against the actual
+    // volume. A blur or Enter commits one value, then waits for fresh pixels.
+    if (previous && previous.isoValue !== normalizedConfig.isoValue &&
+        (source?.volumeValueUnit !== 'HU' || needsSourceThresholdInput(previous.isoValue) ||
+        needsSourceThresholdInput(normalizedConfig.isoValue))) {
+      clearPendingSurfaceConfig(viewId)
+      void sendCheckedVolumeSetting({
+        viewId,
+        opType: VIEW_OPERATION_TYPES.surfaceConfig,
+        surfaceConfig: normalizedConfig
+      })
+      return
+    }
     viewerTabs.value = viewerTabs.value.map((item) =>
       item.key === tab.key
         ? {
@@ -2845,77 +3003,66 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     scheduleSurfaceConfigEmit(viewId, normalizedConfig)
   }
 
-  function handleVolumeClip(payload: {
-    viewportKey: string
-    mode: VolumeClipMode | 'reset'
-    points?: MeasurementDraftPoint[]
-  }): void {
+  function handleVolumeClip(payload: ClipStroke | { viewportKey: string; mode: 'reset' }): void {
     const tab = activeTab.value
     const viewId = tab ? getActiveVolumeViewId(tab, payload.viewportKey) : ''
-    if (!tab || !viewId) {
+    if (!tab || !viewId) return
+    if (payload.mode === 'reset') {
+      emitViewOperation({ viewId, opType: VIEW_OPERATION_TYPES.volumeClip, subOpType: 'reset', viewportKey: payload.viewportKey })
       return
     }
 
-    const normalizedPoints = (payload.points ?? [])
-      .map((point) => ({
-        x: Math.max(0, Math.min(1, Number(point.x))),
-        y: Math.max(0, Math.min(1, Number(point.y)))
-      }))
-      .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y))
-    const previousOptions = normalizeVolumeRenderOptions(tab.volumeRenderOptions, createDefaultVolumeRenderOptions())
-    const nextOptions = payload.mode === 'reset'
-      ? normalizeVolumeRenderOptions({ ...previousOptions, clip: null })
-      : normalizeVolumeRenderOptions({
-          ...previousOptions,
-          clip: {
-            mode: payload.mode,
-            points: normalizedPoints
-          }
-        })
+    const current = clipOrigin(tab, payload.viewportKey)
+    const token = checkedClipToken(payload.origin, current)
+    const zh = locale.value === 'zh-CN'
+    if (!token || viewId !== current?.viewId) {
+      if (current && payload.origin && !current.token && !payload.origin.token) {
+        showStatusToast(zh
+          ? '当前图像没有裁剪校验信息。请等待清晰帧，若仍不可用请升级服务器。'
+          : 'This image lacks camera verification. Wait for the final frame or update the server before clipping.', 'warning')
+      } else {
+        showStatusToast(zh
+          ? '画面已变化，未执行裁剪。请等画面稳定后重新勾画。'
+          : 'The image changed. The cut was cancelled. Wait for the image to settle and draw again.', 'warning')
+      }
+      return
+    }
+    const points = payload.points.map(({ x, y }) => ({
+      x: Math.max(0, Math.min(1, Number(x))),
+      y: Math.max(0, Math.min(1, Number(y)))
+    }))
+    if (points.length < 3 || points.some(({ x, y }) => !Number.isFinite(x) || !Number.isFinite(y))) return
 
-    viewerTabs.value = viewerTabs.value.map((item) =>
-      item.key === tab.key
-        ? {
-            ...item,
-            volumeRenderOptions: nextOptions
-          }
-        : item
-    )
-
-    setActiveVolumePreprocessProgress(
-      payload.mode === 'reset'
-        ? (locale.value === 'zh-CN' ? '正在重置 3D 裁剪...' : 'Resetting 3D crop...')
-        : (locale.value === 'zh-CN' ? '正在应用 3D 裁剪...' : 'Applying 3D crop...'),
-      78
-    )
-
-    emitViewOperation({
-      viewId,
-      opType: VIEW_OPERATION_TYPES.volumeClip,
-      subOpType: payload.mode,
-      points: payload.mode === 'reset' ? undefined : normalizedPoints,
-      viewportKey: payload.viewportKey
+    // Only an updated frame confirms the clip state. A rejected or delayed
+    // acknowledgement must not replace the previous visible selection.
+    setActiveVolumePreprocessProgress(zh ? '正在应用 3D 裁剪...' : 'Applying 3D crop...', 78)
+    void sendCheckedVolumeSetting({
+      viewId, opType: VIEW_OPERATION_TYPES.volumeClip, subOpType: payload.mode, points,
+      volumeClipToken: token, viewportKey: payload.viewportKey
     })
   }
 
   function handleCompareSyncChange(payload: { tabKey: string; key: CompareSyncSettingKey; value: boolean }): void {
+    if (payload.key === 'scroll') compareNavigation.forget(payload.tabKey)
     viewerTabs.value = viewerTabs.value.map((item) =>
       item.key === payload.tabKey ? withViewSyncValue(item, payload.key, payload.value) : item
     )
   }
 
   async function handleViewportLayoutChange(payload: { layoutKey?: MprLayoutKey | null } = {}): Promise<void> {
+    const epoch = workspaceEpoch.value
     const tab = activeTab.value
     if (!tab || isViewLoading.value) {
       return
     }
 
     await ensureBackendConnection()
+    if (workspaceEpoch.value !== epoch) return
     if (tab.viewType === 'MPR' && payload.layoutKey === 'mpr-3d') {
       await views.ensureMprVolumeView(tab.key)
     }
     await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
-    await views.renderTabInBackground(tab.key, true)
+    if (workspaceEpoch.value === epoch) await views.renderTabInBackground(tab.key, true)
   }
 
   function setActiveViewportKey(viewportKey: string): void {
@@ -2983,7 +3130,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
   function emitMprViewOperation(
     viewportKey: string,
-    payload: ViewOperationInput
+    payload: ViewOperationInput,
+    onFourDScrollRejected?: () => void
   ): void {
     const context = getMprOperationContext(viewportKey)
     if (!context) {
@@ -2999,11 +3147,100 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       views.invalidateFourDMprState(context.tab.key)
     }
     viewIds.forEach((viewId) => {
-      emitScheduledViewOperation({
-        ...payload,
-        viewId
-      })
+      const operation = { ...payload, viewId }
+      // 4D has a separate phase cache: the requested phase can differ from the
+      // visible one. Only ordinary MPR binds a scroll to a single sampling group.
+      if (context.tab.viewType === 'MPR' && payload.opType === VIEW_OPERATION_TYPES.scroll) {
+        const receipt = slabReadings.scroll(context.tab, context.viewportKey)
+        if (!receipt) return
+        samplingReceipts.set(operation, receipt)
+      } else if (onFourDScrollRejected && context.tab.viewType === '4D' && viewId === context.viewId) {
+        // Only the active phase owns this range. Keep the callback local and
+        // let the phase cache publish successful frames as usual.
+        samplingReceipts.set(operation, revision => {
+          if (revision === false) onFourDScrollRejected()
+        })
+      }
+      emitScheduledViewOperation(operation)
     })
+  }
+
+  function drawingWarning(reason: 'upgrade' | 'changed' | 'unconfirmed'): void {
+    const messages = {
+      upgrade: ['此服务器无法核对当前影像。请升级服务器后再测量或标注。', 'Update the server to verify the displayed image before measuring or annotating.'],
+      changed: ['画面已变化，未保存此次操作。请等影像稳定后重新操作。', 'The image changed. Nothing was saved. Wait for it to settle and try again.'],
+      unconfirmed: ['未收到保存确认。请先核对影像和结果，避免重复提交。', 'Save not confirmed. Check the image and results before trying again.']
+    } as const
+    showStatusToast(messages[reason][locale.value === 'zh-CN' ? 0 : 1], 'warning')
+  }
+
+  provide(DRAWING_WARNING, drawingWarning)
+
+  function checkedFrameId(viewId: string, viewportKey: string): string | null {
+    const frame = getDrawingFrameIdentity(viewId, viewportKey)
+    if (frame?.mode !== 'remote' || !frame.frameId?.trim() || !frame.dataVersion?.trim()) {
+      drawingWarning('changed')
+      return null
+    }
+    if (frame.supportsFrameCheck !== true) {
+      drawingWarning('upgrade')
+      return null
+    }
+    return frame.frameId
+  }
+
+  // Only a confirmed image update owns persistent remote overlays.
+  // Local scalar layers retain their own navigation and edit contracts.
+  function routeRemoteDrawing(tab: ViewerTabItem, viewportKey: string, operation: ViewOperationInput, onUnconfirmed?: () => void): boolean {
+    const viewId = getActiveViewIdForTab(tab, viewportKey)
+    if (!viewId) {
+      if (onUnconfirmed) queueMicrotask(onUnconfirmed)
+      return true
+    }
+    const discard = () => {
+      if (operation.annotationId) rejectAnnotationEdit(viewId, viewportKey, operation.annotationId)
+    }
+    if (slabReadings.pending(viewId) != null || fusionReadings.pending(viewId)) {
+      discard()
+      if (onUnconfirmed) queueMicrotask(onUnconfirmed)
+      return true
+    }
+    const numeric = getSliceViewport(viewId)
+    if (numeric) {
+      if (operation.opType === 'annotation') {
+        const shown = getDrawingFrameIdentity(viewId, viewportKey)
+        if (shown?.mode !== 'numeric' || shown.frameId !== numeric.frame.header.frameId ||
+            shown.dataVersion !== numeric.frame.header.dataVersion ||
+            (numeric.requestedIndex != null && numeric.requestedIndex !== numeric.frame.header.metadata.slice_info?.current)) {
+          discard()
+          drawingWarning('changed')
+          return true
+        }
+      }
+      return false
+    }
+    const expected = checkedFrameId(viewId, viewportKey)
+    if (!expected) {
+      discard()
+      // Allow the synchronous pointer-up handler to finish selecting its draft.
+      if (onUnconfirmed) queueMicrotask(onUnconfirmed)
+      return true
+    }
+    const editing = operation.actionType === 'end' || operation.actionType === 'delete'
+    const samePane = () => activeTab.value?.key === tab.key && getActiveViewIdForTab(activeTab.value, viewportKey) === viewId
+    const refuse = (status: 'changed' | 'unconfirmed') => {
+      if (!editing) return
+      onUnconfirmed?.()
+      if (samePane()) {
+        discard()
+        drawingWarning(status)
+      }
+    }
+    void emitCheckedDrawing({ ...operation, viewId }, expected).then(
+      status => { if (status !== 'accepted') refuse(status) },
+      () => refuse('unconfirmed')
+    )
+    return true
   }
 
   function emitMeasurementOperation(payload: {
@@ -3015,9 +3252,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     measurementId?: string
     scope?: DrawingScope
     sliceIndex?: number | null
-  }): void {
+  }, onUnconfirmed?: () => void): void {
     const tab = activeTab.value
     if (!tab || isFourDPlaybackLocked(tab) || (!isStackLikeViewType(tab.viewType) && !isMprLikeViewType(tab.viewType)) || !payload.points.length) {
+      if (onUnconfirmed) queueMicrotask(onUnconfirmed)
       return
     }
 
@@ -3033,6 +3271,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       sliceIndex: payload.sliceIndex ?? resolveCurrentSliceIndex(tab, payload.viewportKey)
     }
 
+    if (routeRemoteDrawing(tab, payload.viewportKey, operationPayload, onUnconfirmed)) return
     if (isMprLikeViewType(tab.viewType)) {
       emitMprViewOperation(payload.viewportKey, operationPayload)
       return
@@ -3084,10 +3323,11 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       scope: payload.scope ?? 'image',
       sliceIndex: payload.sliceIndex ?? resolveCurrentSliceIndex(tab, payload.viewportKey)
     }
-    if ((tab.viewType === 'Stack' || tab.viewType === 'PET') && payload.actionType === 'end') {
+    if ((tab.viewType === 'Stack' || tab.viewType === 'PET') && payload.actionType === 'end' && !getSliceViewport(tab.viewId)) {
       stackStaging.noteAnnotation(tab.viewId)
     }
 
+    if (routeRemoteDrawing(tab, payload.viewportKey, operationPayload)) return
     if (isMprLikeViewType(tab.viewType)) {
       emitMprViewOperation(payload.viewportKey, operationPayload)
       return
@@ -3224,11 +3464,14 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
           plane.sliceIndex !== sliceIndex)) {
       return
     }
-    const baseline = payload.checkStability ? findMtfItem(tab, mtfId) : undefined
+    const expectedFrameId = numeric ? undefined : checkedFrameId(viewId, payload.viewportKey)
+    if (expectedFrameId === null) return
+    const previous = findMtfItem(tab, mtfId)
+    const baseline = payload.checkStability ? previous : undefined
     if (payload.checkStability && (!baseline?.metrics || baseline.status !== 'ready' ||
         baseline.stabilityStatus === 'pending' || baseline.actualMethod !== 'tukey_fft' ||
         !plane || baseline.sourceSopInstanceUid !== plane.sopInstanceUid || baseline.sliceIndex !== sliceIndex)) return
-    const { token: analysisRevision } = mtfAnalysisRequestGuard.start(analysisKey)
+    const { token: analysisRevision, signal } = mtfAnalysisRequestGuard.start(analysisKey)
     const scope: DrawingScope = 'image'
     if (baseline) {
       updateTabMtfState(tabKey, item => updateMtfItemCollection(item, {...baseline, stabilityStatus:'pending'}))
@@ -3257,10 +3500,17 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       )
     )
 
+    const stale = () => {
+      const current = getDrawingFrameIdentity(viewId, payload.viewportKey)
+      return current?.mode !== 'remote' || current.frameId !== expectedFrameId || !current.supportsFrameCheck
+    }
+    const changed = new Error('displayed-frame-changed')
     try {
       await ensureBackendConnection()
       const { postApi } = await loadTypedApi()
-      const data = await postApi('AnalyzeMtfApiV1ViewMtfAnalyzePost', buildMtfAnalysisRequest({
+      if (!mtfAnalysisRequestGuard.isCurrent(analysisKey, analysisRevision)) return
+      if (expectedFrameId && stale()) throw changed
+      const request = buildMtfAnalysisRequest({
         viewId,
         viewportKey: payload.viewportKey,
         points: baseline?.points ?? payload.points,
@@ -3268,7 +3518,12 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         analysisMethod: baseline?.analysisMethod ?? analysisMethod,
         checkStability: payload.checkStability,
         sourceSliceIndex: sliceIndex
-      }))
+      })
+      const data = await postApi('AnalyzeMtfApiV1ViewMtfAnalyzePost', {
+        ...request, ...(expectedFrameId && { expectedFrameId })
+      }, pinWorkspaceRequest(backendOwner(), signal))
+      if (expectedFrameId && (stale() || data.frameId !== expectedFrameId ||
+          data.viewId !== viewId || data.viewportKey !== payload.viewportKey)) throw changed
 
       if (!mtfAnalysisRequestGuard.isCurrent(analysisKey, analysisRevision)) {
         return
@@ -3316,6 +3571,17 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       mtfAnalysisRequestGuard.finish(analysisKey, analysisRevision)
     } catch (error) {
       if (!mtfAnalysisRequestGuard.isCurrent(analysisKey, analysisRevision)) {
+        return
+      }
+      const code = (error as { response?: { data?: { detail?: { code?: string } } } } | null)?.response?.data?.detail?.code
+      if (error === changed || code === 'displayed-frame-changed') {
+        viewerTabs.value = applyMtfAnalysisResultToTabs(viewerTabs.value, tabKey, mtfId, item => {
+          const pending = findMtfItem(item, mtfId)
+          if (!pending) return item
+          return updateMtfItemCollection(item, previous ?? pending, { remove: !previous })
+        })
+        mtfAnalysisRequestGuard.finish(analysisKey, analysisRevision)
+        if (activeTabKey.value === tabKey) drawingWarning('changed')
         return
       }
       if (baseline) {
@@ -3378,13 +3644,22 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     })
   }
 
-  function handleFourDPhaseChange(payload: { tabKey: string; phaseIndex: number }): void {
+  async function handleFourDPhaseChange(payload: { tabKey: string; phaseIndex: number }): Promise<void> {
     const tab = findFourDTab(payload.tabKey)
     if (!tab || tab.fourDIsPlaying) {
       return
     }
     const phaseIndex = Number.isFinite(payload.phaseIndex) ? Math.max(0, Math.trunc(payload.phaseIndex)) : 0
-    void views.setFourDPhase(payload.tabKey, phaseIndex)
+    fourDPlaybackStartTokens.delete(payload.tabKey)
+    if (!await views.verifyFourDTab(payload.tabKey)) return
+    try {
+      await views.setFourDPhase(payload.tabKey, phaseIndex)
+    } catch (error) {
+      console.error(viewerDiagnostic('Failed to switch 4D phases.', error))
+      if (await views.verifyFourDTab(payload.tabKey)) {
+        showStatusToast(locale.value === 'zh-CN' ? '无法切换时相，请重试。' : 'Could not change phase. Please try again.', 'error')
+      }
+    }
   }
 
   function handleFourDFpsChange(payload: { tabKey: string; fps: number }): void {
@@ -3407,63 +3682,119 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
   }
 
-  async function startFourDPlaybackAfterPreload(tabKey: string): Promise<void> {
+  async function startFourDPlaybackAfterPreload(tabKey: string): Promise<boolean> {
+    if (activeTabKey.value === tabKey) dismissPlaybackFailure()
     const token = Symbol()
     fourDPlaybackStartTokens.set(tabKey, token)
     try {
+      if (!await views.verifyFourDTab(tabKey) || fourDPlaybackStartTokens.get(tabKey) !== token) {
+        if (fourDPlaybackStartTokens.get(tabKey) === token) fourDPlaybackStartTokens.delete(tabKey)
+        return false
+      }
       await views.preloadFourDPhases(tabKey)
     } catch (error) {
-      if (fourDPlaybackStartTokens.get(tabKey) === token) fourDPlaybackStartTokens.delete(tabKey)
-      console.error(error)
-      return
+      if (fourDPlaybackStartTokens.get(tabKey) !== token) return false
+      fourDPlaybackStartTokens.delete(tabKey)
+      reportPlaybackFailure(tabKey, error)
+      return false
     }
     if (fourDPlaybackStartTokens.get(tabKey) !== token) {
-      return
+      return false
     }
     fourDPlaybackStartTokens.delete(tabKey)
 
     const refreshedTab = findFourDTab(tabKey)
-    if (!refreshedTab || refreshedTab.fourDIsPlaying) {
-      return
+    if (!refreshedTab || refreshedTab.fourDIsPlaying || activeTabKey.value !== tabKey) {
+      return false
     }
 
+    requestedPlayback.set(tabKey, token)
     emitFourDPlaybackStart({
       tabKey,
       phaseIndex: Math.max(0, Math.trunc(refreshedTab.fourDPhaseIndex ?? 0)),
       phaseCount: getFourDPhaseCount(refreshedTab),
       fps: clampFourDFps(refreshedTab.fourDPlaybackFps)
     })
+    return true
   }
 
-  function handleFourDPlaybackChange(payload: { tabKey: string; isPlaying: boolean }): void {
+  // A server may publish the registration even if the user stops waiting for
+  // its response. Pause at dispatch, not when the file picker opens.
+  function pausePlaybackForRegistration(): (() => void) | undefined {
+    let recheck: (() => void) | undefined
+    for (const tab of viewerTabs.value) {
+      if (tab.viewType !== '4D') continue
+      const running = tab.fourDIsPlaying || fourDPlaybackStartTokens.has(tab.key) || requestedPlayback.has(tab.key)
+      if (!running && tab.key !== activeTabKey.value) continue
+      const current = views.interruptFourDTab(tab)
+      if (running) {
+        fourDPlaybackStartTokens.delete(tab.key)
+        requestedPlayback.delete(tab.key)
+        tab.fourDIsPlaying = false
+        emitFourDPlaybackStop({ tabKey: tab.key })
+      }
+      if (tab.key !== activeTabKey.value) continue
+      recheck = () => {
+        if (current() && activeTabKey.value === tab.key) void views.verifyFourDTab(tab.key, { passive: true })
+      }
+    }
+    return recheck
+  }
+
+  // True only when a start request was sent. Playback itself is confirmed by the socket.
+  async function handleFourDPlaybackChange(payload: { tabKey: string; isPlaying: boolean }): Promise<boolean> {
     const tab = findFourDTab(payload.tabKey)
-    if (!tab) {
-      return
-    }
-    if (payload.isPlaying) {
-      void startFourDPlaybackAfterPreload(payload.tabKey)
-      return
-    }
+    if (!tab) return false
+    if (payload.isPlaying) return startFourDPlaybackAfterPreload(payload.tabKey)
     fourDPlaybackStartTokens.delete(payload.tabKey)
+    requestedPlayback.delete(payload.tabKey)
+    tab.fourDIsPlaying = false
     emitFourDPlaybackStop({ tabKey: payload.tabKey })
+    return false
+  }
+
+  function reportPlaybackFailure(tabKey: string, error: unknown): void {
+    console.error(viewerDiagnostic('Failed to load a 4D playback phase.', error))
+    if (activeTabKey.value === tabKey && findFourDTab(tabKey)) {
+      showStatusToast(locale.value === 'zh-CN'
+        ? '无法加载时相，播放已停止。请重试。'
+        : 'Could not load a phase. Playback stopped. Please try again.', 'error')
+      playbackFailureId = statusToastId
+    }
+  }
+
+  async function applyPlaybackPhase(tabKey: string, phaseIndex: number, cycle: symbol): Promise<void> {
+    try {
+      await views.setFourDPhase(tabKey, phaseIndex)
+    } catch (error) {
+      // A rejected plane may arrive after pause, close or a new play request.
+      if (requestedPlayback.get(tabKey) !== cycle) return
+      void handleFourDPlaybackChange({ tabKey, isPlaying: false })
+      reportPlaybackFailure(tabKey, error)
+    }
   }
 
   function handleFourDPhaseIndex(payload: FourDPlaybackPhaseEvent | undefined): void {
-    if (!payload?.tabKey) {
-      return
-    }
-    const tab = findFourDTab(payload.tabKey)
-    if (!tab) {
-      return
-    }
+    if (!payload?.tabKey) return
+    const cycle = requestedPlayback.get(payload.tabKey)
+    if (!cycle || !findFourDTab(payload.tabKey)) return
     const phaseIndex = Number.isFinite(payload.phaseIndex) ? Math.max(0, Math.trunc(payload.phaseIndex)) : 0
-    void views.setFourDPhase(payload.tabKey, phaseIndex)
+    void applyPlaybackPhase(payload.tabKey, phaseIndex, cycle)
   }
 
   function handleFourDPlaybackState(payload: FourDPlaybackStateEvent | undefined): void {
     if (!payload?.tabKey) {
       return
     }
+
+    if (payload.code === 'phase-source-conflict') {
+      const tab = findFourDTab(payload.tabKey)
+      if (tab) views.withdrawFourDTab(tab)
+      return
+    }
+    const cycle = requestedPlayback.get(payload.tabKey)
+    if (!cycle) return
+    if (!payload.isPlaying) requestedPlayback.delete(payload.tabKey)
 
     const normalizedPhaseIndex =
       typeof payload.phaseIndex === 'number' && Number.isFinite(payload.phaseIndex)
@@ -3484,7 +3815,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     )
 
     if (normalizedPhaseIndex !== null) {
-      void views.setFourDPhase(payload.tabKey, normalizedPhaseIndex)
+      void applyPlaybackPhase(payload.tabKey, normalizedPhaseIndex, cycle)
     }
   }
 
@@ -3550,16 +3881,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
   function setViewerStage(payload: WorkspaceReadyPayload): void {
     const nextElement = payload.element ?? null
-    const previousElement = viewerStage.value
     viewerStage.value = nextElement
     viewportElements.value = payload.viewportElements ?? {}
-
-    if (resizeObserver && previousElement && previousElement !== nextElement) {
-      resizeObserver.unobserve(previousElement)
-      observedViewerStage = null
-    }
+    observeSurfaces(payload)
     if (nextElement) {
-      setupResizeObserver()
       renderActiveTabWhenViewportReady(payload)
     }
   }
@@ -3596,8 +3921,11 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
   const {
     cleanupHover,
+    resetRemoteHover,
     clearHoverSample,
     getLastHoverSample,
+    refreshRemoteHover,
+    refreshNumericHover,
     handleHoverInfo,
     handleHoverViewportChange,
     stripHoverCornerInfo,
@@ -3606,9 +3934,11 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     useViewerWorkspaceHover({
       activeTab,
       activeViewportKey,
+      sampleNumericHover: hoverSlice,
       updateHoverCornerInfoByViewId
     })
 
+  const compareNavigation = createCompareSliceNavigation()
   const views = useViewerWorkspaceViews({
     activeTabKey,
     activeViewportKey,
@@ -3616,24 +3946,34 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     clearPendingVolumeConfig,
     completeActiveMprCrosshairDragLock,
     clearActiveMprCrosshairDragLock,
+    ensureBackendConnection,
     ensureSeriesCornerInfo,
     isViewLoading,
     message,
     onBackgroundRenderError: detail => showStatusToast(detail, 'error'),
+    onLayoutReset: discardLayoutDrops,
     onViewUnavailable: (notice) => {
       viewUnavailableNotice.value = notice
     },
     onBeforeCloseTab: (tab) => {
+      discardLayoutDrops(tab.key)
+      compareNavigation.forget(tab.key)
       if (tab.viewType === '4D') {
         fourDPlaybackStartTokens.delete(tab.key)
+        requestedPlayback.delete(tab.key)
         emitFourDPlaybackStop({ tabKey: tab.key })
       }
     },
     onReleaseView: (viewId) => {
+      volumeInteractionByView.delete(viewId)
+      slabReadings.release(viewId)
+      fusionReadings.release(viewId)
       clearHoverSample(viewId)
+      clearPendingVolumeConfig(viewId)
+      clearPendingSurfaceConfig(viewId)
       const dispose = stackStaging.disposer(viewId)
       if (dispose) {
-        void dispose().catch(error => console.error('Workspace view release failed', error))
+        void dispose().catch(error => console.error(viewerDiagnostic('Workspace view release failed', error)))
         return true
       }
       stackStaging.forget(viewId)
@@ -3646,6 +3986,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     seriesList,
     stripHoverCornerInfo,
     getLastHoverSample,
+    refreshRemoteHover,
     viewerStage,
     viewerTabs,
     viewportElements,
@@ -3656,10 +3997,63 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     isViewLoading: () => isViewLoading.value,
     renderTab: (tabKey) => views.renderTab(tabKey)
   })
+  provide(VIEW_RESIZE_BUSY, resizeRenderScheduler.busy)
   const viewInteractionOperationScheduler = createMprInteractionOperationScheduler<ViewOperationPayload>({
     emit: (_operationKey, payload) => emitViewOperation(payload)
   })
   const implicitDragInteractionIds = new Map<string, string>()
+  const pendingWindowAcks = new Map<string, symbol>()
+  type ViewportDrag = {
+    tabKey: string
+    viewId: string
+    interactionId: string
+    opType: ViewOperationType
+    targets: ReturnType<typeof resolveOperationTargets>
+    remote: Set<string>
+    petGuard?: NonNullable<ReturnType<typeof petWindowGuard>>
+  }
+  let viewportDrag: ViewportDrag | undefined
+  function interruptTarget(drag: ViewportDrag, target: ViewportDrag['targets'][number]): void {
+    cancelLocalSliceDrag(target.viewId, drag.interactionId)
+    if (!drag.remote.has(target.viewId) || getSliceViewport(target.viewId)) return
+    const owner = viewerTabs.value.find(item => item.key === drag.tabKey)
+    if (!owner || getActiveViewIdForTab(owner, target.viewportKey) !== target.viewId) return
+    // A bitmap preview needs its full-resolution frame even on interruption.
+    // Omitting canvas size and deltas ends only the original interaction
+    // without replaying the pointer's final position in a changed viewport.
+    emitScheduledViewOperation({
+      viewId: target.viewId, opType: drag.opType, interactionId: drag.interactionId,
+      actionType: 'end', ...windowGuard(target), ...drag.petGuard
+    })
+  }
+  function interruptViewportDrag(): void {
+    interruptRegistrationDrag()
+    const drag = viewportDrag
+    if (!drag) return
+    viewportDrag = undefined
+    const key = `${drag.viewId}:${drag.opType}`
+    if (implicitDragInteractionIds.get(key) === drag.interactionId) implicitDragInteractionIds.delete(key)
+    if (fusionPetWindowDrag?.interactionId === drag.interactionId) fusionPetWindowDrag = null
+    if (trackpadZoomSession?.interactionId === drag.interactionId) {
+      if (trackpadZoomSession.timeout != null) window.clearTimeout(trackpadZoomSession.timeout)
+      trackpadZoomSession = null
+    }
+    for (const target of drag.targets) interruptTarget(drag, target)
+  }
+  function interruptHiddenViewportDrag(): void {
+    if (document.hidden) interruptViewportDrag()
+  }
+  const portrait = window.matchMedia?.('(orientation: portrait)')
+  watch([activeTabKey, activeViewportKey], () => {
+    interruptViewportDrag()
+    pendingWindowAcks.clear()
+  }, { flush: 'sync' })
+
+  function warnWindowChanged(): void {
+    showStatusToast(locale.value === 'zh-CN'
+      ? '部分窗值调整未确认。请等影像加载完成后核对并重试。'
+      : 'Some window adjustments were not confirmed. Wait for the images to load, then check and retry.', 'warning')
+  }
   const wheelScrollAccumulatorByViewport = new Map<string, number>()
   let trackpadZoomSession: {
     anchorX: number
@@ -3671,16 +4065,79 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     totalDeltaY: number
     viewportKey: string
   } | null = null
-  const pendingPseudocolorOverlayPreservationViewIds = new Set<string>()
-  const pendingMissingMprImageRecoveryKeys = new Set<string>()
-  const rotate3dInteractionGuardByView = new Map<string, { id: string; startedAt: number; endedAt: number | null }>()
+  // The server owns one camera interaction per volume, not one per tool.
+  // A second finger can supersede the first rotation before it gets a still.
+  // Keep a settled entry (null ID) so a late preview cannot undo a full frame.
+  const volumeInteractionByView = new Map<string, {
+    id: string | null; startedAt: number; pendingChecks: number; pendingPetConfig?: boolean
+  }>()
 
   function emitViewOperation(payload: ViewOperationPayload): void {
-    if (payload.opType === VIEW_OPERATION_TYPES.pseudocolor && payload.viewId) {
-      pendingPseudocolorOverlayPreservationViewIds.add(payload.viewId)
+    if (fusionReadings.recovering(payload.viewId)) return
+    if (!payload.actionType && !payload.interactionId) {
+      const camera = volumeInteractionByView.get(payload.viewId)
+      // An unchanged PET setting can succeed without producing another frame.
+      // Keep the gesture's still eligible until a replacement actually arrives.
+      if (camera?.id && payload.opType === VIEW_OPERATION_TYPES.petConfig) camera.pendingPetConfig = true
+      else if (camera) camera.id = null
     }
     recordInteractivePreviewSendTiming(payload)
     const { previewFeedbackMode: _previewFeedbackMode, ...socketPayload } = payload
+    let samplingReceipt = samplingReceipts.get(payload)
+    if (activeTab.value?.viewType === 'PETCTFusion' && Object.values(activeTab.value.fusionViewIds ?? {}).includes(payload.viewId)) {
+      const tab = activeTab.value
+      if (payload.opType === VIEW_OPERATION_TYPES.scroll) {
+        samplingReceipt = fusionReadings.scroll(tab, payload.delta)
+      } else if (payload.opType === VIEW_OPERATION_TYPES.pseudocolor && payload.pseudocolorPreset && payload.fusionPseudocolorTargets) {
+        samplingReceipt = fusionReadings.palette(tab, payload.fusionPseudocolorTargets, payload.pseudocolorPreset)
+      } else if (payload.opType === VIEW_OPERATION_TYPES.fusionConfig) {
+        if (payload.fusionPetPanePseudocolorPreset) {
+          samplingReceipt = fusionReadings.palette(tab, [FUSION_PET_AXIAL_PANE_KEY], payload.fusionPetPanePseudocolorPreset)
+        } else if (payload.pseudocolorPreset) {
+          samplingReceipt = fusionReadings.palette(tab, [FUSION_OVERLAY_AXIAL_PANE_KEY], payload.pseudocolorPreset)
+        }
+      }
+    }
+    if (samplingReceipt) return emitSocketViewOperation(socketPayload, undefined, samplingReceipt)
+    if (payload.opType === VIEW_OPERATION_TYPES.mprSegmentation && payload.expectedSegmentationDataVersion) {
+      const owner = viewerTabs.value.find(tab => tab.mprSegmentationDelivery?.viewId === payload.viewId)
+      const edit = owner?.mprSegmentationDelivery
+      if (!owner || !edit || edit.dataVersion !== payload.expectedSegmentationDataVersion ||
+          edit.revision !== payload.mprSegmentationConfig?.clientRevision) return
+      const receipt = submitMprSegmentation(socketPayload)
+      if (edit.state === 'waiting') void receipt.then(result => {
+        viewerTabs.value = viewerTabs.value.map(tab => {
+          if (tab.key !== owner.key) return tab
+          const next = settleSegmentation(tab, edit, result)
+          if (next !== tab && result !== 'applied' && activeTabKey.value === tab.key) {
+            showStatusToast(segmentationRejectionText(result, locale.value === 'zh-CN'), 'warning')
+          }
+          return next
+        })
+      })
+      return
+    }
+    if (payload.expectedWindowDomain !== undefined || payload.expectedPetUnit !== undefined) {
+      const id = payload.viewId
+      if (payload.actionType === 'start') pendingWindowAcks.delete(id)
+      if (!payload.actionType || payload.actionType === 'end') {
+        const attempt = Symbol()
+        pendingWindowAcks.set(id, attempt)
+        emitSocketViewOperation(socketPayload, () => {
+          if (pendingWindowAcks.get(id) !== attempt) return
+          pendingWindowAcks.delete(id)
+          if (payload.expectedPetUnit && payload.petUnit) {
+            viewerTabs.value = viewerTabs.value.map(tab => {
+              if (tab.pendingMprPetUnit?.unit !== payload.petUnit || !tab.pendingMprPetUnit?.views.includes(id) ||
+                  tab.petInfo?.petUnit !== payload.expectedPetUnit) return tab
+              return { ...tab, pendingMprPetUnit: null }
+            })
+          }
+          warnWindowChanged()
+        })
+        return
+      }
+    }
     emitSocketViewOperation(socketPayload)
   }
 
@@ -3744,24 +4201,32 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     return typeof raw === 'string' && raw.trim() ? raw : null
   }
 
-  function shouldDropStaleRotate3dImageUpdate(tab: ViewerTabItem, payload: Partial<ViewImageResponse>): boolean {
+  function shouldDropStaleVolumeImageUpdate(tab: ViewerTabItem, payload: Partial<ViewImageResponse>): boolean {
     if (tab.viewType !== '3D' || !payload.viewId) {
       return false
     }
-    const guard = rotate3dInteractionGuardByView.get(payload.viewId)
+    const guard = volumeInteractionByView.get(payload.viewId)
     if (!guard) {
       return false
     }
-    if (performance.now() - guard.startedAt > ROTATE3D_INTERACTION_GUARD_TTL_MS) {
-      rotate3dInteractionGuardByView.delete(payload.viewId)
-      return false
-    }
     const interactionId = getPayloadInteractionId(payload)
+    if (guard.id && guard.pendingPetConfig) {
+      const current = tab.imageUpdateRevisions?.[payload.viewId]
+      const incoming = getImageUpdateRenderRevision(payload)
+      if ((current != null && incoming != null && incoming < current) ||
+          isInteractivePreviewPayload(payload) || normalizeImageUpdateRenderIntent(payload) !== 'full') return true
+    }
     if (interactionId !== guard.id) {
-      return true
+      if (interactionId) return true
+      // A checked setting may publish its untagged result before its ACK.
+      // Keep the timeout as a fallback only for frames without an ID.
+      if (!guard.pendingChecks && !guard.pendingPetConfig) {
+        return performance.now() - guard.startedAt <= VOLUME_UNTAGGED_FRAME_TIMEOUT_MS
+      }
     }
     if (!isInteractivePreviewPayload(payload)) {
-      rotate3dInteractionGuardByView.delete(payload.viewId)
+      guard.id = null
+      guard.pendingPetConfig = false
     }
     return false
   }
@@ -3809,29 +4274,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       : null
   }
 
-  function hasMissingDisplayedMprImage(tab: ViewerTabItem | undefined): boolean {
-    if (!tab || (tab.viewType !== 'MPR' && tab.viewType !== '4D')) {
-      return false
-    }
-    return MPR_VIEWPORT_KEYS.some((viewportKey) => Boolean(tab.viewportViewIds?.[viewportKey]) && !tab.viewportImages?.[viewportKey])
-  }
-
-  function scheduleMissingMprImageRecovery(tabKey: string): void {
-    if (pendingMissingMprImageRecoveryKeys.has(tabKey)) {
-      return
-    }
-
-    pendingMissingMprImageRecoveryKeys.add(tabKey)
-    window.setTimeout(() => {
-      pendingMissingMprImageRecoveryKeys.delete(tabKey)
-      const tab = viewerTabs.value.find((item) => item.key === tabKey)
-      if (!hasMissingDisplayedMprImage(tab) || isViewLoading.value) {
-        return
-      }
-      void views.renderTabInBackground(tabKey, true)
-    }, 0)
-  }
-
   function handleImageUpdate(...args: unknown[]): void {
     const normalized = normalizeImageUpdateArgs(args)
     if (!normalized) {
@@ -3848,7 +4290,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (!tab) {
       return
     }
-    if (shouldDropStaleRotate3dImageUpdate(tab, payload)) {
+    if (shouldDropStaleVolumeImageUpdate(tab, payload)) {
       return
     }
     applyThreeDFrameTransportUpdate(payload)
@@ -3862,44 +4304,59 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         typeof rawMprRevision === 'number' && Number.isFinite(rawMprRevision) ? rawMprRevision : null
       )
     }
-    const shouldPreserveFrontendOverlays =
-      pendingPseudocolorOverlayPreservationViewIds.has(viewId) && payload.color?.pseudocolorPreset != null
-    if (shouldPreserveFrontendOverlays) {
-      pendingPseudocolorOverlayPreservationViewIds.delete(viewId)
-    }
     if (
       (tab.viewType === 'MPR' || tab.viewType === '4D') &&
       views.queueMprFrameBatch(tab.key, payload, imageBinary, extraImageBinaries)
     ) {
       return
     }
-    views.updateTabImage(
-      tab.key,
-      shouldPreserveFrontendOverlays
-        ? {
-            ...payload,
-            annotations: undefined,
-            measurements: undefined
-          }
-        : payload,
-      imageBinary,
-      extraImageBinaries
-    )
-    scheduleMissingMprImageRecovery(tab.key)
+    // Palette changes may produce no reply. The next bitmap owns its own
+    // overlays and export proof, even if it is already for another slice.
+    views.updateTabImage(tab.key, payload, imageBinary, extraImageBinaries)
+    if (connectionState.value === 'connected' && fusionReadings.recovering(viewId)) {
+      const current = views.findTabByViewId(viewId)
+      const pane = FUSION_PANE_KEYS.find(key => current?.fusionViewIds?.[key] === viewId)
+      const source = pane && current?.fusionImages?.[pane]
+      if (pane && source && source !== tab.fusionImages?.[pane]) fusionReadings.received(viewId, source, payload.dataVersion)
+    }
+  }
+
+  function observeSocketSlice(header: SliceHeader): void {
+    stackStaging.observeFrame(header)
+    if (connectionState.value !== 'connected') return
+    if (!header.metadata.petInfo && !header.metadata.fusionInfo) return
+    // A local resize or a cache hit also publishes a numeric slice. Only
+    // a frame committed from this connection can recover an interrupted tab.
+    const current = getSliceViewport(header.viewId)
+    if (current?.frame.header !== header) return
+    if (header.metadata.fusionInfo) {
+      fusionReadings.received(header.viewId, current.source, header.dataVersion)
+      return
+    }
+    const tab = views.findTabByViewId(header.viewId)
+    if (tab?.petFrameVersion !== null) return
+    const installed = tab.viewType === 'PET' ? tab.imageSrc === current.source :
+      tab.viewType === 'MPR' && Object.values(tab.viewportImages ?? {}).includes(current.source)
+    if (installed) tab.petFrameVersion = header.dataVersion
   }
 
   function handleSliceResult(header: SliceHeader, binary: ArrayBuffer | Uint8Array): void {
-    if (!views.findTabByViewId(header.viewId)) return
+    if (!socketMatchesOwner() || !header.viewId || !views.findTabByViewId(header.viewId)) return
     try {
       const view = acceptSlice(header, binary)
-      if (view && socketMatchesOwner()) stackStaging.observeFrame(header)
-    } catch (error) { handleImageError({ message: String(error) }) }
+      if (view && socketMatchesOwner()) observeSocketSlice(header)
+    } catch (error) { handleImageError({ viewId: header.viewId, message: String(error) }) }
   }
   const unsubscribeSlices = subscribeSlices(view => {
     const tab = views.findTabByViewId(view.frame.header.viewId)
     if (!tab) return
     const resetWindow = tab.viewType === 'PET' && stackStaging.disposer(tab.viewId) ? tab.initialWindowInfo : null
-    views.updateTabImage(tab.key, slicePresentation(view), new Uint8Array(), {}, view.source)
+    const { viewId } = view.frame.header
+    // A stationary pointer also crosses source planes when a reconstruction scrolls.
+    refreshNumericHover(viewId, view.source + ':' + (view.display.petUnit ?? ''))
+    const presentation = slicePresentation(view)
+    if (presentation.petInfo) presentation.dataVersion = view.frame.header.dataVersion
+    views.updateTabImage(tab.key, presentation, new Uint8Array(), {}, view.source)
     if (resetWindow) {
       // The PET reducer treats its incoming VOI as initial, even on a resize.
       // Keep the source reset preset separate from the restored display.
@@ -3908,7 +4365,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
   })
   onBeforeUnmount(unsubscribeSlices)
-  const unsubscribeSliceErrors = subscribeSliceErrors(handleImageError)
+  const unsubscribeSliceErrors = subscribeSliceErrors(error => {
+    // Stack navigation failures are shown on the affected canvas, including Compare.
+    if (!error.reason) handleImageError(error)
+  })
   onBeforeUnmount(unsubscribeSliceErrors)
 
   function handleImageMetadataUpdate(payload: Partial<ViewImageResponse> | undefined): void {
@@ -3917,7 +4377,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
     const tab = views.findTabByViewId(viewId)
-    if (!tab || shouldDropStaleRotate3dImageUpdate(tab, payload)) {
+    if (!tab || shouldDropStaleVolumeImageUpdate(tab, payload)) {
       return
     }
     applyThreeDFrameTransportUpdate(payload)
@@ -3945,7 +4405,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     views.updateMprState(tab.key, payload)
-    scheduleMissingMprImageRecovery(tab.key)
   }
 
   const interactivePreviewTimingByView = new Map<string, number>()
@@ -4130,6 +4589,16 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   }
 
   function handleImageError(error: ({ message?: string } & Partial<ViewImageResponse>) | undefined): void {
+    if (error?.viewId && error.message === missingStackInstance) {
+      rollbackRemoteStackNavigation(error.viewId)
+      if (views.findTabByViewId(error.viewId)?.key === activeTabKey.value) {
+        showStatusToast(locale.value === 'zh-CN'
+          ? '所选切片缺少有效的 SOPInstanceUID，无法显示。请检查原始影像或选择其他切片。'
+          : 'The selected slice has no valid SOPInstanceUID. Check the source images or select a different slice.', 'error')
+      }
+    }
+    const failedViewId = views.failInitialStackFrame(error?.viewId)
+    const failedOwner = failedViewId ? views.findTabByViewId(failedViewId) : undefined
     if (error?.mprBatchId) {
       views.failMprFrameBatch(error)
     }
@@ -4143,10 +4612,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       clearActiveMprCrosshairDragLock()
       void views.renderTabInBackground(tabKey, true)
     }
-    const tab = activeTab.value
-    if (tab?.loadingProgress) {
+    if (failedOwner?.loadingProgress && (!failedOwner.loadingProgress.viewId || failedOwner.loadingProgress.viewId === failedViewId)) {
       viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
+        item.key === failedOwner.key
           ? {
               ...item,
               loadingProgress: null
@@ -4157,7 +4625,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (error?.message) {
       message.value = error.message
       if (error.message.toLowerCase().includes('view size has not been set')) {
-        void recoverFromMissingViewSize()
+        if (failedOwner?.key === activeTabKey.value) void recoverFromMissingViewSize()
         return
       }
 
@@ -4197,6 +4665,45 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     views.updateViewProgress(payload)
   }
 
+  function interruptViewSession(): void {
+    // A debounce timer can otherwise outlive the session that owns the edit.
+    discardAllPendingVolumeConfig()
+    discardAllPendingSurfaceConfig()
+    fusionReadings.disconnect(viewerTabs.value)
+    if (activeTab.value?.mprSegmentationBeforeMove) {
+      showStatusToast(locale.value === 'zh-CN'
+        ? '连接中断，分割预览已取消。重连后请核对选区并重新调整。'
+        : 'Connection lost. Segmentation preview cancelled. Check the region and adjust it after reconnecting.', 'warning')
+    }
+    // A replacement socket may bind the same views before the last preview
+    // timer fires. Cancel this operation only, across all open MPR panes.
+    for (const tab of viewerTabs.value) {
+      if (!tab.mprSegmentationBeforeMove) continue
+      for (const id of Object.values(tab.viewportViewIds ?? {})) {
+        if (id) viewInteractionOperationScheduler.cancelOperation(id, { opType: VIEW_OPERATION_TYPES.mprSegmentation, actionType: 'move' })
+      }
+    }
+    if (viewportDrag && (volumeInteractionByView.has(viewportDrag.viewId) || fusionReadings.recovering(viewportDrag.viewId))) {
+      // Never queue a synthetic end for replay on the replacement socket.
+      viewInteractionOperationScheduler.cancelOperation(viewportDrag.viewId, viewportDrag)
+      viewportDrag.remote.clear()
+      interruptViewportDrag()
+    }
+    volumeInteractionByView.clear()
+    resetRemoteHover()
+    fourDPlaybackStartTokens.clear()
+    requestedPlayback.clear()
+    viewerTabs.value = viewerTabs.value.map(original => {
+      const item = interruptSegmentation(original)
+      if (item.viewType === '4D') return { ...item, fourDIsPlaying: false }
+      if ((item.viewType === 'PET' || item.viewType === 'MPR') && item.petInfo?.supportsPetWindowCheck) {
+        // A bitmap from the previous socket can still finish decoding.
+        return { ...item, petFrameVersion: null }
+      }
+      return item
+    })
+  }
+
   const {
     cleanupSocketListeners,
     configureBackendOrigin,
@@ -4205,41 +4712,109 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     updateConnectionState
   } = useViewerWorkspaceConnection({
     backendOrigin,
-    onConnected: async () => {
-      await initializeThreeDTransport()
+    onWorkspaceExpired: () => {
+      if (!socketMatchesOwner()) return
+      invalidateApiSession()
+      retireWorkspace(true)
+      applyBackendOrigin(backendOrigin.value, { connect: true })
+    },
+    onViewUnavailable: viewId => {
+      const owner = views.findTabByViewId(viewId)
+      if (!owner) return
+      views.closeTab(owner.key)
+      showStatusToast(locale.value === 'zh-CN'
+        ? '先前的视图已失效。请从序列列表重新打开。'
+        : 'The previous view is unavailable. Reopen it from the series list.', 'warning', { durationMs: 8000 })
+      reopenWarning = { id: statusToastId, tabKey: owner.key, missingViewId: viewId }
+    },
+    onConnected: async (connected) => {
+      const current = () => connected() && socketMatchesOwner()
+      if (!current()) return
+      slabReadings.reconnect()
+      resetRemoteHover()
+      const resumeVolumes = views.rebindOpenViews({ deferVolumes: true })
+      await initializeThreeDTransport(current)
+      if (!current()) return
       restartThreeDWebRtcTransports()
-      views.rebindOpenViews()
+      resumeVolumes()
     },
     onDisconnected: () => {
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.viewType === '4D'
-          ? {
-              ...item,
-              fourDIsPlaying: false
-            }
-          : item
-      )
+      slabReadings.disconnect()
+      interruptViewSession()
     },
-    onReconnecting: () => {
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.viewType === '4D'
-          ? {
-              ...item,
-              fourDIsPlaying: false
-            }
-          : item
-      )
-    },
+    onReconnecting: interruptViewSession,
     onFourDPhaseIndex: handleFourDPhaseIndex,
     onFourDPlaybackState: handleFourDPlaybackState,
     onHoverInfo: handleHoverInfo,
     onImageError: handleImageError,
     onImageUpdate: handleImageUpdate,
+    isCurrentOwner: socketMatchesOwner,
+    discardPendingMprBatches: () => {
+      discardPendingMprBatches()
+      views.discardPendingMprFrames()
+    },
     onSliceResult: handleSliceResult,
     onImageMetadataUpdate: handleImageMetadataUpdate,
     onMprStateUpdate: handleMprStateUpdate,
     onViewProgress: handleViewProgress
   })
+
+  provide(MPR_SEGMENTATION_OFFLINE, computed(() => segmentationOffline(connectionState.value)))
+
+  // A transport reconnect can rebind the same view IDs. A replacement
+  // service (even on the same port) or workspace cannot own those IDs.
+  function retireWorkspace(expired = false): void {
+    const hadImages = Boolean(viewerTabs.value.length || seriesList.value.length)
+    socketOwner = undefined
+    cleanupSocketListeners(true)
+    workspaceEpoch.value++
+    volumeInteractionByView.clear()
+    slabReadings.clear()
+    fusionReadings.clear()
+    dismissStatusToast()
+    message.value = ''
+    for (const tab of viewerTabs.value) compareNavigation.forget(tab.key)
+    mtfAnalysisRequestGuard.cancelAll()
+    workspaceDocument.cancel()
+    stackStaging.retire()
+    activeSelection = ++nextSelection
+    folderLoadRequestGuard.cancel()
+    pendingLayoutDrops.clear()
+    isLoadingFolder.value = false
+    loadingSeriesCornerInfo.clear()
+    seriesRegistrations.value.clear()
+    viewInteractionOperationScheduler.cancel()
+    resizeRenderScheduler.cancel()
+    fusionAlphaCommitScheduler.cancel()
+    viewportDrag = undefined
+    if (trackpadZoomSession?.timeout != null) window.clearTimeout(trackpadZoomSession.timeout)
+    trackpadZoomSession = null
+    implicitDragInteractionIds.clear()
+    pendingWindowAcks.clear()
+    wheelScrollAccumulatorByViewport.clear()
+    clearRegistrationDrag()
+    interruptedRegistrations.clear()
+    fourDPlaybackStartTokens.clear()
+    requestedPlayback.clear()
+    petUnitRefreshTimers.forEach(timer => window.clearTimeout(timer))
+    petUnitRefreshTimers.clear()
+    outstandingSettings.clear()
+    stageReadyRenderKeys.clear()
+    viewUnavailableNotice.value = null
+    resetRemoteHover()
+    views.retireWorkspace()
+    if (!hadImages) return
+    if (expired) {
+      showStatusToast(locale.value === 'zh-CN'
+        ? '断线期间工作区已过期。请重新打开原片。'
+        : 'The workspace expired while disconnected. Reopen the source images.', 'warning', { durationMs: 10000 })
+      reopenWarning = { id: statusToastId }
+      return
+    }
+    showStatusToast(locale.value === 'zh-CN'
+      ? '服务或工作区已更换，请重新打开原片。'
+      : 'The service or workspace changed. Reopen the source images.', 'warning')
+  }
 
   function setBackendOrigin(origin: string): boolean {
     const nextOrigin = origin.trim().replace(/\/+$/, '')
@@ -4248,6 +4823,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     const changed = backendOrigin.value !== nextOrigin
+    if (changed && socketOwner) retireWorkspace()
     backendOrigin.value = nextOrigin
     configureBackendOrigin(nextOrigin)
     return changed
@@ -4263,7 +4839,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       connectionState.value === 'connected' ||
       connectionState.value === 'connecting' ||
       connectionState.value === 'reconnecting'
-    if (hasStartedBackendConnection && !changed && isConnectionActive) {
+    if (hasStartedBackendConnection && !changed && isConnectionActive && socketMatchesOwner()) {
       return
     }
 
@@ -4278,6 +4854,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
+    if (status.starting && socketOwner) {
+      invalidateApiSession()
+      retireWorkspace()
+    }
     setBackendOrigin(status.origin)
     if (status.starting) {
       updateConnectionState('starting')
@@ -4289,18 +4869,27 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
   }
 
-  async function waitForBackendReady(timeoutMs = 20000): Promise<BackendStatus> {
+  async function waitForBackendReady(): Promise<BackendStatus> {
+    let timeoutMs = 20_000
     const startedAt = Date.now()
-    let latestStatus = await viewerRuntime.getBackendStatus()
-    applyBackendStatus(latestStatus)
-
-    while (!latestStatus.ready && (latestStatus.starting || !latestStatus.error) && Date.now() - startedAt < timeoutMs) {
+    const revision = workspaceEpoch.value
+    do {
+      if (workspaceEpoch.value !== revision) throw new Error('workspace-changed')
+      const notice = backendNotice
+      const latestStatus = await viewerRuntime.getBackendStatus()
+      if (workspaceEpoch.value !== revision) throw new Error('workspace-changed')
+      if (notice === backendNotice) {
+        applyBackendStatus(latestStatus)
+        // Keep a folder picked during application startup until the desktop
+        // host has reported success or failure. Web and idle checks stay short.
+        if (viewerRuntime.platform === 'desktop' && latestStatus.starting) {
+          timeoutMs = DESKTOP_STARTUP_TIMEOUT_MS + 5_000
+        }
+        if (latestStatus.ready || (!latestStatus.starting && latestStatus.error)) return latestStatus
+      }
       await new Promise<void>((resolve) => window.setTimeout(resolve, 250))
-      latestStatus = await viewerRuntime.getBackendStatus()
-      applyBackendStatus(latestStatus)
-    }
-
-    return latestStatus
+    } while (Date.now() - startedAt < timeoutMs)
+    throw new Error('Backend service is not ready.')
   }
 
   async function ensureBackendConnection(): Promise<void> {
@@ -4314,7 +4903,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         if (!status.ready) {
           throw new Error(status.error || 'Backend service is not ready.')
         }
-        applyBackendOrigin(status.origin, { connect: true })
       })().finally(() => {
         backendConnectionPromise = null
       })
@@ -4430,7 +5018,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     return steps
   }
 
-  function handleViewportWheel(payload: number | { viewportKey: string; deltaY: number; exact?: boolean; deltaX?: number; deltaMode?: number; ctrlKey?: boolean; canvasX?: number; canvasY?: number; canvasWidth?: number; canvasHeight?: number }): void {
+  function handleViewportWheel(payload: ViewportWheelInput): void {
     const tab = activeTab.value
     if (!tab) {
       return
@@ -4438,6 +5026,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
     const viewportKey = typeof payload === 'number' ? activeViewportKey.value : payload.viewportKey
     const deltaY = typeof payload === 'number' ? payload : payload.deltaY
+    if (fusionReadings.recovering(tab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY])) return
     if (typeof payload !== 'number' && payload.ctrlKey) {
       setActiveViewportKey(viewportKey)
       handleTrackpadPinchZoom(payload)
@@ -4456,6 +5045,15 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       typeof payload !== 'number' && payload.exact === true
     )
     const scroll = normalizedDelta > 0 ? normalizedDelta : normalizedDelta < 0 ? normalizedDelta : 0
+    if (tab.viewType === 'CompareStack') {
+      const selected = typeof payload !== 'number' && payload.exact ? payload.compareSlice : undefined
+      const layer = selected != null && Number.isSafeInteger(selected) && selected > 0 ? selected : undefined
+      if (!scroll && layer == null) return
+      const targets = resolveOperationTargets(tab, viewportKey, VIEW_OPERATION_TYPES.scroll)
+      compareNavigation.move(tab, targets, scroll, layer, (viewId, delta) =>
+        emitViewOperation({ viewId, opType: VIEW_OPERATION_TYPES.scroll, delta }))
+      return
+    }
     if (!scroll) {
       return
     }
@@ -4468,7 +5066,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       emitMprViewOperation(viewportKey, {
         opType: VIEW_OPERATION_TYPES.scroll,
         delta: scroll
-      })
+      }, typeof payload === 'number' ? undefined : payload.onFourDScrollRejected)
       return
     }
 
@@ -4520,7 +5118,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       opType: ViewOperationType
       phase: 'start' | 'move' | 'end'
       viewportKey: string
-    }
+    },
+    interactionId: string | undefined
   ): boolean {
     if (tab.viewType !== 'PETCTFusion' || payload.opType !== VIEW_OPERATION_TYPES.window || !isFusionPetDisplayPane(payload.viewportKey)) {
       return false
@@ -4528,33 +5127,27 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
     const paneKey = resolveFusionPaneKey(payload.viewportKey)
     const viewId = tab.fusionViewIds?.[paneKey] ?? ''
-    if (!viewId) {
+    if (!viewId || !interactionId || tab.pendingFusionPetUnit ||
+        (!tab.fusionImages?.[paneKey] && !getSliceViewport(viewId))) {
       return true
     }
 
     if (payload.phase === DRAG_ACTION_TYPES.start) {
-      fusionPetWindowDragOriginMax = resolveFusionPetWindowMax(tab)
+      fusionPetWindowDrag = { viewId, interactionId, originMax: resolveFusionPetWindowMax(tab) }
       return true
     }
 
+    const drag = fusionPetWindowDrag
+    if (drag?.viewId !== viewId || drag.interactionId !== interactionId) {
+      return true
+    }
     if (payload.phase === DRAG_ACTION_TYPES.end) {
-      const petWindowMax = resolveFusionPetWindowMax(tab)
-      fusionPetWindowDragOriginMax = null
-      emitScheduledViewOperation({
-        viewId,
-        opType: VIEW_OPERATION_TYPES.fusionConfig,
-        actionType: DRAG_ACTION_TYPES.end,
-        fusionPetWindowMin: DEFAULT_FUSION_PET_WINDOW_MIN,
-        fusionPetWindowMax: petWindowMax
-      })
-      return true
+      fusionPetWindowDrag = null
     }
 
-    if (!payload.deltaX && !payload.deltaY) {
-      return true
-    }
-
-    const baseMax = fusionPetWindowDragOriginMax ?? resolveFusionPetWindowMax(tab)
+    // A preview can arrive between the final move and release. Both carry
+    // total displacement, so neither operation needs the most recent image.
+    const baseMax = drag.originMax
     const dragSensitivity = resolveFusionPetWindowDragSensitivity(baseMax)
     const petWindowMax = Math.max(
       DEFAULT_FUSION_PET_WINDOW_MIN,
@@ -4564,7 +5157,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     emitScheduledViewOperation({
       viewId,
       opType: VIEW_OPERATION_TYPES.fusionConfig,
-      actionType: DRAG_ACTION_TYPES.move,
+      actionType: payload.phase,
       fusionPetWindowMin: DEFAULT_FUSION_PET_WINDOW_MIN,
       fusionPetWindowMax: petWindowMax
     })
@@ -4586,7 +5179,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     anchorY?: number
   }): void {
     const tab = activeTab.value
-    if (!tab || isFourDPlaybackLocked(tab)) {
+    if (!tab || isFourDPlaybackLocked(tab) || fusionReadings.recovering(tab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY])) {
       return
     }
 
@@ -4611,16 +5204,21 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
-    const supportsInteractionSession =
+    const ownsDrag =
       payload.opType === VIEW_OPERATION_TYPES.pan ||
       payload.opType === VIEW_OPERATION_TYPES.zoom ||
       payload.opType === VIEW_OPERATION_TYPES.window ||
       payload.opType === VIEW_OPERATION_TYPES.rotate3d
     const interactionKey = `${viewId}:${payload.opType}`
+    const windowing = payload.opType === VIEW_OPERATION_TYPES.window
+    // The PET intensity tool is a tagged window drag on the same 3D view.
+    const volumeDrag = tab.viewType === '3D' && ownsDrag
+    if (volumeDrag && connectionState.value !== 'connected') return
+    if (ownsDrag && payload.phase === 'start') interruptViewportDrag()
     let resolvedInteractionId = typeof payload.interactionId === 'string' && payload.interactionId.trim()
       ? payload.interactionId
       : undefined
-    if (supportsInteractionSession && !resolvedInteractionId) {
+    if (ownsDrag && !resolvedInteractionId) {
       if (payload.phase === DRAG_ACTION_TYPES.start) {
         resolvedInteractionId = globalThis.crypto?.randomUUID?.() ??
           `${payload.opType}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
@@ -4628,16 +5226,39 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       } else {
         resolvedInteractionId = implicitDragInteractionIds.get(interactionKey)
       }
-    } else if (supportsInteractionSession && payload.phase === DRAG_ACTION_TYPES.start && resolvedInteractionId) {
+    } else if (ownsDrag && payload.phase === DRAG_ACTION_TYPES.start && resolvedInteractionId) {
       implicitDragInteractionIds.set(interactionKey, resolvedInteractionId)
+    }
+    // A tab change can flush the old pointer's final event after the next
+    // tab is already active. Check its owner before any view-specific routing.
+    if (ownsDrag) {
+      if (payload.phase === 'start' && resolvedInteractionId) {
+        const petGuard = windowing && !isMprVolumeViewport(tab, payload.viewportKey)
+          ? petWindowGuard(tab, payload.viewportKey, viewId) : undefined
+        if (petGuard === null) {
+          implicitDragInteractionIds.delete(interactionKey)
+          return warnWindowChanged()
+        }
+        viewportDrag = {
+          petGuard,
+          tabKey: tab.key, viewId, interactionId: resolvedInteractionId, opType: payload.opType, remote: new Set(),
+          targets: resolveOperationTargets(tab, payload.viewportKey, payload.opType)
+        }
+        if (volumeDrag) {
+          volumeInteractionByView.set(viewId, { id: resolvedInteractionId, startedAt: performance.now(), pendingChecks: 0 })
+        }
+      }
+      if (!viewportDrag || viewportDrag.tabKey !== tab.key || viewportDrag.viewId !== viewId ||
+          viewportDrag.opType !== payload.opType || viewportDrag.interactionId !== resolvedInteractionId) return
     }
     const clearCompletedInteraction = (): void => {
       if (payload.phase === DRAG_ACTION_TYPES.end && implicitDragInteractionIds.get(interactionKey) === resolvedInteractionId) {
         implicitDragInteractionIds.delete(interactionKey)
+        if (ownsDrag) viewportDrag = undefined
       }
     }
 
-    if (handleFusionPetWindowDrag(tab, payload)) {
+    if (handleFusionPetWindowDrag(tab, payload, resolvedInteractionId)) {
       clearCompletedInteraction()
       return
     }
@@ -4678,27 +5299,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
           canvasHeight: resolvedCanvasHeight
         }
       : {}
-    const isVolumeViewport =
-      tab.viewType === '3D' ||
-      isMprVolumeViewport(tab, payload.viewportKey) ||
-      isLayoutVolumeViewport(tab, payload.viewportKey)
     const continuousPreviewContext = usesContinuousDragPreview(tab, payload.viewportKey)
     const hasDragInteractionId =
-      supportsInteractionSession && typeof resolvedInteractionId === 'string' && resolvedInteractionId.length > 0
-    const hasRotate3dInteractionId =
-      isVolumeViewport && payload.opType === VIEW_OPERATION_TYPES.rotate3d && hasDragInteractionId
-    if (hasRotate3dInteractionId && payload.phase === DRAG_ACTION_TYPES.start) {
-      rotate3dInteractionGuardByView.set(viewId, {
-        id: resolvedInteractionId!,
-        startedAt: performance.now(),
-        endedAt: null
-      })
-    } else if (hasRotate3dInteractionId && payload.phase === DRAG_ACTION_TYPES.end) {
-      const guard = rotate3dInteractionGuardByView.get(viewId)
-      if (guard && guard.id === resolvedInteractionId) {
-        guard.endedAt = performance.now()
-      }
-    }
+      ownsDrag && typeof resolvedInteractionId === 'string' && resolvedInteractionId.length > 0
     const interactionPayload = hasDragInteractionId
       ? {
           interactionId: resolvedInteractionId
@@ -4716,6 +5319,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
     if (isMprLikeViewType(tab.viewType) && !isMprVolumeViewport(tab, payload.viewportKey)) {
       emitMprViewOperation(payload.viewportKey, {
+        ...(windowing ? viewportDrag?.petGuard : {}),
         opType: payload.opType,
         actionType: payload.phase,
         x: payload.deltaX,
@@ -4729,10 +5333,32 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
-    resolveOperationTargets(tab, payload.viewportKey, payload.opType).forEach((target) => {
+    let targets: ReturnType<typeof resolveOperationTargets>
+    if (ownsDrag && viewportDrag) {
+      if (windowing) {
+        targets = retainWindowTargets(tab, viewportDrag.targets)
+      } else {
+        const live = resolveOperationTargets(tab, payload.viewportKey, payload.opType)
+        targets = viewportDrag.targets.filter(prior => live.some(now =>
+          now.viewId === prior.viewId && now.viewportKey === prior.viewportKey))
+      }
+      for (const prior of viewportDrag.targets) {
+        if (!targets.includes(prior)) interruptTarget(viewportDrag, prior)
+      }
+      viewportDrag.targets = targets
+      if (windowing && !targets.length && payload.phase === 'end') warnWindowChanged()
+    } else {
+      targets = resolveOperationTargets(tab, payload.viewportKey, payload.opType)
+    }
+    targets.forEach((target) => {
+      if (ownsDrag && payload.phase === 'move' && !getSliceViewport(target.viewId)) {
+        viewportDrag?.remote.add(target.viewId)
+      }
       emitScheduledViewOperation({
         viewId: target.viewId,
         opType: payload.opType,
+        ...windowGuard(target),
+        ...(windowing && target.viewId === viewId ? viewportDrag?.petGuard : {}),
         actionType: payload.phase,
         x: payload.deltaX,
         y: payload.deltaY,
@@ -4745,20 +5371,68 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     clearCompletedInteraction()
   }
 
-  function handleFusionRegistrationDrag(payload: {
-    deltaX: number
-    deltaY: number
-    phase: 'start' | 'move' | 'end'
-    subOpType: 'translate' | 'rotate'
-    viewportKey: string
-    anchorX?: number
-    anchorY?: number
-    currentX?: number
-    currentY?: number
-    pivotX?: number
-    pivotY?: number
-    rotationDeltaDegrees?: number
-  }): void {
+  // A gesture belongs to its initiating connection and pair. A frame revision
+  // can change during the drag, so keep the source IDs, not the preview ID.
+  function registrationOwner(tab: ViewerTabItem | null): string {
+    if (tab?.viewType !== 'PETCTFusion') return ''
+    const view = tab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY]
+    const pair = tab.fusionSeriesIds
+    if (!view || !pair?.ctSeriesId || !pair.petSeriesId) return ''
+    return JSON.stringify([backendOrigin.value, getWorkspaceId(), tab.key, view, pair.ctSeriesId, pair.petSeriesId])
+  }
+  let registrationDrag: { owner: string; last: ViewOperationPayload } | undefined
+  const interruptedRegistrations = new Set<string>()
+  let registrationNoticeId: number | undefined
+  function registrationNotice(text: string, tone: WorkspaceStatusToastTone): void {
+    showStatusToast(text, tone, tone === 'warning' ? { durationMs: 9000 } : {})
+    registrationNoticeId = statusToast.value?.id
+  }
+  function clearRegistrationNotice(): void {
+    if (registrationNoticeId != null && statusToast.value?.id === registrationNoticeId) dismissStatusToast()
+    registrationNoticeId = undefined
+  }
+  function notifyRegistrationInterrupted(): void {
+    if (!interruptedRegistrations.size || document.hidden || connectionState.value !== 'connected') return
+    const tab = activeTab.value
+    if (!tab || !interruptedRegistrations.delete(registrationOwner(tab))) return
+    const zh = locale.value === 'zh-CN'
+    const message = tab.fusionRegistrationDragActive
+      ? (zh ? '配准中断未保存。请关闭手动配准，核对后重新启用或重置。'
+        : 'Registration interrupted, not saved. Turn off manual registration, check the alignment, then re-enable it or reset.')
+      : (zh ? '操作中断未保存。手动配准仍开启，请核对后继续或重置。'
+        : 'Gesture interrupted, not saved. Manual registration is still on. Check the alignment before continuing or resetting.')
+    registrationNotice(message, 'warning')
+  }
+  function clearRegistrationDrag(): void {
+    const drag = registrationDrag
+    registrationDrag = undefined
+    if (drag) viewInteractionOperationScheduler.cancelOperation(drag.last.viewId, drag.last)
+  }
+  function interruptRegistrationDrag(): void {
+    const drag = registrationDrag
+    if (!drag) return
+    clearRegistrationDrag()
+    const tab = viewerTabs.value.find(item => registrationOwner(item) === drag.owner)
+    if (!tab?.fusionRegistrationDragActive || !tab.fusionManualRegistration) return
+    if (connectionState.value === 'connected') {
+      // Finish on the original overlay with the last valid sample. Do not
+      // reproject a finger-up after rotation, resize, or a change of tab.
+      tab.fusionRegistrationDragActive = false
+      emitScheduledViewOperation({ ...drag.last, actionType: 'end' })
+      if (drag.last.actionType === 'start') return
+    }
+    // A lost connection can leave an active drag on the server. Never replay
+    // it. Keep save blocked until the user explicitly exits or resets.
+    interruptedRegistrations.add(drag.owner)
+    notifyRegistrationInterrupted()
+  }
+  watch([connectionState, backendOrigin, activeTabKey, () => activeTab.value?.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY]], () => {
+    clearRegistrationNotice()
+    interruptRegistrationDrag()
+    notifyRegistrationInterrupted()
+  }, { flush: 'sync' })
+
+  function handleFusionRegistrationDrag(payload: Parameters<ViewerWorkspaceState['handleFusionRegistrationDrag']>[0]): void {
     const tab = activeTab.value
     if (!tab || tab.viewType !== 'PETCTFusion' || !tab.fusionManualRegistration) {
       return
@@ -4771,19 +5445,19 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (!viewId) {
       return
     }
-    if (payload.phase === DRAG_ACTION_TYPES.start || payload.phase === DRAG_ACTION_TYPES.end) {
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
-          ? {
-              ...item,
-              fusionRegistrationDragActive: payload.phase === DRAG_ACTION_TYPES.start
-            }
-          : item
-      )
-    }
-    if (payload.phase === DRAG_ACTION_TYPES.move && !payload.deltaX && !payload.deltaY) {
+    const owner = registrationOwner(tab)
+    if (!owner || connectionState.value !== 'connected' || fusionReadings.recovering(viewId)) return
+    if (payload.phase === 'start') {
+      if (tab.fusionRegistrationDragActive) {
+        interruptedRegistrations.add(owner)
+        notifyRegistrationInterrupted()
+        return
+      }
+      clearRegistrationNotice()
+    } else if (registrationDrag?.owner !== owner || registrationDrag.last.subOpType !== payload.subOpType) {
       return
     }
+    if (payload.interrupted) return interruptRegistrationDrag()
     if (isViewerPerfDebugEnabled()) {
       fusionRegistrationDragTimingByView.set(viewId, {
         phase: payload.phase,
@@ -4796,7 +5470,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
           : null
       })
     }
-    emitScheduledViewOperation({
+    const operation: ViewOperationPayload = {
       viewId,
       opType: VIEW_OPERATION_TYPES.fusionRegistration,
       actionType: payload.phase,
@@ -4810,7 +5484,72 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       pivotX: payload.pivotX,
       pivotY: payload.pivotY,
       rotationDeltaDegrees: payload.rotationDeltaDegrees
-    })
+    }
+    tab.fusionRegistrationDragActive = payload.phase !== 'end'
+    registrationDrag = payload.phase === 'end' ? undefined : { owner, last: operation }
+    emitScheduledViewOperation(operation)
+  }
+
+  // Refresh only missing planes once, without repeating the conversion.
+  // A missing image is not evidence that the old unit is safe to edit.
+  function refreshMissingPetUnitViews(tabKey: string, petUnit: string): void {
+    window.clearTimeout(petUnitRefreshTimers.get(tabKey))
+    petUnitRefreshTimers.set(tabKey, window.setTimeout(() => {
+      petUnitRefreshTimers.delete(tabKey)
+      const current = viewerTabs.value.find(item => item.key === tabKey)
+      if (!current || !socketMatchesOwner() || connectionState.value !== 'connected') return
+      const fusion = current.viewType === 'PETCTFusion'
+      const pending = fusion ? current.pendingFusionPetUnit : current.pendingMprPetUnit
+      if (pending?.unit !== petUnit) return
+      const viewIds = current.viewType === 'PET' ? [current.viewId]
+        : Object.values((fusion ? current.fusionViewIds : current.viewportViewIds) ?? {})
+      for (const id of pending.views) {
+        if (viewIds.includes(id)) void rebindViewTransport(id, getSliceViewport(id) ? 'slice-v1' : undefined)
+      }
+    }, 5000))
+  }
+
+  function applyCheckedPetConfig(tab: ViewerTabItem, input: {
+    petUnit?: string
+    petWindowMin?: number
+    petWindowMax?: number
+    petControlWindowMax?: number
+    pseudocolorPreset?: string
+  }): void {
+    const info = tab.petInfo
+    if (!info?.supportsPetWindowCheck || tab.pendingMprPetUnit) return
+    const target = petWindowTarget(tab, activeViewportKey.value)
+    if (!target) return warnWindowChanged()
+    const op: ViewOperationPayload = {
+      opType: VIEW_OPERATION_TYPES.petConfig, viewId: target.viewId, ...target.guard,
+      ...(input.pseudocolorPreset ? { pseudocolorPreset: normalizePseudocolorPresetKey(input.pseudocolorPreset) } : {})
+    }
+    const unit = input.petUnit
+    if (unit && unit !== info.petUnit) {
+      if (!info.unitOptions?.some(option => option.unit === unit && option.available)) return
+      // Never send the previous unit's bounds with a conversion. MPR has a
+      // single display owner; one request produces three matched replies.
+      op.petUnit = unit
+      const pendingMprPetUnit = { unit, views: target.views }
+      viewerTabs.value = viewerTabs.value.map(item => item.key === tab.key ? { ...item, pendingMprPetUnit } : item)
+      refreshMissingPetUnitViews(tab.key, unit)
+    } else {
+      const min = input.petWindowMin, max = input.petWindowMax
+      const control = input.petControlWindowMax
+      if (control != null) {
+        if (!Number.isFinite(control) || control <= 0 || control <= (min ?? info.petWindowMin ?? 0)) return warnWindowChanged()
+        op.petControlWindowMax = control
+      }
+      if (min != null || max != null) {
+        if (min == null || max == null || !Number.isFinite(max - min) || !(max > min)) return warnWindowChanged()
+        op.petWindowMin = min
+        op.petWindowMax = max
+        if (max > (op.petControlWindowMax ?? info.controlWindowMax ?? Infinity)) op.petControlWindowMax = max
+      }
+      if (min == null && max == null && control == null && !input.pseudocolorPreset) return
+    }
+    interruptViewportDrag()
+    emitViewOperation(op)
   }
 
   function handlePetConfigChange(payload: {
@@ -4824,16 +5563,12 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (!tab || !['PET', 'MPR', 'Montage', '3D', 'Layout', 'CompareStack'].includes(tab.viewType)) {
       return
     }
-    const layoutSlot = tab.viewType === 'Layout'
-      ? (tab.layoutSlots ?? []).find((slot) => slot.id === activeViewportKey.value && slot.viewId)
-        ?? (tab.layoutSlots ?? []).find((slot) => slot.viewId)
-      : null
-    const comparePaneKey = tab.viewType === 'CompareStack'
-      ? (isCompareStackPaneKey(activeViewportKey.value) ? activeViewportKey.value : COMPARE_STACK_PANE_KEYS[0])
-      : null
-    const activePetInfo = layoutSlot?.petInfo
-      ?? (comparePaneKey ? tab.comparePetInfos?.[comparePaneKey] : null)
-      ?? tab.petInfo
+    if ((tab.viewType === 'PET' || tab.viewType === 'MPR') && tab.petInfo?.supportsPetWindowCheck &&
+        (payload.petUnit || payload.petWindowMin != null || payload.petWindowMax != null || payload.petControlWindowMax != null)) {
+      applyCheckedPetConfig(tab, payload)
+      return
+    }
+    const { layoutSlot, comparePaneKey, petInfo: activePetInfo } = resolveViewportPetTarget(tab, activeViewportKey.value)
     const activeViewId = tab.viewType === 'MPR'
       ? getActiveMprOperationViewId(tab)
       : layoutSlot?.viewId
@@ -4849,7 +5584,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       : activeViewId
         ? [activeViewId]
         : []
-    if (!activePetInfo) {
+    if (!activePetInfo || tab.pendingMprPetUnit) {
       return
     }
 
@@ -4896,6 +5631,39 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       payload.petWindowMax != null ||
       unitChanged ||
       controlWindowClampedDisplay
+    const sendPetConfiguration = (viewId: string) => {
+      emitViewOperation({
+        viewId,
+        opType: VIEW_OPERATION_TYPES.petConfig,
+        ...(pseudocolorPreset && (viewId === activeViewId || tab.viewType === 'MPR')
+          ? { pseudocolorPreset }
+          : {}),
+        ...(petUnit ? { petUnit } : {}),
+        ...(payload.petWindowMin != null || payload.petWindowMax != null || unitChanged
+          ? {
+              petWindowMin,
+              petWindowMax
+            }
+          : {}),
+        ...(petControlWindowMax != null ? { petControlWindowMax } : {})
+      })
+    }
+    // PET MPR thresholds and VOI statistics share the group's unit. Let
+    // the server convert the group before any pane adopts the new label.
+    if (tab.viewType === 'MPR' && petUnit && unitChanged) {
+      const viewId = activeViewId || targetViewIds[0]
+      if (!viewId) return
+      const waiting = new Set([viewId])
+      for (const key of MPR_VIEWPORT_KEYS) {
+        const id = tab.viewportViewIds?.[key]
+        if (id && tab.viewportImages?.[key]) waiting.add(id)
+      }
+      const pendingMprPetUnit = { unit: petUnit, views: [...waiting] }
+      viewerTabs.value = viewerTabs.value.map(item => item.key === tab.key ? { ...item, pendingMprPetUnit } : item)
+      sendPetConfiguration(viewId)
+      refreshMissingPetUnitViews(tab.key, petUnit)
+      return
+    }
     const petIntensityChanged = petWindowChanged || petUnit != null || payload.petControlWindowMax != null
     const optimisticPetInfoPatch = {
       ...(pseudocolorPreset ? { pseudocolorPreset } : {}),
@@ -5014,7 +5782,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
                     ww: Math.max(0.0001, petWindowMax - petWindowMin),
                     wl: (petWindowMax + petWindowMin) / 2
                   },
-                  windowLabel: `${targetUnitOption?.label ?? item.petInfo?.petUnitLabel ?? item.petInfo?.petUnit ?? 'PET'} ${petWindowMin.toFixed(2)}-${petWindowMax.toFixed(2)}`
+                  windowLabel: `${targetUnitOption?.label ?? item.petInfo?.petUnitLabel ?? item.petInfo?.petUnit ?? 'PET'} ${formatWindowBounds(petWindowMin, petWindowMax).join('-')}`
                 }
               : {})
           }
@@ -5055,24 +5823,22 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (!targetViewIds.length) {
       return
     }
-    targetViewIds.forEach((viewId) => {
-      emitViewOperation({
-        viewId,
-        opType: VIEW_OPERATION_TYPES.petConfig,
-        ...(pseudocolorPreset && (viewId === activeViewId || tab.viewType === 'MPR')
-          ? { pseudocolorPreset }
-          : {}),
-        ...(petUnit ? { petUnit } : {}),
-        ...(payload.petWindowMin != null || payload.petWindowMax != null || unitChanged
-          ? {
-              petWindowMin,
-              petWindowMax
-            }
-          : {}),
-        ...(petControlWindowMax != null ? { petControlWindowMax } : {})
-      })
-    })
+    targetViewIds.forEach(sendPetConfiguration)
   }
+
+  function markRegistrationSaved(stamp: string, kind: 'export' | 'session' = 'export') {
+    const tab = activeTab.value
+    if (!tab?.fusionInfo) return
+    const target = registrationTarget(tab, kind)
+    if (typeof target === 'string' || target.stamp !== stamp) return
+    const info = tab.fusionInfo
+    viewerTabs.value = viewerTabs.value.map(item => item.key === tab.key
+      ? { ...item, fusionInfo: { ...info, registration: { ...info.registration, saved: true } } }
+      : item)
+  }
+  const saveSessionRegistration = useSessionRegistrationSave(
+    () => activeTab.value, () => locale.value === 'zh-CN', registrationNotice, stamp => markRegistrationSaved(stamp, 'session')
+  )
 
   function handleFusionConfigChange(payload: {
     manualRegistration?: boolean
@@ -5100,11 +5866,30 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
     const viewId = tab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY] ?? Object.values(tab.fusionViewIds ?? {}).find(Boolean) ?? ''
-    if (!viewId) {
+    if (!viewId || fusionReadings.recovering(viewId)) {
       return
     }
 
+    if (tab.fusionRegistrationDragActive && connectionState.value !== 'connected' &&
+        (payload.manualRegistration != null || payload.action)) {
+      registrationNotice(locale.value === 'zh-CN'
+        ? '连接已断开，配准未保存。请重连后关闭手动配准并核对位置。'
+        : 'Disconnected. Registration was not saved. Reconnect, turn off manual registration and check the alignment.', 'warning')
+      return
+    }
+    if (tab.fusionRegistrationDragActive && !registrationDrag &&
+        (payload.action === 'save' || payload.manualRegistration === true)) {
+      interruptedRegistrations.add(registrationOwner(tab))
+      notifyRegistrationInterrupted()
+      return
+    }
     if (typeof payload.manualRegistration === 'boolean') {
+      clearRegistrationNotice()
+      if (!payload.manualRegistration) {
+        clearRegistrationDrag()
+        interruptedRegistrations.delete(registrationOwner(tab))
+        tab.fusionRegistrationDragActive = false
+      }
       viewerTabs.value = viewerTabs.value.map((item) =>
         item.key === tab.key
           ? {
@@ -5123,20 +5908,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
     if (payload.petPanePseudocolorPreset) {
       const presetKey = normalizePseudocolorPresetKey(payload.petPanePseudocolorPreset)
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
-          ? {
-              ...item,
-              fusionInfo: item.fusionInfo
-                ? { ...item.fusionInfo, petPanePseudocolorPreset: presetKey }
-                : item.fusionInfo,
-              fusionPseudocolorPresets: {
-                ...(item.fusionPseudocolorPresets ?? {}),
-                [FUSION_PET_AXIAL_PANE_KEY]: presetKey
-              }
-            }
-          : item
-      )
       emitViewOperation({
         viewId,
         opType: VIEW_OPERATION_TYPES.fusionConfig,
@@ -5185,23 +5956,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
     if (payload.pseudocolorPreset) {
       const presetKey = normalizeFusionPetPseudocolorPresetKey(payload.pseudocolorPreset)
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
-          ? {
-              ...item,
-              fusionInfo: item.fusionInfo
-                ? {
-                    ...item.fusionInfo,
-                    petPseudocolorPreset: presetKey
-                  }
-                : item.fusionInfo,
-              fusionPseudocolorPresets: {
-                ...(item.fusionPseudocolorPresets ?? {}),
-                [FUSION_OVERLAY_AXIAL_PANE_KEY]: presetKey
-              }
-            }
-          : item
-      )
       emitViewOperation({
         viewId,
         opType: VIEW_OPERATION_TYPES.fusionConfig,
@@ -5210,29 +5964,35 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
+    if (tab.pendingFusionPetUnit && (payload.petUnit || payload.petWindowMin != null ||
+        payload.petWindowMax != null || payload.petControlWindowMax != null)) return
     if (payload.petUnit) {
       const petUnit = payload.petUnit
       const unitOption = tab.petInfo?.unitOptions?.find((option) => option.unit === petUnit && option.available)
       if (!unitOption) {
         return
       }
-      viewerTabs.value = viewerTabs.value.map((item) =>
-        item.key === tab.key
-          ? {
-              ...item,
-              fusionInfo: item.fusionInfo
-                ? {
-                    ...item.fusionInfo,
-                    petUnit
-                  }
-                : item.fusionInfo
-            }
-          : item
-      )
+      fusionPetWindowDrag = null
+      if (tab.fusionInfo?.petUnit !== petUnit) {
+        const waiting = new Set([viewId])
+        for (const key of FUSION_PANE_KEYS) {
+          const id = tab.fusionViewIds?.[key]
+          if (id && (tab.fusionImages?.[key] || getSliceViewport(id))) waiting.add(id)
+        }
+        const pendingFusionPetUnit = { unit: petUnit, views: [...waiting] }
+        viewerTabs.value = viewerTabs.value.map(item => item.key === tab.key ? { ...item, pendingFusionPetUnit } : item)
+        refreshMissingPetUnitViews(tab.key, petUnit)
+      }
       emitViewOperation({
         viewId,
         opType: VIEW_OPERATION_TYPES.fusionConfig,
-        fusionPetUnit: petUnit
+        fusionPetUnit: petUnit,
+        ...(Number.isFinite(payload.petWindowMax)
+          ? {
+              fusionPetWindowMin: automaticPetLowerBound(unitOption, payload.petWindowMin, payload.petWindowMax),
+              fusionPetWindowMax: payload.petWindowMax
+            }
+          : {})
       })
       return
     }
@@ -5308,8 +6068,15 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
+    if (payload.action === 'save') {
+      void saveSessionRegistration()
+      return
+    }
     if (payload.action) {
       if (payload.action === 'reset') {
+        clearRegistrationNotice()
+        clearRegistrationDrag()
+        interruptedRegistrations.delete(registrationOwner(tab))
         viewerTabs.value = viewerTabs.value.map((item) =>
           item.key === tab.key
             ? {
@@ -5340,37 +6107,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
   }
 
-  async function handleFusionRegistrationLoad(registrationFile: Record<string, unknown>): Promise<void> {
-    const tab = activeTab.value
-    if (!tab || tab.viewType !== 'PETCTFusion') {
-      return
-    }
-    const viewId = tab.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY] ?? Object.values(tab.fusionViewIds ?? {}).find(Boolean) ?? ''
-    if (!viewId) {
-      showStatusToast(
-        locale.value === 'zh-CN'
-          ? '融合视图尚未初始化，请等待图像加载完成后再加载配准文件。'
-          : 'The fusion view is not ready. Wait for the images to load before importing registration data.',
-        'warning'
-      )
-      return
-    }
-    const ok = await emitViewOperationWithAck({
-      viewId,
-      opType: VIEW_OPERATION_TYPES.fusionRegistration,
-      actionType: 'end',
-      subOpType: 'load',
-      fusionRegistrationFile: registrationFile
-    })
-    showStatusToast(
-      ok
-        ? (locale.value === 'zh-CN' ? '配准文件已加载。' : 'Registration data loaded.')
-        : (locale.value === 'zh-CN'
-            ? '加载配准文件失败，请确认 CT/PET 序列匹配。'
-            : 'Unable to load registration data. Verify that the CT and PET series match.'),
-      ok ? 'success' : 'error'
-    )
-  }
+  const handleFusionRegistrationLoad = useFusionRegistrationLoad(
+    () => fusionReadings.recovering(activeTab.value?.fusionViewIds?.[FUSION_OVERLAY_AXIAL_PANE_KEY]) ? null : activeTab.value,
+    () => locale.value === 'zh-CN', showStatusToast
+  )
 
   function applyOptimisticMprCrosshair(payload: MprCrosshairInteractionPayload): void {
     if (
@@ -5543,7 +6283,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     return list.map((measurement, currentIndex) => (currentIndex === index ? nextOverlay : measurement))
   }
 
-  function handleMeasurementCreate(payload: {
+  function handleMeasurementCreate({ onUnconfirmed, ...payload }: {
+    onUnconfirmed?: () => void
     viewportKey: string
     toolType: MeasurementToolType
     points: MeasurementDraftPoint[]
@@ -5552,7 +6293,12 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     scope?: DrawingScope
   }): void {
     const tab = activeTab.value
-    if (tab && !isFourDPlaybackLocked(tab) && (isStackLikeViewType(tab.viewType) || isMprLikeViewType(tab.viewType)) && payload.measurementId?.trim()) {
+    if (tab && slabReadings.pending(getActiveViewIdForTab(tab, payload.viewportKey)) != null) {
+      if (onUnconfirmed) queueMicrotask(onUnconfirmed)
+      return
+    }
+    if (tab && !isFourDPlaybackLocked(tab) && (isStackLikeViewType(tab.viewType) || isMprLikeViewType(tab.viewType)) &&
+        payload.measurementId?.trim() && getSliceViewport(getActiveViewIdForTab(tab, payload.viewportKey))) {
       const overlayPayload = {
         ...payload,
         scope: payload.scope ?? 'image',
@@ -5586,7 +6332,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     emitMeasurementOperation({
       ...payload,
       phase: DRAG_ACTION_TYPES.end
-    })
+    }, onUnconfirmed)
   }
 
   function handleMeasurementDelete(payload: { viewportKey: string; measurementId: string }): void {
@@ -5594,6 +6340,14 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     if (!tab || isFourDPlaybackLocked(tab) || (!isStackLikeViewType(tab.viewType) && !isMprLikeViewType(tab.viewType)) || !payload.measurementId) {
       return
     }
+
+    const operationPayload: ViewOperationInput = {
+      opType: VIEW_OPERATION_TYPES.measurement,
+      actionType: 'delete',
+      measurementId: payload.measurementId,
+      viewportKey: payload.viewportKey
+    }
+    if (routeRemoteDrawing(tab, payload.viewportKey, operationPayload)) return
 
     viewerTabs.value = viewerTabs.value.map((item) => {
       if (item.key !== tab.key) {
@@ -5617,13 +6371,6 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
         measurements: (item.measurements ?? []).filter((measurement) => measurement.measurementId !== payload.measurementId)
       }
     })
-
-    const operationPayload: ViewOperationInput = {
-      opType: VIEW_OPERATION_TYPES.measurement,
-      actionType: 'delete',
-      measurementId: payload.measurementId,
-      viewportKey: payload.viewportKey
-    }
 
     if (isMprLikeViewType(tab.viewType)) {
       emitMprViewOperation(payload.viewportKey, operationPayload)
@@ -5678,7 +6425,9 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     viewType: ViewType,
     options: OpenSeriesViewOptions = {}
   ): Promise<void> {
+    const epoch = workspaceEpoch.value
     await ensureBackendConnection()
+    if (workspaceEpoch.value !== epoch) return
     const series = seriesList.value.find((item) => item.seriesId === seriesId) ?? null
     if (series?.isImageSeries === false && viewType !== 'Tag') {
       await views.openSeriesView(seriesId, 'Tag')
@@ -5687,6 +6436,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
     if (viewType !== 'Stack' || options.useHangingProtocol === false) {
       await views.openSeriesView(seriesId, viewType)
+      if (workspaceEpoch.value !== epoch) return
       if (viewType === 'Montage' && Number.isFinite(options.montageSliceIndex)) {
         const requestedIndex = Math.max(0, Math.trunc(Number(options.montageSliceIndex)))
         viewerTabs.value = viewerTabs.value.map((item) =>
@@ -5712,34 +6462,25 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
 
     await views.openSeriesView(seriesId, 'Stack')
-    await views.openLayoutView(createLayoutTemplateFromHangingProtocolRule(rule))
+    if (workspaceEpoch.value === epoch) await views.openLayoutView(createLayoutTemplateFromHangingProtocolRule(rule))
   }
 
-  async function openKeySlice(seriesId: string, sliceIndex: number): Promise<void> {
-    if (!seriesId) {
-      return
-    }
-
-    await ensureBackendConnection()
-    const targetIndex = Number.isFinite(sliceIndex) ? Math.max(0, Math.trunc(sliceIndex)) : 0
-    const series = seriesList.value.find((item) => item.seriesId === seriesId) ?? null
-    const targetViewType = resolvePrimaryTwoDimensionalViewType(series)
-    await views.openSeriesView(seriesId, targetViewType)
-    await nextTick()
-
-    const tab = activeTab.value
-    if (!tab || (tab.viewType !== 'Stack' && tab.viewType !== 'PET') || tab.seriesId !== seriesId) {
-      return
-    }
-
-    const slice = parseSliceLabel(tab.sliceLabel)
-    const clampedTargetIndex = slice ? Math.min(targetIndex, Math.max(0, slice.total - 1)) : targetIndex
-    const currentIndex = slice?.index ?? 0
-    const delta = clampedTargetIndex - currentIndex
-    if (delta !== 0) {
-      handleViewportWheel({ viewportKey: 'single', deltaY: delta, exact: true })
-    }
-  }
+  const { openKeySlice, cancelKeySlice } = useKeySliceNavigation({
+    series: seriesList,
+    active: activeTab,
+    owner: () => JSON.stringify([workspaceEpoch.value, backendOrigin.value, getWorkspaceId()]),
+    async identify(seriesId, index, expectedDataVersion, signal) {
+      const request = pinWorkspaceRequest(backendOwner(), signal)
+      await ensureBackendConnection()
+      return requestKeySliceIdentity(seriesId, index, expectedDataVersion, request)
+    },
+    open: series => views.openSeriesView(series.seriesId, resolvePrimaryTwoDimensionalViewType(series)),
+    requested: viewId => getSliceViewport(viewId)?.requestedIndex,
+    jump: deltaY => handleViewportWheel({ viewportKey: 'single', deltaY, exact: true }),
+    warn: () => showStatusToast(locale.value === 'zh-CN'
+      ? '无法核对关键切片的原片，请重新载入完整序列或更新服务。'
+      : 'Could not verify this key slice. Reload the full series or update the server.', 'warning')
+  })
 
   function handleMontageStateChange(payload: {
     tabKey: string
@@ -5797,108 +6538,112 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   }
 
   async function openLayoutViewWithBackend(template: ViewerLayoutTemplate): Promise<void> {
+    const epoch = workspaceEpoch.value
     await ensureBackendConnection()
-    await views.openLayoutView(template)
+    if (workspaceEpoch.value === epoch) await views.openLayoutView(template)
   }
 
   async function openSeriesCompareWithBackend(sourceSeriesId: string, targetSeriesId: string): Promise<void> {
+    const epoch = workspaceEpoch.value
     await ensureBackendConnection()
-    await views.openSeriesCompare(sourceSeriesId, targetSeriesId)
+    if (workspaceEpoch.value === epoch) await views.openSeriesCompare(sourceSeriesId, targetSeriesId)
   }
 
-  async function openPetCtFusionWithBackend(ctSeriesId: string, petSeriesId: string): Promise<void> {
-    await ensureBackendConnection()
-    await views.openPetCtFusion(ctSeriesId, petSeriesId)
-  }
+  // Directory traversal can finish out of order. Only a nonempty selection
+  // supersedes another batch. Dismissing the picker keeps a pending drop alive.
+  let nextSelection = 0
+  let activeSelection = 0
 
-  function shouldAutoSelectLoadedSeries(): boolean {
-    return !selectedSeriesId.value
-  }
+  // A sidebar drag has no upload. It can still replace a file drop whose
+  // directory or registration is pending, even if the cell still looks empty.
+  type LayoutDrop = { tabKey: string; slotId: string }
+  const pendingLayoutDrops = new Set<LayoutDrop>()
 
-  function normalizeDicomLoadSelection(selection: DicomLoadSelection): DicomLoadSource[] {
-    return Array.isArray(selection) ? selection : [selection]
-  }
-
-  async function chooseFolder(mode?: WebUploadPickMode): Promise<void> {
-    const selection = await viewerRuntime.chooseFolder(mode)
-    if (!selection) {
-      return
-    }
-
-    let shouldSelectLoadedSeries = shouldAutoSelectLoadedSeries()
-    for (const source of normalizeDicomLoadSelection(selection)) {
-      const loadedSeries = await loadDicomSource(source, { selectLoadedSeries: shouldSelectLoadedSeries })
-      if (loadedSeries.length && shouldSelectLoadedSeries) {
-        shouldSelectLoadedSeries = false
+  function discardLayoutDrops(tabKey: string, slotId?: string): void {
+    for (const drop of pendingLayoutDrops) {
+      if (tabKey === drop.tabKey && (slotId === undefined || slotId === drop.slotId)) {
+        pendingLayoutDrops.delete(drop)
       }
     }
   }
 
-  async function loadDroppedDicomFiles(drop: DicomDropInput): Promise<void> {
-    const sources = await viewerRuntime.resolveDroppedDicomSources(drop)
+  function chooseFolder(mode?: WebUploadPickMode): Promise<void> {
+    return loadDicomSelection(viewerRuntime.chooseFolder(mode), 'sidebar')
+  }
+
+  function loadDroppedDicomFiles(drop: DicomDropInput): Promise<void> {
+    return loadDicomSelection(viewerRuntime.resolveDroppedDicomSources(drop), 'sidebar')
+  }
+
+  function loadDicomPaths(paths: string[]): Promise<void> {
+    return loadDicomSelection(viewerRuntime.resolveDicomPathSources(paths), 'launch')
+  }
+
+  async function handleLayoutSlotDicomDrop(payload: LayoutDrop & { drop: DicomDropInput }): Promise<void> {
+    const target = { tabKey: payload.tabKey, slotId: payload.slotId }
+    pendingLayoutDrops.add(target)
+    try {
+      await loadDicomSelection(viewerRuntime.resolveDroppedDicomSources(payload.drop), target)
+    } finally {
+      pendingLayoutDrops.delete(target)
+    }
+  }
+
+  async function loadDicomSelection(
+    pending: Promise<DicomLoadSelection | null>,
+    target: 'sidebar' | 'launch' | LayoutDrop
+  ): Promise<void> {
+    const selectedWorkspace = getWorkspaceId()
+    const selectionId = ++nextSelection
+    const hasTarget = () => typeof target !== 'object' || pendingLayoutDrops.has(target)
+    const selection = await pending
+    if (!selection || selectionId < activeSelection || !hasTarget()) return
+    const sources = Array.isArray(selection) ? selection : [selection]
     if (!sources.length) {
       message.value = ''
       showStatusToast(workspaceStatusCopy.value.folderLoadFailed, 'warning')
       return
     }
 
-    let shouldSelectLoadedSeries = shouldAutoSelectLoadedSeries()
-    for (const source of sources) {
-      const loadedSeries = await loadDicomSource(source, { selectLoadedSeries: shouldSelectLoadedSeries })
-      if (loadedSeries.length && shouldSelectLoadedSeries) {
-        shouldSelectLoadedSeries = false
-      }
-    }
-  }
-
-  async function loadDicomPaths(paths: string[]): Promise<void> {
-    const sources = await viewerRuntime.resolveDicomPathSources(paths)
-    if (!sources.length) {
-      message.value = ''
-      showStatusToast(workspaceStatusCopy.value.folderLoadFailed, 'warning')
-      return
-    }
-
-    // A later file in this batch may replace the first series' registration and
-    // retire all its tabs. Open only after that series has its final slice list.
+    activeSelection = selectionId
+    // The cell can still be empty while the server is creating a view for
+    // an earlier sidebar drop. Retire it before starting the new upload.
+    if (typeof target === 'object') views.cancelLayoutSlotRequest(target.tabKey, target.slotId)
     let firstSeriesId = ''
-    for (const source of sources) {
-      const loadedSeries = await loadDicomSource(source, { selectLoadedSeries: !firstSeriesId })
-      if (loadedSeries.length && !firstSeriesId) firstSeriesId = selectedSeriesId.value
+    let selectNext = target === 'launch' || (target === 'sidebar' && !selectedSeriesId.value)
+    for (const [index, source] of sources.entries()) {
+      if (source.kind === 'files' && selectedWorkspace !== getWorkspaceId()) return
+      const loadedSeries = await loadDicomSource(source, { selectLoadedSeries: selectNext }, hasTarget)
+      // A cancelled source must not start the next upload, open a tab or
+      // replace a later transfer's progress with an empty-selection warning.
+      if (selectionId !== activeSelection || !hasTarget()) return
+      if (!loadedSeries.length) continue
+      if (selectNext) {
+        firstSeriesId = selectedSeriesId.value
+        selectNext = false
+      }
+      if (typeof target === 'object') {
+        const series = resolveLayoutStackDropSeries(loadedSeries)
+        if (!series) {
+          if (index === sources.length - 1) showStatusToast(workspaceStatusCopy.value.noUsableSeries, 'warning')
+          continue
+        }
+        const loaded = await views.setLayoutSlotSeries({
+          tabKey: target.tabKey, slotId: target.slotId, series, activateSlot: false
+        })
+        if (loaded && selectionId === activeSelection && hasTarget()) notifyLayoutSlotLoaded(target.tabKey)
+        return
+      }
     }
+
+    // Later files may replace the first registration and retire all its tabs.
+    // Open launch files only after the final slice list is known.
+    if (target !== 'launch' || !firstSeriesId) return
     const firstSeries = seriesList.value.find(series => series.seriesId === firstSeriesId)
     if (firstSeries) {
       views.selectSeries(firstSeriesId)
       await openSeriesViewWithHangingProtocol(firstSeriesId, resolveInitialSeriesViewType(firstSeries))
     }
-  }
-
-  async function handleLayoutSlotDicomDrop(payload: { tabKey: string; slotId: string; drop: DicomDropInput }): Promise<void> {
-    const sources = await viewerRuntime.resolveDroppedDicomSources(payload.drop)
-    if (!sources.length) {
-      message.value = ''
-      showStatusToast(workspaceStatusCopy.value.folderLoadFailed, 'warning')
-      return
-    }
-
-    for (const source of sources) {
-      const loadedSeries = await loadDicomSource(source, { selectLoadedSeries: false })
-      const nextSeries = resolveLayoutStackDropSeries(loadedSeries)
-      if (!nextSeries) {
-        continue
-      }
-
-      const loaded = await views.setLayoutSlotSeries({
-        tabKey: payload.tabKey,
-        slotId: payload.slotId,
-        series: nextSeries,
-        activateSlot: false
-      })
-      if (loaded) showStatusToast(getLayoutSlotLoadedToastMessage(), 'success')
-      return
-    }
-
-    showStatusToast(workspaceStatusCopy.value.noUsableSeries, 'warning')
   }
 
   function resolveDroppedLayoutSeries(payload: {
@@ -5938,23 +6683,49 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       return
     }
 
+    discardLayoutDrops(payload.tabKey, payload.slotId)
     const loaded = await views.setLayoutSlotSeries({
       tabKey: payload.tabKey,
       slotId: payload.slotId,
       series,
       activateSlot: false
     })
-    if (loaded) showStatusToast(getLayoutSlotLoadedToastMessage(), 'success')
+    if (loaded) notifyLayoutSlotLoaded(payload.tabKey)
   }
 
   async function applyLoadedDicomSeries(
     data: LoadFolderResponse,
     options: LoadFolderSeriesOptions = {}
   ): Promise<FolderSeriesItem[]> {
+    if (!currentRegistration(data)) return []
     const { openFirstSeriesView = false, selectLoadedSeries = true } = options
     const previousById = new Map(seriesList.value.map(series => [series.seriesId, series]))
     const removed = new Set(data.removedSeriesIds ?? [])
+    const recovery = data.registrationRecovery
+    if (recovery) {
+      const active = new Set(recovery.activeSeriesIds)
+      for (const series of previousById.values()) {
+        if (!active.has(series.seriesId)) removed.add(series.seriesId)
+        for (const phase of series.fourDPhases ?? []) {
+          if (phase.seriesId && !active.has(phase.seriesId)) removed.add(phase.seriesId)
+        }
+      }
+    }
     const retired = new Set([...(data.changedSeriesIds ?? []), ...removed])
+    // A successful import can invalidate a cycle without changing the bytes
+    // of its other members. Stop even cached playback before replacing the list.
+    const conflicts = new Set(data.seriesList?.filter(item =>
+      isFourDSourceConflict(item.viewCapabilities?.['4d'])
+    ).map(item => item.seriesId))
+    if (conflicts.size) {
+      const invalidCycles = viewerTabs.value.filter(tab => tab.viewType === '4D' &&
+        (conflicts.has(tab.seriesId) || tab.fourDPhaseItems?.some(phase => phase.seriesId && conflicts.has(phase.seriesId)))
+      )
+      if (invalidCycles.length) {
+        invalidCycles.forEach(tab => views.closeTab(tab.key))
+        viewUnavailableNotice.value = { viewType: '4D', blockedCode: 'phase-source-conflict' }
+      }
+    }
     for (const id of retired) {
       loadingSeriesCornerInfo.delete(id)
       seriesRegistrations.value.delete(id)
@@ -5970,12 +6741,18 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       if (!removed.has(id)) seriesRegistrations.value.set(id, registration)
     }
     const batchRevision = `${performance.timeOrigin}-${registration}`
+    // A cancelled selection may have replaced an existing image or its presentation.
+    // Restore those sidebar entries without opening new sources from the cancelled import.
+    const restored = recovery?.seriesList.filter(item => previousById.has(item.seriesId) && !removed.has(item.seriesId))
+      .map(item => ({ ...item, sourceRevision: batchRevision }))
+    if (restored?.length) seriesList.value = mergeLoadedFolderSeries(seriesList.value, restored).seriesList
     const incomingSeries: FolderSeriesItem[] = (data.seriesList ?? []).map(series => {
       const previous = previousById.get(series.seriesId)
       const sourceRevision = !retired.has(series.seriesId) && previous?.sourceRevision || (registered ? batchRevision : undefined)
       return sourceRevision ? { ...series, sourceRevision } : series
     })
     if (!incomingSeries.length) {
+      acknowledgeRegistration(data)
       message.value = ''
       showStatusToast(workspaceStatusCopy.value.noUsableSeries, 'warning')
       return []
@@ -5986,62 +6763,75 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       incomingSeries
     )
     seriesList.value = nextSeriesList
+    acknowledgeRegistration(data)
 
-    const nextSeriesId = appendedSeries[0]?.seriesId ?? loadedSeries[0]?.seriesId ?? selectedSeriesId.value
+    const nextSeriesId = options.requestedSeriesId !== undefined
+      ? loadedSeries.find(row => row.seriesId === options.requestedSeriesId)?.seriesId
+      : appendedSeries[0]?.seriesId ?? loadedSeries[0]?.seriesId ?? selectedSeriesId.value
     const nextSeries = nextSeriesList.find((item) => item.seriesId === nextSeriesId) ?? null
     if (selectLoadedSeries && nextSeriesId) {
       views.selectSeries(nextSeriesId)
     }
 
+    message.value = ''
     if (openFirstSeriesView && nextSeriesId) {
       await openSeriesViewWithHangingProtocol(nextSeriesId, resolveInitialSeriesViewType(nextSeries))
     }
 
-    message.value = ''
     return loadedSeries
   }
 
-  async function loadDicomSource(source: DicomLoadSource, options: LoadFolderSeriesOptions = {}): Promise<FolderSeriesItem[]> {
+  async function loadDicomSource(
+    source: DicomLoadSource,
+    options: LoadFolderSeriesOptions,
+    hasTarget: () => boolean
+  ): Promise<FolderSeriesItem[]> {
     const request = folderLoadRequestGuard.start()
+    const loadKey = source.kind === 'path' ? 'path:' + source.path : source.kind
+    loadNotices.clear('upload-progress')
+    const selectedWorkspace = getWorkspaceId()
     const uploadTotalBytes = getUploadSourceTotalBytes(source)
     isLoadingFolder.value = true
 
     try {
       await ensureBackendConnection()
-      if (source.kind === 'files') {
-        showDicomUploadToast({ loaded: 0, total: uploadTotalBytes, percent: uploadTotalBytes > 0 ? 0 : null })
-      }
-
-      const data = await loadDicomSourceData(source, request.signal, (progress) => {
-        if (!folderLoadRequestGuard.isCurrent(request.token)) {
-          return
+      if (!folderLoadRequestGuard.isCurrent(request.token)) return []
+      if (source.kind === 'files' && (selectedWorkspace !== getWorkspaceId() || !hasTarget())) return []
+      const data = await loadDicomSourceData(source, request.signal, undefined, {
+        start() {
+          if (!hasTarget()) throw new Error('workspace-changed')
+          showDicomUploadToast({ loaded: 0, total: uploadTotalBytes, percent: uploadTotalBytes > 0 ? 0 : null })
+        },
+        progress(event) {
+          if (folderLoadRequestGuard.isCurrent(request.token) && loadNotices.owns('upload-progress')) {
+            showDicomUploadToast(normalizeUploadProgress(event, uploadTotalBytes))
+          }
         }
-        showDicomUploadToast(normalizeUploadProgress(progress, uploadTotalBytes))
       })
 
-      if (!folderLoadRequestGuard.isCurrent(request.token)) {
+      if (!folderLoadRequestGuard.isCurrent(request.token)) return []
+      if (!data) {
+        loadNotices.clear('upload-progress')
         return []
       }
 
       const loadedSeries = await applyLoadedDicomSeries(data, options)
-      if (!loadedSeries.length) {
-        return []
-      }
-      if (source.kind === 'files') {
-        // The progress toast is only transport feedback. Once the study is ready,
-        // remove it immediately rather than leaving a redundant completion banner.
-        dismissStatusToast()
+      if (folderLoadRequestGuard.isCurrent(request.token)) {
+        loadNotices.clear('upload-progress')
+        if (loadedSeries.length) loadNotices.clear(loadKey)
       }
 
-      message.value = ''
       return loadedSeries
     } catch (error) {
       if (!folderLoadRequestGuard.isCurrent(request.token)) {
         return []
       }
       message.value = ''
-      showStatusToast(buildLoadFailureToastMessage(error), 'error')
-      console.error(error)
+      // Upload failures may include server responses or form data with patient and path information.
+      const uploading = source.kind === 'files'
+      showStatusToast(uploading ? webUploadError(error, locale.value === 'zh-CN') : buildLoadFailureToastMessage(error), 'error')
+      loadNotices.mark(loadKey)
+      if (!uploading) console.error(viewerDiagnostic('Failed to import DICOM data.', error))
       return []
     } finally {
       if (folderLoadRequestGuard.isCurrent(request.token)) {
@@ -6054,17 +6844,31 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   async function loadDicomSourceData(
     source: DicomLoadSource,
     signal: AbortSignal,
-    onUploadProgress?: (progress: DicomUploadProgress) => void,
-    pinned?: {origin:string;workspace:string}
+    pinned?: { origin: string; workspace: string },
+    feedback?: { start(): void; progress(event: DicomUploadProgress): void }
   ) {
+    const owner = pinned ?? backendOwner()
     const { postApi, postDicomUpload } = await loadTypedApi()
+    if (signal.aborted) throw new Error('workspace-changed')
     const config=pinned ? pinWorkspaceRequest(pinned,signal) : {signal}
     if (source.kind === 'server-sample') {
       return postApi('LoadSampleFolderApiV1DicomLoadSamplePost', undefined, { signal })
     }
 
     if (source.kind === 'files') {
-      return postDicomUpload(source.files, config, onUploadProgress)
+      if (!reviewWebUpload) throw new Error('Upload review unavailable')
+      const valid = () => !signal.aborted && owner.workspace === getWorkspaceId() && owner.origin === backendOrigin.value
+      if (!valid()) return null
+      const result = await reviewWebUpload(source.files, owner.origin, (files, request, progress, retention) => {
+        if (!valid()) throw new Error('workspace-changed')
+        feedback?.start()
+        return postDicomUpload(files, request, event => {
+          if (!valid() || request?.signal?.aborted) return
+          progress?.(event)
+          feedback?.progress(event)
+        }, retention)
+      }, signal)
+      return valid() ? result : null
     }
 
     return postApi(
@@ -6076,8 +6880,8 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     )
   }
 
-  function setupResizeObserver(): void {
-    if (!viewerStage.value || typeof ResizeObserver === 'undefined') {
+  function observeSurfaces(payload: WorkspaceReadyPayload): void {
+    if (typeof ResizeObserver === 'undefined' || (!payload.element && !resizeObserver)) {
       return
     }
 
@@ -6087,12 +6891,22 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
       })
     }
 
-    if (observedViewerStage === viewerStage.value) {
-      return
+    // Promoting an MPR thumbnail changes two render sizes while the outer
+    // phone viewport stays fixed. Reuse subscriptions across focus changes.
+    const next = new Set<HTMLElement>()
+    if (payload.element) {
+      next.add(payload.element)
+      for (const pane of Object.values(payload.viewportElements ?? {})) {
+        if (pane) next.add(pane)
+      }
     }
-
-    resizeObserver.observe(viewerStage.value)
-    observedViewerStage = viewerStage.value
+    for (const pane of observedSurfaces) {
+      if (!next.has(pane)) resizeObserver.unobserve(pane)
+    }
+    for (const pane of next) {
+      if (!observedSurfaces.has(pane)) resizeObserver.observe(pane)
+    }
+    observedSurfaces = next
   }
 
   watch(
@@ -6121,22 +6935,59 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
   )
 
   onMounted(() => {
+    document.addEventListener('visibilitychange', interruptHiddenViewportDrag)
+    document.addEventListener('visibilitychange', notifyRegistrationInterrupted)
+    window.addEventListener('pagehide', interruptViewportDrag)
+    portrait?.addEventListener?.('change', interruptViewportDrag)
+    removeRegistrationListener = onDicomRegistrationStart(pausePlaybackForRegistration)
+    // Duplicating a browser tab without an opener can resolve the copied ID
+    // after the socket handshake. HTTP and the socket must follow the same ID.
+    removeWorkspaceRotationListener = onWorkspaceIdRotation(() => {
+      // A duplicate tab can already have a file picker or search open while
+      // the first backend status request is still in flight.
+      retireWorkspace()
+      if (hasStartedBackendConnection && connectionState.value !== 'starting') {
+        applyBackendOrigin(backendOrigin.value, { connect: true })
+      }
+    })
     removeBackendOriginChangedListener =
-      window.viewerApi?.onBackendOriginChanged?.((origin) =>
-        applyBackendOrigin(origin, { connect: hasStartedBackendConnection })
-      ) ?? null
-    removeBackendStatusChangedListener = window.viewerApi?.onBackendStatusChanged?.(applyBackendStatus) ?? null
+      window.viewerApi?.onBackendOriginChanged?.((origin) => {
+        backendNotice++
+        applyBackendOrigin(origin, { connect: hasStartedBackendConnection && connectionState.value !== 'starting' })
+      }) ?? null
+    removeBackendStatusChangedListener = window.viewerApi?.onBackendStatusChanged?.(status => {
+      backendNotice++
+      applyBackendStatus(status)
+    }) ?? null
+    const notice = backendNotice
     void (async () => {
       const backendStatus = await viewerRuntime.getBackendStatus()
-      applyBackendStatus(backendStatus)
+      if (notice === backendNotice) applyBackendStatus(backendStatus)
     })()
   })
 
   onBeforeUnmount(() => {
+    workspaceEpoch.value++
+    slabReadings.clear()
+    fusionReadings.clear()
+    backendNotice++
+    mtfAnalysisRequestGuard.cancelAll()
+    document.removeEventListener('visibilitychange', interruptHiddenViewportDrag)
+    document.removeEventListener('visibilitychange', notifyRegistrationInterrupted)
+    window.removeEventListener('pagehide', interruptViewportDrag)
+    portrait?.removeEventListener?.('change', interruptViewportDrag)
+    interruptViewportDrag()
+    activeSelection = ++nextSelection
+    petUnitRefreshTimers.forEach(timer => window.clearTimeout(timer))
+    petUnitRefreshTimers.clear()
+    pendingLayoutDrops.clear()
+    folderLoadRequestGuard.cancel()
     fourDPlaybackStartTokens.clear()
+    requestedPlayback.clear()
+    removeRegistrationListener?.()
     void stackStaging.disposeAll().then(results => {
       for (const result of results) {
-        if (result.status === 'rejected') console.error('Workspace view release failed', result.reason)
+        if (result.status === 'rejected') console.error(viewerDiagnostic('Workspace view release failed', result.reason))
       }
     })
     if (trackpadZoomSession?.timeout != null) {
@@ -6144,12 +6995,14 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     }
     trackpadZoomSession = null
     implicitDragInteractionIds.clear()
+    pendingWindowAcks.clear()
     wheelScrollAccumulatorByViewport.clear()
     viewInteractionOperationScheduler.cancel()
     mprSegmentationStatsTimeouts.forEach((timeout) => window.clearTimeout(timeout))
     mprSegmentationStatsTimeouts.clear()
     flushAllPendingVolumeConfig()
     flushAllPendingSurfaceConfig()
+    outstandingSettings.clear()
     fusionAlphaCommitScheduler.flush()
     clearActiveMprCrosshairDragLock()
     cleanupHover()
@@ -6158,11 +7011,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     removeBackendOriginChangedListener = null
     removeBackendStatusChangedListener?.()
     removeBackendStatusChangedListener = null
+    removeWorkspaceRotationListener?.()
     dismissStatusToast()
-    if (resizeObserver && observedViewerStage) {
-      resizeObserver.unobserve(observedViewerStage)
-    }
     resizeObserver?.disconnect()
+    observedSurfaces.clear()
     resizeRenderScheduler.cancel()
   })
 
@@ -6172,6 +7024,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
 
   return {
     activeOperation,
+    workspaceEpoch,
     activeTab,
     activeTabKey,
     activateTab: views.activateTab,
@@ -6205,7 +7058,10 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     handleSurfaceConfigChange,
     handleVolumeClip,
     handleViewportDrag,
-    handleViewportWheel,
+    handleViewportWheel(payload) {
+      cancelKeySlice()
+      handleViewportWheel(payload)
+    },
     hasSelectedSeries,
     isLoadingFolder,
     isSidebarCollapsed,
@@ -6216,7 +7072,7 @@ export function useViewerWorkspace(): ViewerWorkspaceState {
     openKeySlice,
     openSeriesView: openSeriesViewWithHangingProtocol,
     openLayoutView: openLayoutViewWithBackend,
-    openPetCtFusion: openPetCtFusionWithBackend,
+    openPetCtFusion: views.openPetCtFusion,
     openSeriesCompare: openSeriesCompareWithBackend,
     openView: openViewWithHangingProtocol,
     removeSeries: views.removeSeries,

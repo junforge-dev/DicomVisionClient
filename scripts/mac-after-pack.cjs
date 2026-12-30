@@ -1,5 +1,5 @@
-const { existsSync, lstatSync, readdirSync, statSync, chmodSync } = require('node:fs')
-const { join } = require('node:path')
+const { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync, chmodSync } = require('node:fs')
+const { isAbsolute, join, sep } = require('node:path')
 const { spawnSync } = require('node:child_process')
 
 function run(command, args, options = {}) {
@@ -19,7 +19,7 @@ function run(command, args, options = {}) {
   return result
 }
 
-function collectFiles(root) {
+function collectFiles(root, serverRoot = realpathSync(root)) {
   const files = []
   if (!existsSync(root)) {
     return files
@@ -29,10 +29,13 @@ function collectFiles(root) {
     const path = join(root, entry)
     const item = lstatSync(path)
     if (item.isSymbolicLink()) {
+      if (isAbsolute(readlinkSync(path)) || !existsSync(path) || !realpathSync(path).startsWith(serverRoot + sep)) {
+        throw new Error(`Non-portable server link: ${path}`)
+      }
       continue
     }
     if (item.isDirectory()) {
-      files.push(...collectFiles(path))
+      files.push(...collectFiles(path, serverRoot))
       continue
     }
     if (item.isFile()) {
@@ -73,10 +76,11 @@ module.exports = async function afterPack(context) {
   const serverPath = join(resourcesPath, 'server')
   const serverExecutablePath = join(serverPath, 'DicomVisionServer')
 
-  if (!existsSync(serverExecutablePath)) {
+  if (!statSync(serverExecutablePath, { throwIfNoEntry: false })?.isFile()) {
     throw new Error(`Embedded macOS backend executable is missing: ${serverExecutablePath}`)
   }
 
+  const serverFiles = collectFiles(serverPath)
   chmodExecutable(serverExecutablePath)
 
   const signMode = process.env.DICOM_VISION_MAC_SIGN_MODE || 'auto'
@@ -94,7 +98,7 @@ module.exports = async function afterPack(context) {
   }
 
   const entitlementsPath = join(context.packager.projectDir, 'build', 'entitlements.mac.plist')
-  const machOFiles = collectFiles(serverPath).filter(isMachOFile)
+  const machOFiles = serverFiles.filter(isMachOFile)
 
   for (const filePath of machOFiles) {
     chmodExecutable(filePath)

@@ -76,6 +76,7 @@ function createLayoutSeedSlots(tab: ViewerTabItem | null): ViewerLayoutSlot[] {
       return createSeedSlot({
         id: `seed-${paneKey}`,
         seriesId: tab.compareSeriesIds?.[paneKey] ?? null,
+        seriesModality: modality,
         seriesTitle: tab.compareSeriesTitles?.[paneKey] ?? null,
         viewType: modality === 'PT' || modality === 'PET' ? 'PET' : 'Stack',
         sourceViewType: 'CompareStack',
@@ -84,6 +85,8 @@ function createLayoutSeedSlots(tab: ViewerTabItem | null): ViewerLayoutSlot[] {
         imageSrc: tab.compareImages?.[paneKey],
         sliceLabel: tab.compareSliceLabels?.[paneKey] ?? '',
         windowLabel: tab.compareWindowLabels?.[paneKey] ?? '',
+        petInfo: tab.comparePetInfos?.[paneKey] ?? null,
+        pseudocolorPreset: tab.comparePseudocolorPresets?.[paneKey] ?? null,
         initialWindowInfo: tab.compareInitialWindowInfos?.[paneKey] ?? null,
         currentWindowInfo: tab.compareCurrentWindowInfos?.[paneKey] ?? tab.compareInitialWindowInfos?.[paneKey] ?? null
       })
@@ -108,6 +111,15 @@ function createLayoutSeedSlots(tab: ViewerTabItem | null): ViewerLayoutSlot[] {
   if (tab.viewType === 'Stack' || tab.viewType === 'PET' || tab.viewType === '3D') {
     return [createSeedSlot({
       id: 'seed-stack',
+      seriesModality: tab.seriesModality,
+      ...(tab.viewType === '3D' ? {
+        volumeRenderConfig: tab.volumeRenderConfig,
+        volumeValueUnit: tab.volumeValueUnit,
+        volumeRenderOptions: tab.volumeRenderOptions,
+        surfaceRenderConfig: tab.surfaceRenderConfig,
+        volumePreset: tab.volumePreset,
+        render3dMode: tab.render3dMode
+      } : {}),
       seriesId: tab.seriesId,
       seriesTitle: tab.seriesTitle,
       viewType: tab.viewType,
@@ -128,6 +140,45 @@ function createLayoutSeedSlots(tab: ViewerTabItem | null): ViewerLayoutSlot[] {
     })]
   }
   return []
+}
+
+// Grid positions can be reused by a different series or moved when the layout shrinks.
+// Only a retained backend view keeps its projected drawings.
+export function transferLayoutDrawings(
+  tab: ViewerTabItem,
+  slots: ViewerLayoutSlot[]
+): Pick<ViewerTabItem, 'viewportAnnotations' | 'viewportMeasurements' | 'mtfState'> {
+  const sources = new Map(createLayoutSeedSlots(tab).map(slot => [slot.viewId, slot]))
+  const destinations = new Map<string, string>()
+  const viewportAnnotations: NonNullable<ViewerTabItem['viewportAnnotations']> = {}
+  const viewportMeasurements: NonNullable<ViewerTabItem['viewportMeasurements']> = {}
+  const single = tab.viewType === 'Stack' || tab.viewType === 'PET'
+  for (const slot of slots) {
+    if (!slot.viewId) continue
+    const source = sources.get(slot.viewId)
+    const key = tab.viewType === 'Layout' ? source?.id : source?.viewportKey
+    if (!key || source?.seriesId !== slot.seriesId) {
+      viewportAnnotations[slot.id] = []
+      viewportMeasurements[slot.id] = []
+      continue
+    }
+    destinations.set(key, slot.id)
+    viewportAnnotations[slot.id] = (single ? tab.annotations : tab.viewportAnnotations?.[key]) ?? []
+    viewportMeasurements[slot.id] = (single ? tab.measurements : tab.viewportMeasurements?.[key]) ?? []
+  }
+
+  const items = tab.mtfState?.items.flatMap(item => {
+    const viewportKey = destinations.get(item.viewportKey)
+    return viewportKey ? [{ ...item, viewportKey }] : []
+  })
+  const selected = tab.mtfState?.selectedMtfId
+  return {
+    viewportAnnotations,
+    viewportMeasurements,
+    mtfState: items
+      ? { items, selectedMtfId: items.some(item => item.mtfId === selected) ? selected : null }
+      : tab.mtfState
+  }
 }
 
 export async function createSeededLayoutSlots(

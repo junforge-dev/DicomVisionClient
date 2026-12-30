@@ -1,7 +1,8 @@
 import type { MeasurementDraftPayload, MeasurementOverlay, MeasurementToolType } from '../../types/viewer'
+import { randomUuid } from '../../utils/randomUuid'
 import type { ViewOperationPayload } from '../../services/socket'
 import type { SliceViewport } from './runtime'
-import { displayMatrix, invertDisplay, project2, project3, type Point2 } from './geometry'
+import { displayMatrix, invertDisplay, project2, project3, registeredCtPlaneKey, type Point2 } from './geometry'
 import type { CprPatientPlane, Point3, SliceGeometry } from './protocol'
 import { isReachableLabelPixel } from './measurementLabelAnchor'
 import { isMeasurementToolType } from '../../composables/measurements/measurementToolRules'
@@ -16,6 +17,7 @@ interface Record {
   frameId: string
   frameKey?: string
   source?: { instance: string; version: string }
+  volumeVersion?: string
   referencePose?: CprPatientPlane
   points: Point3[]
   labelAnchor?: Point3
@@ -31,7 +33,7 @@ interface Record {
 const precision = useUiPreferences().measurementDecimalPlaces
 const records = new Map<string, Map<string, Record>>()
 const persistentRecords = new Map<string, Map<string, Record>>()
-const stackStorageBaseline = new WeakMap<Map<string, Record>, string | null>()
+const storageBaseline = new WeakMap<Map<string, Record>, string | null>()
 const unreadableStores = new Set<string>()
 const boundaries = new WeakMap<Record, { frameId: string; path: Point2[] | null }>()
 let storageError: (viewId: string, message: string) => void = () => {}
@@ -43,10 +45,27 @@ export function stackMeasurementSource(header: SliceViewport['frame']['header'])
   return { instance, version: header.dataVersion }
 }
 
+function isVolumeMeasurement(header: SliceViewport['frame']['header']): boolean {
+  const meta = header.metadata
+  return !!(meta.mprPlane || meta.fusionInfo || ['AX', 'COR', 'SAG', 'MPR'].includes(meta.viewType ?? ''))
+}
+
+function measurementVolumeVersion(header: SliceViewport['frame']['header']): string | undefined {
+  const version = header.dataVersion
+  return isVolumeMeasurement(header) && typeof version === 'string' && version.trim() ? version : undefined
+}
+
 // UIDs and plane geometry can survive replacement of the underlying pixels.
 // A single-image vector can follow its unchanged file into a larger Stack.
 function matchesSource(r: Record, header: SliceViewport['frame']['header'], frameKey: string): boolean {
   const samePlane = r.frameKey === frameKey
+  // Different respiratory phases can share every DICOM UID and the same plane.
+  // Registration can change the PET samples while the source volumes stay fixed.
+  if (r.volumeVersion !== undefined) return r.volumeVersion === measurementVolumeVersion(header)
+  if (isVolumeMeasurement(header)) {
+    // A pre-upgrade vector proves only the exact frame on which it was created.
+    return (!r.frameKey || samePlane) && r.frameId === header.frameId
+  }
   if (!r.source) {
     // Older local vectors have only the server frame digest. Keep unverifiable
     // records in storage without attaching them to a newly registered file.
@@ -68,6 +87,7 @@ function validRecord(value: unknown): value is Record {
   const points = (p: unknown): boolean => Array.isArray(p) && p.length > 0 && p.length <= 10000 &&
     p.every(point => Array.isArray(point) && point.length === 3 && point.every(Number.isFinite))
   return typeof item.id === 'string' && typeof item.frameKey === 'string' && typeof item.seriesId === 'string' &&
+    (item.volumeVersion === undefined || (typeof item.volumeVersion === 'string' && !!item.volumeVersion.trim())) &&
     (item.source === undefined || !!item.source && typeof item.source.instance === 'string' && typeof item.source.version === 'string') &&
     typeof item.patient === 'boolean' && (item.scope === 'image' || item.scope === 'series') &&
     isMeasurementToolType(item.tool) && ['image', 'ct', 'pet'].includes(item.layer) && points(item.points) &&
@@ -92,7 +112,9 @@ function itemsFor(view: SliceViewport): Map<string, Record> {
         const {metrics:_ignored,metricsFrameId:_frame,...vectors} = item
         items!.set(item.id,vectors)
       })
-      if (['Stack', 'PET'].includes(view.frame.header.metadata.viewType ?? 'Stack')) stackStorageBaseline.set(items, raw)
+      if (isVolumeMeasurement(view.frame.header) || ['Stack', 'PET'].includes(view.frame.header.metadata.viewType ?? 'Stack')) {
+        storageBaseline.set(items, raw)
+      }
     } catch {
       unreadableStores.add(key)
       storageError(id, 'Unable to restore local measurements. Existing stored data has not been removed.')
@@ -107,7 +129,7 @@ function persist(view: SliceViewport, items: Map<string, Record>, refresh: () =>
   if (!key) return
   if (unreadableStores.has(key)) throw new Error('Stored measurements could not be read; refusing to overwrite them.')
   const cached = persistentRecords.get(key)
-  if (cached && stackStorageBaseline.has(cached) && localStorage.getItem(key) !== stackStorageBaseline.get(cached)) {
+  if (cached && storageBaseline.has(cached) && localStorage.getItem(key) !== storageBaseline.get(cached)) {
     reloadMeasurementScope(key)
     refresh()
     throw new Error('Measurements changed in another window. Your edit was not saved; review the current measurements before retrying.')
@@ -115,13 +137,14 @@ function persist(view: SliceViewport, items: Map<string, Record>, refresh: () =>
   // Store vectors only, never pixels, patient names or derived statistics.
   const raw = writeMeasurementRecords(key, [...items.values()],
     measuredSection(view.frame.header),view.frame.header.metadata.viewType==='CPR:section')
-  if (cached && stackStorageBaseline.has(cached)) stackStorageBaseline.set(cached, raw)
+  if (cached && storageBaseline.has(cached)) storageBaseline.set(cached, raw)
 }
 const draftHandlers = new Set<(payload: MeasurementDraftPayload) => void>()
 const generations = new Map<string, number>()
 const activeDrafts = new Map<string, {frameId:string; viewportKey:MeasurementDraftPayload['viewportKey']; record:Record; metrics:NumericMeasurementMetrics}>()
 export function cancelNumericMeasurementDraft(id:string) {
   activeDrafts.delete(id)
+  discardPending(job => job.viewId === id && !job.sample)
   if (generations.has(id)) generations.set(id,generations.get(id)!+1)
 }
 export function republishNumericMeasurementDraft(view:SliceViewport) {
@@ -131,22 +154,62 @@ export function republishNumericMeasurementDraft(view:SliceViewport) {
   draftHandlers.forEach(handler=>handler(payload))
 }
 let worker: Worker | undefined, nextJob = 0
-const pending = new Map<number, (metrics: NumericMeasurementMetrics) => void>()
+let workerUnavailable = false
+// A per-job closure created alongside the worker's long-lived handlers can
+// keep the first frame alive even after that job has been removed from the map.
+type SamplingTarget = { viewId: string; record: Record; sample?: Sample }
+type PendingMeasurement = SamplingTarget & { input: NumericMeasurementInput; done: (metrics: NumericMeasurementMetrics) => void }
+const pending = new Map<number, PendingMeasurement>()
+
+function discardPending(remove: (job: PendingMeasurement) => boolean, replacing = false): void {
+  const before = pending.size
+  for (const [id, job] of pending) {
+    if (!remove(job)) continue
+    pending.delete(id)
+    // Never leave a placeholder without a producer on a cached plane.
+    if (job.sample) {
+      job.sample.discarded = true
+      delete job.sample.readers
+    }
+  }
+  // A stalled worker also owns structured clones. Retire it only when the
+  // last consumer goes away, never between pointer moves or for a live peer.
+  if (before && !replacing) retireUnusedWorker()
+}
+
+function retireUnusedWorker(): void {
+  if (pending.size) return
+  const idle = worker
+  worker = undefined
+  idle?.terminate()
+}
+
+function detachMeasurementView(viewId: string): void {
+  records.delete(viewId)
+  cancelNumericMeasurementDraft(viewId)
+  discardPending(job => {
+    const readers = job.sample?.readers
+    const detached = readers?.delete(viewId)
+    return !readers?.size && (job.viewId === viewId || !!detached)
+  })
+}
+
 export function onLocalMeasurementDraft(handler: (payload: MeasurementDraftPayload) => void): void { draftHandlers.add(handler) }
 export function offLocalMeasurementDraft(handler: (payload: MeasurementDraftPayload) => void): void { draftHandlers.delete(handler) }
 export function clearNumericMeasurements(viewId?: string): void {
-  if (viewId) { records.delete(viewId); cancelNumericMeasurementDraft(viewId); return }
-  records.clear(); persistentRecords.clear(); unreadableStores.clear(); activeDrafts.clear(); generations.clear(); pending.clear(); worker?.terminate(); worker = undefined
+  if (viewId) { detachMeasurementView(viewId); return }
+  discardPending(() => true)
+  records.clear(); persistentRecords.clear(); unreadableStores.clear(); activeDrafts.clear(); generations.clear()
+  worker?.terminate(); worker = undefined; workerUnavailable = false
 }
 // Ephemeral overlays allocate a unique ID for their lifetime, never reused by a later draft.
-export function releaseEphemeralMeasurements(id:string){records.delete(id);activeDrafts.delete(id);generations.delete(id)}
+export function releaseEphemeralMeasurements(id:string){detachMeasurementView(id);generations.delete(id)}
 // Invalidate only the changed scope and detach callbacks from its old vectors.
 export function reloadMeasurementScope(key:string){
   const old = persistentRecords.get(key)
   for (const [viewId, items] of records) {
     if (items !== old) continue
-    records.delete(viewId)
-    cancelNumericMeasurementDraft(viewId)
+    detachMeasurementView(viewId)
   }
   persistentRecords.delete(key);unreadableStores.delete(key)
 }
@@ -196,7 +259,7 @@ export function stackMeasurementSnapshot(header: SliceViewport['frame']['header'
     if (rows.some(row => !matchesSource(row, header, frameKey))) throw new Error('workspace-measurement-conflict')
     const live = persistentRecords.get(key)
     if (live) {
-      if (stackStorageBaseline.has(live) && stackStorageBaseline.get(live) !== raw) invalid()
+      if (storageBaseline.has(live) && storageBaseline.get(live) !== raw) invalid()
       const identity = (r: StoredMeasurement) => JSON.stringify([r.id, r.seriesId, r.frameId, r.frameKey, r.source,
         r.frameOfReferenceUid, r.patient, r.scope, r.layer, r.tool, r.points, r.roiCorners, r.freeformMode, r.referencePose, r.labelAnchor])
       if (live.size !== rows.length || rows.some(r => {
@@ -210,14 +273,60 @@ export function stackMeasurementSnapshot(header: SliceViewport['frame']['header'
     throw new Error('workspace-measurement-storage')
   }
 }
-function calculate(input: NumericMeasurementInput, done: (metrics: NumericMeasurementMetrics) => void): void {
-  if (!['rect', 'ellipse', 'freeform'].includes(input.tool) || typeof Worker === 'undefined') { done(measureNumericSlice(input)); return }
-  worker ??= new Worker(new URL('./measurement.worker.ts', import.meta.url), { type: 'module' })
-  worker.onmessage = (event: MessageEvent<{ id: number; metrics: NumericMeasurementMetrics }>) => {
-    const callback = pending.get(event.data.id); pending.delete(event.data.id); callback?.(event.data.metrics)
-  }
-  const id = ++nextJob; pending.set(id, done); worker.postMessage({ id, input })
+function completeMeasurement({ input, done }: PendingMeasurement, metrics?: NumericMeasurementMetrics): void {
+  done(metrics ?? measureNumericSlice(input))
 }
+
+function fallBackToLocalMeasurements(failed: Worker): void {
+  if (worker !== failed) return
+  workerUnavailable = true
+  worker = undefined
+  failed.terminate()
+  // Complete only outstanding jobs through their existing frame and draft guards.
+  // Publishing one completion can release another view or start a new worker.
+  for (const id of [...pending.keys()]) {
+    const job = pending.get(id)
+    pending.delete(id)
+    if (job) completeMeasurement(job)
+  }
+}
+
+function calculate(input: NumericMeasurementInput, target: SamplingTarget, done: (metrics: NumericMeasurementMetrics) => void): void {
+  if (!['rect', 'ellipse', 'freeform'].includes(input.tool) || typeof Worker === 'undefined' || workerUnavailable) {
+    done(measureNumericSlice(input))
+    return
+  }
+  if (!worker) {
+    try {
+      worker = new Worker(new URL('./measurement.worker.ts', import.meta.url), { type: 'module' })
+    } catch {
+      workerUnavailable = true
+      done(measureNumericSlice(input))
+      return
+    }
+    const current = worker
+    current.onmessage = (event: MessageEvent<{ id: number; metrics: NumericMeasurementMetrics }>) => {
+      if (worker !== current) return
+      const job = pending.get(event.data.id)
+      pending.delete(event.data.id)
+      if (job) completeMeasurement(job, event.data.metrics)
+    }
+    current.onerror = event => {
+      event.preventDefault()
+      fallBackToLocalMeasurements(current)
+    }
+    current.onmessageerror = () => fallBackToLocalMeasurements(current)
+  }
+  const id = ++nextJob
+  pending.set(id, { ...target, input, done })
+  if (target.sample) target.sample.jobId = id
+  try {
+    worker.postMessage({ id, input })
+  } catch {
+    fallBackToLocalMeasurements(worker)
+  }
+}
+
 function registeredCt(view: SliceViewport, record: Record) {
   if (record.layer !== 'pet' || !['rect', 'ellipse', 'freeform'].includes(record.tool)) return undefined
   return view.frame.layers.find(layer => layer.descriptor.key === 'ct' && layer.descriptor.channels === 1)?.values
@@ -266,7 +375,7 @@ function metricInput(view: SliceViewport, record: Record): NumericMeasurementInp
 }
 // A series vector can be displayed on multiple live planes. Cache by sampled
 // layers, not just the most recently painted plane, without retaining pixel buffers.
-type Sample = {metrics: NumericMeasurementMetrics; readers?:Map<string,()=>void>}
+type Sample = {metrics: NumericMeasurementMetrics; readers?:Map<string,()=>void>; discarded?:boolean; jobId?:number}
 const frameSamples = new WeakMap<SliceViewport['frame']['layers'],WeakMap<Record,Sample>>()
 function beginSample(view:SliceViewport,record:Record) {
   const layers=view.frame.layers
@@ -278,6 +387,7 @@ function beginSample(view:SliceViewport,record:Record) {
 }
 function finishSample(sample:Sample,record:Record,metrics:NumericMeasurementMetrics) {
   sample.metrics=metrics
+  delete sample.jobId
   const readers=sample.readers
   delete sample.readers
   // The sampled pixels and vectors remain valid even when the initiating view closes.
@@ -286,7 +396,7 @@ function finishSample(sample:Sample,record:Record,metrics:NumericMeasurementMetr
 function metricsForFrame(view: SliceViewport, record: Record, changed: (() => void) | undefined, cachedOnly:boolean): NumericMeasurementMetrics {
   const id=view.frame.header.viewId
   const cached=frameSamples.get(view.frame.layers)?.get(record)
-  if (cached) {
+  if (cached && !cached.discarded) {
     if (changed) cached.readers?.set(id,changed)
     return cached.metrics
   }
@@ -294,16 +404,27 @@ function metricsForFrame(view: SliceViewport, record: Record, changed: (() => vo
   const input = metricInput(view,record)
   if (!input) return {labels:[]}
   const sample=beginSample(view,record)
-  calculate(input,metrics=>finishSample(sample,record,metrics))
+  calculate(input,{viewId:id,record,sample},metrics=>finishSample(sample,record,metrics))
   // Synchronous metrics are already part of this paint; only pending jobs need a notification.
   if (changed) sample.readers?.set(id,changed)
   return sample.metrics
 }
+// PET movement can enlarge or translate the common sampling grid. A CT
+// vector is stored in patient coordinates and can be projected again when
+// the source volumes, CT basis and through-plane position are unchanged.
+function onRegisteredCtPlane(h: SliceViewport['frame']['header'], r: Record): boolean {
+  if (h.metadata.fusionInfo?.paneRole !== 'fusion-ct-ax' || r.layer !== 'ct' ||
+      !r.volumeVersion || !r.patient || !r.frameOfReferenceUid) return false
+  const origin = originalPlane(r)
+  const key = origin && registeredCtPlaneKey(origin)
+  return !!key && key === registeredCtPlaneKey(h.geometry)
+}
+
 function visibleRecord(view: SliceViewport, r: Record, seriesId: string, frameKey: string) {
   const h = view.frame.header
   return r.seriesId === seriesId && matchesSource(r, h, frameKey) &&
     (!r.patient || h.geometry.patientToPixel && r.frameOfReferenceUid === h.geometry.frameOfReferenceUid) &&
-    (r.scope === 'series' || (r.frameKey ? r.frameKey === frameKey : r.frameId === h.frameId))
+    (r.scope === 'series' || (r.frameKey ? r.frameKey === frameKey : r.frameId === h.frameId) || onRegisteredCtPlane(h, r))
 }
 
 const originalPlanes = new WeakMap<Record, SliceGeometry | null>()
@@ -433,11 +554,12 @@ export function editNumericStackMeasurement(view: SliceViewport, id: string, tok
     const updated: Record = {...r,labelAnchor:anchor,points:corners?[corners[0],corners[2]]:vectors,roiCorners:corners}
     const input = metricInput(view,updated)
     if (!input) return false
-    const sample=beginSample(view,updated)
-    calculate(input,metrics=>finishSample(sample,updated,metrics))
     next.set(id,updated)
     persist(view,next,changed)
     items.set(id,updated)
+    discardPending(job => job.record === r, true)
+    const sample=beginSample(view,updated)
+    calculate(input,{viewId:h.viewId,record:updated,sample},metrics=>finishSample(sample,updated,metrics))
     sample.readers?.set(h.viewId,changed)
   }
   changed()
@@ -476,7 +598,22 @@ export function numericMeasurementOverlays(view: SliceViewport, changed?: () => 
   return [...imported, ...editable]
 }
 
-export function numericExportMeasurements(view: SliceViewport) {
+// A silent worker can leave a displayed ROI waiting indefinitely. A PNG
+// snapshot has just measured these exact layers and this immutable record.
+// Publish through the original job only after the current capture has checked
+// the visible labels. The user must see the values and explicitly retry.
+function settleCapturedRoi(id: number, metrics: NumericMeasurementMetrics): void {
+  queueMicrotask(() => {
+    const job = pending.get(id)
+    // Edits, navigation, tab closure or a normal reply can retire this ID.
+    if (job?.sample?.jobId !== id || job.sample.discarded) return
+    pending.delete(id)
+    retireUnusedWorker()
+    completeMeasurement(job, metrics)
+  })
+}
+
+export function numericExportMeasurements(view: SliceViewport, options?: { settlePendingRois?: boolean }) {
   const h=view.frame.header, key=measurementFrameKey(h), seriesId=measurementSeriesKey(h) ?? h.metadata.seriesId ?? h.dataVersion
   const editable = [...itemsFor(view).values()].filter(item => visibleRecord(view,item,seriesId,key)).map(record => {
     const points = recordPixelPoints(view, record)
@@ -487,6 +624,10 @@ export function numericExportMeasurements(view: SliceViewport) {
     const metrics = measureNumericSlice({ tool: record.tool, freeformMode:record.freeformMode, points, roiCorners: corners,
       spacing: geometry.spacing, width: geometry.width, height: geometry.height,
       channels: layer.descriptor.channels, values: layer.values, registeredCt: registeredCt(view, record) })
+    if (options?.settlePendingRois) {
+      const sample = frameSamples.get(view.frame.layers)?.get(record)
+      if (sample?.jobId != null && sample.readers?.has(h.viewId)) settleCapturedRoi(sample.jobId, metrics)
+    }
     let outline = record.tool === 'curve' ? openCurvePixelPath(points) : points
     if (corners && record.tool === 'rect') outline = [...corners, corners[0]]
     else if (corners && record.tool === 'ellipse') {
@@ -519,16 +660,20 @@ export function numericExportMeasurements(view: SliceViewport) {
   return [...editable, ...imported]
 }
 export function applyNumericMeasurement(view: SliceViewport, payload: ViewOperationPayload, changed: () => void): boolean {
-  if (payload.opType === 'reset' && payload.subOpType === 'measurements') {
+  if (payload.opType === 'reset' && (payload.subOpType === 'measurements' || payload.subOpType === 'all')) {
     cancelNumericMeasurementDraft(payload.viewId)
     const items = itemsFor(view), h = view.frame.header, key = measurementFrameKey(h)
     const retained = new Map([...items].filter(([, r]) => !matchesSource(r, h, key)))
     persist(view, retained, changed)
+    discardPending(({record}) => items.get(record.id) === record && !retained.has(record.id))
     for (const id of items.keys()) if (!retained.has(id)) items.delete(id)
+    // A whole reset still needs its display and server reset. Publish only the final state.
+    if (payload.subOpType === 'all') return false
     changed(); return true
   }
   if (payload.opType !== 'measurement') return false
   activeDrafts.delete(payload.viewId)
+  discardPending(job => job.viewId === payload.viewId && !job.sample, true)
   const generation = (generations.get(payload.viewId) ?? 0) + 1
   generations.set(payload.viewId, generation)
   const items = itemsFor(view)
@@ -537,6 +682,7 @@ export function applyNumericMeasurement(view: SliceViewport, payload: ViewOperat
   if (existing && !matchesSource(existing, view.frame.header, frameKey)) return true
   if (payload.actionType === 'delete') {
     const next = new Map(items); next.delete(payload.measurementId ?? ''); persist(view, next, changed)
+    if (existing) discardPending(job => job.record === existing)
     items.delete(payload.measurementId ?? ''); changed(); return true
   }
   if (!isMeasurementToolType(payload.subOpType) || !payload.points?.length) return true
@@ -549,8 +695,9 @@ export function applyNumericMeasurement(view: SliceViewport, payload: ViewOperat
   const points = roiCorners ? [roiCorners[0],roiCorners[2]] : payload.points.map(toPixel)
   const layer = view.frame.layers.at(-1)!
   const toStoredPoint = (p: Point2): Point3 => geometry.pixelToPatient ? project3(geometry.pixelToPatient, [p[0], p[1], 0]) : [p[0], p[1], 0]
-  const record: Record = { id: payload.measurementId ?? crypto.randomUUID(), frameId: view.frame.header.frameId, frameKey,
+  const record: Record = { id: payload.measurementId ?? randomUuid(), frameId: view.frame.header.frameId, frameKey,
     source: stackMeasurementSource(view.frame.header),
+    volumeVersion: measurementVolumeVersion(view.frame.header),
     referencePose:view.frame.header.metadata.cprReference?.pose,
     scope: payload.scope ?? existing?.scope ?? 'image', seriesId: measurementSeriesKey(view.frame.header) ?? view.frame.header.metadata.seriesId ?? view.frame.header.dataVersion,
     frameOfReferenceUid: geometry.frameOfReferenceUid,
@@ -572,9 +719,10 @@ export function applyNumericMeasurement(view: SliceViewport, payload: ViewOperat
     if (record.tool === 'freeform' && !boundaryFor(view,record)) throw new Error('Invalid or overly complex freeform ROI boundary.')
     const next = new Map(items); next.set(record.id, record); persist(view, next, changed)
     items.set(record.id, record); records.set(payload.viewId, items)
+    if (existing) discardPending(job => job.record === existing, true)
   }
   calculate({ tool: record.tool, freeformMode:record.freeformMode, points, roiCorners, spacing: geometry.spacing, width: geometry.width, height: geometry.height,
-    channels: layer.descriptor.channels, values: layer.values, registeredCt: registeredCt(view, record) }, metrics => {
+    channels: layer.descriptor.channels, values: layer.values, registeredCt: registeredCt(view, record) }, {viewId:payload.viewId,record,sample}, metrics => {
     if (sample) finishSample(sample,record,metrics)
     if (generations.get(payload.viewId) === generation && (!committed || records.get(payload.viewId)?.get(record.id) === record)) {
       const viewportKey=payload.viewportKey ?? 'single'

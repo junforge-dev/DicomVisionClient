@@ -12,6 +12,9 @@ export function getFolderSeriesDedupKey(series: FolderSeriesItem): string {
 }
 
 function mergeLoadedSeriesItem(existing: FolderSeriesItem, incoming: FolderSeriesItem): FolderSeriesItem {
+  // Never keep an earlier thumbnail, description or grouping on a source change.
+  const identity = ['dataVersion', 'patientGroupId', 'patientId', 'patientName', 'studyInstanceUid', 'seriesInstanceUid'] as const
+  if (identity.some(field => existing[field] !== incoming[field])) return incoming
   return {
     ...existing,
     ...incoming,

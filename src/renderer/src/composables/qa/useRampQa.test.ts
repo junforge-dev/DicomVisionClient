@@ -66,6 +66,58 @@ it('does not apply a file after the user removed a result while its source was b
   } finally {wrapper.unmount()}
 })
 
+it('checks every page before confirming an old ramp file and saves current source identities', async () => {
+  const tab = ref({viewId:'view',viewType:'Stack',seriesId:'series',
+    mtfPlane:{sliceIndex:0,sopInstanceUid:'s0'}} as ViewerTabItem)
+  let qa!:ReturnType<typeof provideRampQa>
+  const host = mount(defineComponent({setup() {
+    qa = provideRampQa(tab, () => [tab.value])
+    return () => null
+  }}))
+  const oldKey = (i:number) => String(i+1).repeat(64)
+  const currentKey = (i:number) => String(i+3).repeat(64)
+  const entry = {corners:[[0,0],[7,0]],direction:'x',requestedMethod:'half_height',method:'half_height',
+    spacingMm:.5,angleDegrees:45,background:4,profile:[0,0,2,4,4,2,0,0],fittedProfile:null,
+    pixelBounds:[0,0,7,0],sampleCount:8,fwhmMm:1.5,thicknessMm:1.5,warnings:[],
+    algorithmVersion:'ramp-v1',computedAt:'2026-11-23T01:23:45.600Z'}
+  const frames = [0,1].map(index => ({index, fingerprint:oldKey(index), selected:index+1,
+    entries:[{...entry,id:index+1}]}))
+  const file = (text:string) => ({text:async()=>text,size:text.length} as File)
+  const original = file(JSON.stringify({format:'DicomVision.ramp',version:1,frames}))
+  const source = (i:number) => ({sourceSlice:{seriesId:'series',index:i,sopInstanceUid:'s'+i},
+    fingerprint:currentKey(i),legacyFingerprint:oldKey(i),width:8,height:1,spacingXyMm:[.5,.6]})
+  const confirm = vi.fn(() => false)
+  try {
+    for(const patch of [{legacyFingerprint:'a'.repeat(64)}, {width:7}, {fingerprint:null}]) {
+      post.mockResolvedValueOnce(source(0)).mockResolvedValueOnce({...source(1), ...patch})
+      await expect(qa.prepareRestore(confirm)(original)).rejects.toMatchObject({reason:'mismatch'})
+    }
+    expect(confirm).not.toHaveBeenCalled()
+    post.mockResolvedValueOnce(source(0)).mockResolvedValueOnce(source(1))
+    await qa.prepareRestore(confirm)(original)
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(confirm).toHaveBeenCalledWith(true, false)
+    expect(qa.hasRecords.value).toBe(false)
+    confirm.mockReturnValue(true)
+    post.mockResolvedValueOnce(source(0)).mockResolvedValueOnce(source(1))
+    await qa.prepareRestore(confirm)(original)
+    expect(confirm).toHaveBeenCalledTimes(2)
+    const upgraded = qa.documentText()
+    expect(JSON.parse(upgraded).frames.map((f:{fingerprint:string}) => f.fingerprint))
+      .toEqual([currentKey(0),currentKey(1)])
+    post.mockResolvedValueOnce(source(0)).mockResolvedValueOnce(source(1))
+    await qa.prepareRestore(confirm)(file(upgraded))
+    expect(confirm).toHaveBeenCalledTimes(3)
+    expect(confirm).toHaveBeenLastCalledWith(false, true)
+    confirm.mockReturnValue(false)
+    post.mockResolvedValueOnce(source(0)).mockResolvedValueOnce(source(1))
+    await qa.prepareRestore(confirm)(original)
+    expect(confirm).toHaveBeenCalledTimes(4)
+    expect(confirm).toHaveBeenLastCalledWith(true, true)
+    expect(qa.documentText()).toBe(upgraded)
+  } finally { host.unmount() }
+})
+
 it('keeps an edited wire angle across numeric frame updates and a failed restore', async () => {
   const sourceSlice = { seriesId: 'series', index: 0, sopInstanceUid: 'slice' }
   const tab = ref({ viewId: 'view', viewType: 'Stack', seriesId: 'series',

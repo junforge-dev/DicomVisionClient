@@ -1,14 +1,22 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { hasCompatibleFusionContext } from '../../utils/patientIdentity'
+import { listTitles } from '../../utils/listTitles'
+import { computed, ref, toRaw, watch } from 'vue'
+import { useWorkspaceRequestScope } from '../../composables/workspace/useWorkspaceRequestScope'
+import { protectBackendWork } from '../../composables/workspace/core/backendRestart'
+import { isVolumeDataVersion } from '../../rendering/presentedExportFrame'
 import { VBtn, VCard, VChip, VDialog, VMenu } from 'vuetify/components'
 import AppIcon from '../AppIcon.vue'
 import SeriesListCard from './SeriesListCard.vue'
+import { compressionWarning } from './transferSyntax'
 import type { FolderSeriesItem, ViewType } from '../../types/viewer'
+import { seriesPositions, sourceCaption } from './seriesPositions'
 import { useUiPreferences } from '../../composables/ui/useUiPreferences'
 import { useUiLocale } from '../../composables/ui/useUiLocale'
-import { useKeySliceStars } from '../../composables/workspace/slices/useKeySliceStars'
+import { keySliceSourceKey, useViewerKeySliceStars } from '../../composables/workspace/slices/useKeySliceStars'
 import {
   isDicomSegSeries,
+  isFourDSourceConflict,
   isPrimaryTwoDimensionalViewSupported,
   isSeriesViewSupported,
   resolveInitialSeriesViewType,
@@ -16,6 +24,7 @@ import {
 } from '../../composables/workspace/views/seriesViewSupport'
 import { saveBinaryFile, type SaveFilePreference } from '../../platform/exporting'
 import type { DicomTagModifyJob } from '../../services/typedApi'
+import { isRetainedCodeRefusal } from '../../services/dicomMetadataCopy'
 import {
   getDicomJobProgress,
   showDicomJobProgressToast,
@@ -46,7 +55,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   compareSeries: [sourceSeriesId: string, targetSeriesId: string]
-  openKeySlice: [seriesId: string, sliceIndex: number]
+  openKeySlice: [seriesId: string, sliceIndex: number, dataVersion: string]
   openPetCtFusion: [ctSeriesId: string, petSeriesId: string]
   openSeg: [seriesId: string]
   openSeriesView: [seriesId: string, viewType: ViewType]
@@ -87,8 +96,9 @@ const {
   getStarredSlices,
   getStarredSliceIndexes,
   getStarredSliceCount,
+  hasUnverifiedStars,
   updateSliceStarLabel
-} = useKeySliceStars()
+} = useViewerKeySliceStars(locale)
 let typedApiModulePromise: Promise<typeof import('../../services/typedApi')> | null = null
 
 function loadTypedApi(): Promise<typeof import('../../services/typedApi')> {
@@ -112,6 +122,7 @@ const compareSourceSeries = ref<FolderSeriesItem | null>(null)
 const fusionSourceSeries = ref<FolderSeriesItem | null>(null)
 const keySliceDialogSeries = ref<FolderSeriesItem | null>(null)
 const isDeidentifyingSeriesId = ref('')
+protectBackendWork(() => Boolean(isDeidentifyingSeriesId.value))
 const seriesSearch = ref('')
 const seriesSearchTermCache = createSeriesSearchTermCache()
 const collapsedPatientGroupKeys = ref<string[]>([])
@@ -134,28 +145,52 @@ const filteredSeriesList = computed(() =>
     ? props.seriesList.filter((series) => doesSeriesMatchSearch(series, normalizedSeriesSearch.value, seriesSearchTermCache))
     : props.seriesList
 )
-const seriesTreeGroups = computed(() => buildSeriesTreeGroups(filteredSeriesList.value, locale.value))
+const allGroups = computed(() => buildSeriesTreeGroups(props.seriesList, locale.value))
+const seriesTreeGroups = computed(() =>
+  hasSeriesSearch.value ? buildSeriesTreeGroups(filteredSeriesList.value, locale.value) : allGroups.value
+)
+const positions = computed(() => seriesPositions(allGroups.value, t('unnamedSeries')))
+
+function pickerTitle(series: FolderSeriesItem | null | undefined): string {
+  if (!series) return t('unnamedSeries')
+  const position = positions.value.get(series.seriesId)
+  return position ? sourceCaption(position, isZh.value) : series.seriesDescription?.trim() || t('unnamedSeries')
+}
+
+// Number siblings in the unfiltered tree so a search cannot renumber a result.
+const treeTitles = computed(() => {
+  const details = (row: SeriesTreePatientGroup | SeriesTreeStudyGroup) => `${row.subtitle} · ${row.count}`
+  const patients = listTitles(allGroups.value, row => row.key, row => row.title, details, isZh.value ? '组' : 'Group')
+  const studies = new Map<string, string>()
+  for (const group of allGroups.value) {
+    const titles = listTitles(group.studies, row => row.key, row => row.title, details, isZh.value ? '检查' : 'Study')
+    titles.forEach((title, key) => studies.set(key, title))
+  }
+  return { patients, studies }
+})
 const seriesCountLabel = computed(() =>
   hasSeriesSearch.value ? `${filteredSeriesList.value.length}/${props.seriesList.length}` : String(props.seriesList.length)
 )
 const selectedDeidentifyFieldCount = computed(() => dicomDeidentifyPreference.value.selectedFieldKeys.length)
-const contextKeySliceCount = computed(() => getStarredSliceCount(contextSeries.value?.seriesId))
+const contextKeySliceCount = computed(() => getStarredSliceCount(contextSeries.value))
+const unverifiedMarks = computed(() => props.seriesList.some(series => hasUnverifiedStars(series.seriesId)))
 const keySliceDialogItems = computed(() =>
-  getStarredSliceIndexes(keySliceDialogSeries.value?.seriesId).map((sliceIndex) => ({
+  getStarredSliceIndexes(keySliceDialogSeries.value).map((sliceIndex) => ({
     sliceIndex,
     label: viewerCopy.value.keySliceLabel(sliceIndex + 1)
   }))
 )
 const allKeySliceDialogItems = computed(() =>
   props.seriesList.flatMap((series) =>
-    getStarredSlices(series.seriesId).map((star) => ({
-      seriesId: series.seriesId,
+    getStarredSlices(series).map((star) => ({
+      series,
+      key: JSON.stringify([keySliceSourceKey(series), series.sourceRevision, star.sliceIndex]),
       seriesTitle:
         formatPatientName((series as FolderSeriesItem & { patientName?: string | null }).patientName) ||
         series.patientId ||
         series.seriesDescription ||
         t('unnamedSeries'),
-      seriesDescription: series.seriesDescription || t('unnamedSeries'),
+      seriesDescription: pickerTitle(series),
       seriesMeta: getSeriesMetaLabel(series),
       sliceIndex: star.sliceIndex,
       customLabel: star.label ?? '',
@@ -164,18 +199,12 @@ const allKeySliceDialogItems = computed(() =>
     }))
   )
 )
-const allKeySliceSeriesIds = computed(() =>
-  props.seriesList
-    .filter((series) => getStarredSliceIndexes(series.seriesId).length > 0)
-    .map((series) => series.seriesId)
-)
+type KeySliceRow = (typeof allKeySliceDialogItems.value)[number]
 const keySliceDialogCount = computed(() => keySliceDialogItems.value.length)
 const allKeySliceDialogCount = computed(() => allKeySliceDialogItems.value.length)
 const hasKeySliceDialogItems = computed(() => keySliceDialogCount.value > 0)
 const hasAllKeySliceDialogItems = computed(() => allKeySliceDialogCount.value > 0)
-const keySliceDialogSeriesTitle = computed(() =>
-  keySliceDialogSeries.value?.seriesDescription || keySliceDialogSeries.value?.seriesId || t('unnamedSeries')
-)
+const keySliceDialogSeriesTitle = computed(() => pickerTitle(keySliceDialogSeries.value))
 const allKeySliceDialogCopy = computed(() => ({
   title: isZh.value ? '关键切片' : 'Key Slices',
   subtitle: isZh.value ? '当前已加载序列' : 'Loaded series',
@@ -189,6 +218,10 @@ const allKeySliceDialogCopy = computed(() => ({
   button: (count: number) => (isZh.value ? `查看关键切片 ${count}` : `View key slices ${count}`)
 }))
 const deidentifyCopy = computed(() => ({
+  changed: isZh.value ? '影像来源已变更或无法核实，请重新加载序列并核对。'
+    : 'The image source changed or could not be verified. Reload and check the series.',
+  unsupported: isZh.value ? '未能核实影像版本，请更新服务端并重新加载序列。'
+    : 'Cannot verify the source version. Update the server and reload the series.',
   actionTitle: dicomMetadataCopyLabels[locale.value].title,
   actionSubtitle:
     selectedDeidentifyFieldCount.value > 0
@@ -196,6 +229,9 @@ const deidentifyCopy = computed(() => ({
       : (isZh.value ? '请先在设置中选择元数据字段。' : 'Select metadata fields in settings first.'),
   downloadStarted: (fileName: string) => (isZh.value ? `已交给浏览器下载：${fileName}` : `Browser download started: ${fileName}`),
   exportFailed: isZh.value ? '未能导出 DICOM 元数据副本。' : 'Could not export the DICOM metadata copy.',
+  retainedCode: isZh.value
+    ? '未生成元数据副本。需保留的 DICOM 技术编码可能含有所选字段中的身份信息。请核对原片。'
+    : 'Metadata copy blocked. A DICOM code that must be kept may contain identifying information from the selected fields. Check the codes in the source files.',
   exportJobCompleted: (count: number) =>
     isZh.value ? `DICOM 元数据副本已导出，共 ${count} 个文件。` : `DICOM metadata copy exported. Files: ${count}.`,
   exportJobPackaging: isZh.value ? 'DICOM 已处理完成，正在打包结果...' : 'DICOM processing complete. Packaging result...',
@@ -223,7 +259,7 @@ const compatibilityCopy = computed(() => ({
   } satisfies Record<CompatibilitySeverity, string>
 }))
 const compatibilityDialogSeriesTitle = computed(
-  () => compatibilityDialogSeries.value?.seriesDescription || compatibilityDialogSeries.value?.seriesId || t('unnamedSeries')
+  () => pickerTitle(compatibilityDialogSeries.value)
 )
 const compatibilityIssueCount = computed(() => compatibilityIssues.value.length)
 const hasCompatibilityDialogIssues = computed(() => compatibilityIssueCount.value > 0)
@@ -249,43 +285,8 @@ function isPetSeries(series: FolderSeriesItem | null | undefined): boolean {
   return modality === 'PT' || modality === 'PET'
 }
 
-function hasSameStudy(a: FolderSeriesItem | null | undefined, b: FolderSeriesItem | null | undefined): boolean {
-  const left = String(a?.studyInstanceUid ?? '').trim()
-  const right = String(b?.studyInstanceUid ?? '').trim()
-  return Boolean(left && right && left === right)
-}
-
-function hasDifferentKnownStudies(a: FolderSeriesItem | null | undefined, b: FolderSeriesItem | null | undefined): boolean {
-  const left = String(a?.studyInstanceUid ?? '').trim()
-  const right = String(b?.studyInstanceUid ?? '').trim()
-  return Boolean(left && right && left !== right)
-}
-
-function hasSameTextField(
-  a: FolderSeriesItem | null | undefined,
-  b: FolderSeriesItem | null | undefined,
-  field: 'patientId' | 'accessionNumber' | 'studyDate'
-): boolean {
-  const left = String(a?.[field] ?? '').trim()
-  const right = String(b?.[field] ?? '').trim()
-  return Boolean(left && right && left === right)
-}
-
-function hasCompatibleFusionContext(source: FolderSeriesItem, candidate: FolderSeriesItem): boolean {
-  if (hasSameStudy(source, candidate)) {
-    return true
-  }
-  if (hasDifferentKnownStudies(source, candidate)) {
-    return false
-  }
-  if (hasSameTextField(source, candidate, 'accessionNumber')) {
-    return true
-  }
-  return hasSameTextField(source, candidate, 'patientId') && hasSameTextField(source, candidate, 'studyDate')
-}
-
 function getFusionCandidatesForSeries(source: FolderSeriesItem | null | undefined): FolderSeriesItem[] {
-  if (!source?.isImageSeries) {
+  if (!source?.isImageSeries || !props.seriesList.some(row => toRaw(row) === toRaw(source))) {
     return []
   }
   const wantsPet = isCtSeries(source)
@@ -299,41 +300,6 @@ function getFusionCandidatesForSeries(source: FolderSeriesItem | null | undefine
     hasCompatibleFusionContext(source, series) &&
     (wantsPet ? isPetSeries(series) : isCtSeries(series))
   )
-}
-
-function getFusionCandidateScore(source: FolderSeriesItem, candidate: FolderSeriesItem): number {
-  let score = 0
-  if (hasSameStudy(source, candidate)) {
-    score += 100
-  }
-  if (hasSameTextField(source, candidate, 'accessionNumber')) {
-    score += 24
-  }
-  if (hasSameTextField(source, candidate, 'patientId')) {
-    score += 12
-  }
-  if (hasSameTextField(source, candidate, 'studyDate')) {
-    score += 8
-  }
-  return score
-}
-
-function getAutoFusionCandidateForSeries(source: FolderSeriesItem, candidates: FolderSeriesItem[]): FolderSeriesItem | null {
-  if (candidates.length === 1) {
-    return candidates[0]
-  }
-  const ranked = candidates
-    .map((candidate) => ({
-      candidate,
-      score: getFusionCandidateScore(source, candidate)
-    }))
-    .sort((a, b) => b.score - a.score)
-  const best = ranked[0]
-  const second = ranked[1]
-  if (best && (!second || best.score > second.score)) {
-    return best.candidate
-  }
-  return null
 }
 
 const contextFusionCandidates = computed(() => getFusionCandidatesForSeries(contextSeries.value))
@@ -377,7 +343,9 @@ const contextMenuActions = computed<SeriesContextMenuActionItem[]>(() => [
   {
     key: '4D' as const,
     title: '4D',
-    subtitle: isZh.value ? '呼吸相位播放' : 'Respiratory phase playback',
+    subtitle: isFourDSourceConflict(contextSeries.value?.viewCapabilities?.['4d'])
+      ? (isZh.value ? '来源冲突，请核对原片' : '4D source conflict. Check the originals.')
+      : (isZh.value ? '呼吸相位播放' : 'Respiratory phase playback'),
     badge: '4D'
   },
   {
@@ -432,9 +400,11 @@ const contextMenuActions = computed<SeriesContextMenuActionItem[]>(() => [
   {
     key: 'deidentify' as const,
     title: deidentifyCopy.value.actionTitle,
-    subtitle: deidentifyCopy.value.actionSubtitle,
+    subtitle: isVolumeDataVersion(contextSeries.value?.dataVersion)
+      ? deidentifyCopy.value.actionSubtitle : deidentifyCopy.value.unsupported,
     badge: 'COPY',
-    disabled: selectedDeidentifyFieldCount.value === 0 || Boolean(isDeidentifyingSeriesId.value)
+    disabled: !isVolumeDataVersion(contextSeries.value?.dataVersion) ||
+      selectedDeidentifyFieldCount.value === 0 || Boolean(isDeidentifyingSeriesId.value)
   },
   {
     key: 'delete' as const,
@@ -450,16 +420,14 @@ const compareSourcePreview = computed(() => {
     return {
       title: '',
       meta: '',
-      id: '',
       thumbnailSrc: '',
       fallbackLabel: ''
     }
   }
 
   return {
-    title: series.seriesDescription || t('unnamedSeries'),
+    title: pickerTitle(series),
     meta: getSeriesMetaLabel(series),
-    id: series.seriesId,
     thumbnailSrc: getSeriesThumbnailSrc(series) ?? '',
     fallbackLabel: getSeriesFallbackLabel(series)
   }
@@ -469,7 +437,7 @@ const compareCandidates = computed(() =>
   props.seriesList.filter((series) => series.seriesId !== compareSourceSeries.value?.seriesId)
 )
 const fusionSourceSeriesTitle = computed(() =>
-  fusionSourceSeries.value?.seriesDescription || fusionSourceSeries.value?.seriesId || t('unnamedSeries')
+  pickerTitle(fusionSourceSeries.value)
 )
 
 function isPatientGroupCollapsed(group: SeriesTreePatientGroup): boolean {
@@ -533,10 +501,60 @@ function showDeidentifyJobProgress(job: DicomTagModifyJob, message = deidentifyC
   showDicomJobProgressToast(job, getDeidentifyJobToastCopy(), message)
 }
 
-async function waitForDicomDeidentifyJob(initialJob: DicomTagModifyJob): Promise<DicomTagModifyJob> {
+const staleRows = new WeakSet<FolderSeriesItem>()
+const captureMenu = useWorkspaceRequestScope(() => {
+  for (const item of props.seriesList) staleRows.add(toRaw(item))
+  closeContextMenu()
+  isKeySliceDialogOpen.value = isAllKeySlicesDialogOpen.value = false
+  keySliceDialogSeries.value = null
+  cancelAllKeySliceLabelEdit()
+  menuSource = null
+})
+type MenuSource = ReturnType<typeof captureMenu> & Pick<FolderSeriesItem, 'seriesId' | 'dataVersion' | 'sourceRevision'> & { row: FolderSeriesItem }
+let menuSource: MenuSource | null = null
+
+function isCurrentSource(source: MenuSource): boolean {
+  const row = source.row
+  return source.active() && !staleRows.has(toRaw(row)) && row.seriesId === source.seriesId && row.dataVersion === source.dataVersion &&
+    row.sourceRevision === source.sourceRevision && props.seriesList.some(item => toRaw(item) === toRaw(row))
+}
+
+class CopySourceMismatch extends Error {}
+
+function checkCopySource(source: MenuSource, received: string | undefined): void {
+  if (!isVolumeDataVersion(source.dataVersion) || received !== source.dataVersion || !isCurrentSource(source)) {
+    throw new CopySourceMismatch()
+  }
+}
+
+function reportCopyFailure(error: unknown): void {
+  const status = (error as { response?: { status?: unknown } } | null)?.response?.status
+  const stale = error instanceof CopySourceMismatch || status === 409 || status === 404
+  // Backend messages can include source paths. Only show known, localized copy.
+  const timedOut = error instanceof Error && error.message === deidentifyCopy.value.exportJobTimeout
+  const message = isRetainedCodeRefusal(error) ? deidentifyCopy.value.retainedCode : deidentifyCopy.value.exportFailed
+  dispatchWorkspaceStatusToast(message, 'error', {
+    detail: stale ? deidentifyCopy.value.changed : timedOut ? deidentifyCopy.value.exportJobTimeout : undefined,
+    busy: false,
+    durationMs: 8000
+  })
+}
+
+function checkCopyReceipt(source: MenuSource, job: DicomTagModifyJob, jobId: string): void {
+  if (!jobId?.trim() || job.jobId !== jobId) throw new CopySourceMismatch()
+  checkCopySource(source, job.dataVersion)
+}
+
+async function waitForDicomDeidentifyJob(source: MenuSource, initialJob: DicomTagModifyJob): Promise<DicomTagModifyJob> {
   const { getDicomDeidentifyJob } = await loadTypedApi()
-  return waitForDicomJob(initialJob, getDicomDeidentifyJob, {
-    onProgress: showDeidentifyJobProgress,
+  return waitForDicomJob(initialJob, (id, config) => {
+    checkCopySource(source, source.dataVersion)
+    return getDicomDeidentifyJob(id, { ...config, ...source.request })
+  }, {
+    onProgress: job => {
+      checkCopyReceipt(source, job, initialJob.jobId)
+      showDeidentifyJobProgress(job)
+    },
     timeoutMessage: deidentifyCopy.value.exportJobTimeout
   })
 }
@@ -548,6 +566,8 @@ function openDefaultSeries(series: FolderSeriesItem) {
 
 function handleSeriesContextMenu(event: MouseEvent, series: FolderSeriesItem): void {
   event.preventDefault()
+  const { seriesId, dataVersion, sourceRevision } = series
+  menuSource = { ...captureMenu(), row: series, seriesId, dataVersion, sourceRevision }
   contextSeries.value = series
   contextMenuPosition.value = {
     x: event.clientX,
@@ -557,10 +577,13 @@ function handleSeriesContextMenu(event: MouseEvent, series: FolderSeriesItem): v
 }
 
 async function handleContextAction(action: SeriesContextAction): Promise<void> {
-  const series = contextSeries.value
-  if (!series) {
+  const source = menuSource
+  if (!source || !isCurrentSource(source)) {
+    closeContextMenu()
+    dispatchWorkspaceStatusToast(deidentifyCopy.value.changed, 'error')
     return
   }
+  const series = source.row
   if ((action === 'Stack' || action === 'Montage') && !isPrimaryTwoDimensionalViewSupported(series)) {
     return
   }
@@ -595,7 +618,7 @@ async function handleContextAction(action: SeriesContextAction): Promise<void> {
     return
   } else if (action === 'deidentify') {
     closeContextMenu()
-    await exportDeidentifiedSeries(series)
+    await exportDeidentifiedSeries(source)
     return
   } else {
     emit('openSeriesView', series.seriesId, action === 'Stack' ? resolvePrimaryTwoDimensionalViewType(series) : action)
@@ -605,6 +628,7 @@ async function handleContextAction(action: SeriesContextAction): Promise<void> {
 }
 
 function emitFusionOpen(source: FolderSeriesItem, target: FolderSeriesItem): void {
+  if (!getFusionCandidatesForSeries(source).some(row => toRaw(row) === toRaw(target))) return
   const ctSeries = isCtSeries(source) ? source : target
   const petSeries = isPetSeries(source) ? source : target
   if (!ctSeries?.seriesId || !petSeries?.seriesId || ctSeries.seriesId === petSeries.seriesId) {
@@ -616,7 +640,7 @@ function emitFusionOpen(source: FolderSeriesItem, target: FolderSeriesItem): voi
 function openFusionForSeries(series: FolderSeriesItem): void {
   fusionSourceSeries.value = series
   const candidates = getFusionCandidatesForSeries(series)
-  const autoCandidate = getAutoFusionCandidateForSeries(series, candidates)
+  const autoCandidate = candidates.length === 1 ? candidates[0] : null
   if (autoCandidate) {
     emitFusionOpen(series, autoCandidate)
     fusionSourceSeries.value = null
@@ -677,31 +701,29 @@ function openKeySliceDialog(series: FolderSeriesItem): void {
   isKeySliceDialogOpen.value = true
 }
 
+// A rescan can replace a row even when both the series ID and the ordinal survive.
+watch(() => props.seriesList.map(series => [keySliceSourceKey(series), series.sourceRevision]), () => {
+  cancelAllKeySliceLabelEdit()
+  isKeySliceDialogOpen.value = false
+  keySliceDialogSeries.value = null
+}, { flush: 'sync' })
+
 function openKeySlice(sliceIndex: number): void {
   const series = keySliceDialogSeries.value
-  if (!series) {
-    return
-  }
-  emit('openKeySlice', series.seriesId, sliceIndex)
+  if (!series?.dataVersion || !getStarredSliceIndexes(series).includes(sliceIndex)) return
+  emit('openKeySlice', series.seriesId, sliceIndex, series.dataVersion)
   isKeySliceDialogOpen.value = false
 }
 
-function openAllKeySlice(seriesId: string, sliceIndex: number): void {
-  emit('openKeySlice', seriesId, sliceIndex)
+function openAllKeySlice(item: KeySliceRow): void {
+  if (!item.series.dataVersion || !allKeySliceDialogItems.value.some(row => row.key === item.key)) return
+  emit('openKeySlice', item.series.seriesId, item.sliceIndex, item.series.dataVersion)
   cancelAllKeySliceLabelEdit()
   isAllKeySlicesDialogOpen.value = false
 }
 
-function getAllKeySliceItemKey(seriesId: string, sliceIndex: number): string {
-  return `${seriesId}:${sliceIndex}`
-}
-
-function isEditingAllKeySliceLabel(seriesId: string, sliceIndex: number): boolean {
-  return editingAllKeySliceKey.value === getAllKeySliceItemKey(seriesId, sliceIndex)
-}
-
-function startAllKeySliceLabelEdit(item: { seriesId: string; sliceIndex: number; customLabel: string; defaultLabel: string }): void {
-  editingAllKeySliceKey.value = getAllKeySliceItemKey(item.seriesId, item.sliceIndex)
+function startAllKeySliceLabelEdit(item: KeySliceRow): void {
+  editingAllKeySliceKey.value = item.key
   editingAllKeySliceLabel.value = item.customLabel || item.defaultLabel
 }
 
@@ -710,20 +732,18 @@ function cancelAllKeySliceLabelEdit(): void {
   editingAllKeySliceLabel.value = ''
 }
 
-function saveAllKeySliceLabelEdit(seriesId: string, sliceIndex: number): void {
-  if (!isEditingAllKeySliceLabel(seriesId, sliceIndex)) {
-    return
-  }
-  updateSliceStarLabel(seriesId, sliceIndex, editingAllKeySliceLabel.value)
+function saveAllKeySliceLabelEdit(item: KeySliceRow): void {
+  if (editingAllKeySliceKey.value !== item.key || !allKeySliceDialogItems.value.some(row => row.key === item.key)) return
+  updateSliceStarLabel(item.series, item.sliceIndex, editingAllKeySliceLabel.value)
   cancelAllKeySliceLabelEdit()
 }
 
 function clearKeySliceMarks(): void {
-  clearSeriesStars(keySliceDialogSeries.value?.seriesId)
+  clearSeriesStars(keySliceDialogSeries.value)
 }
 
 function clearAllLoadedKeySliceMarks(): void {
-  allKeySliceSeriesIds.value.forEach((seriesId) => clearSeriesStars(seriesId))
+  for (const series of new Set(allKeySliceDialogItems.value.map(item => item.series))) clearSeriesStars(series)
   cancelAllKeySliceLabelEdit()
 }
 
@@ -747,7 +767,7 @@ function getCompatibilitySeverityLabel(issue: CompatibilityIssue): string {
 }
 
 function getCompatibilityIssueTitle(issue: CompatibilityIssue): string {
-  return issue.title || issue.code
+  return compressionWarning(issue.code, isZh.value)?.title || issue.title || issue.code
 }
 
 function getCompatibilityIssueMeta(issue: CompatibilityIssue): string {
@@ -812,7 +832,7 @@ async function resolveDeidentifySavePreference(): Promise<SaveFilePreference> {
   }
 }
 
-async function exportDeidentifiedSeries(series: FolderSeriesItem): Promise<void> {
+async function exportDeidentifiedSeries(source: MenuSource): Promise<void> {
   if (isDeidentifyingSeriesId.value) {
     return
   }
@@ -821,24 +841,23 @@ async function exportDeidentifiedSeries(series: FolderSeriesItem): Promise<void>
     return
   }
 
-  isDeidentifyingSeriesId.value = series.seriesId
+  isDeidentifyingSeriesId.value = source.seriesId
   try {
     const { postDicomDeidentifyJob } = await loadTypedApi()
+    checkCopySource(source, source.dataVersion)
     const job = await postDicomDeidentifyJob({
-      seriesId: series.seriesId,
+      seriesId: source.seriesId,
+      expectedDataVersion: source.dataVersion,
       fieldKeys: dicomDeidentifyPreference.value.selectedFieldKeys,
       replacementPrefix: dicomDeidentifyPreference.value.replacementPrefix
-    })
+    }, source.request)
+    checkCopyReceipt(source, job, job.jobId)
     showDeidentifyJobProgress(job)
-    void finishDeidentifyExportJob(job)
+    await finishDeidentifyExportJob(source, job)
   } catch (error) {
-    const detail = resolveBackendErrorDetail(error)
+    reportCopyFailure(isCurrentSource(source) ? error : new CopySourceMismatch())
+  } finally {
     isDeidentifyingSeriesId.value = ''
-    dispatchWorkspaceStatusToast(deidentifyCopy.value.exportFailed, 'error', {
-      detail: detail || undefined,
-      busy: false,
-      durationMs: 8000
-    })
   }
 }
 
@@ -852,48 +871,44 @@ function confirmCompareSeries(targetSeries: FolderSeriesItem): void {
   isCompareDialogOpen.value = false
 }
 
-async function finishDeidentifyExportJob(initialJob: DicomTagModifyJob): Promise<void> {
-  try {
-    const completedJob = await waitForDicomDeidentifyJob(initialJob)
-    if (completedJob.status === 'failed') {
-      throw new Error(completedJob.error || deidentifyCopy.value.exportFailed)
-    }
-
-    const progress = getDicomJobProgress(completedJob, getDeidentifyJobToastCopy())
-    dispatchWorkspaceStatusToast(deidentifyCopy.value.exportJobSaving, 'info', {
-      busy: true,
-      durationMs: 0,
-      progressLabel: progress.label,
-      progressPercent: 100
-    })
-    const { getDicomDeidentifyJobArtifact } = await loadTypedApi()
-    const artifact = await getDicomDeidentifyJobArtifact(completedJob.jobId)
-    const savedFile = await saveBinaryFile({
-      data: artifact.data,
-      fileName: artifact.fileName,
-      mimeType: artifact.mediaType,
-      preference: await resolveDeidentifySavePreference()
-    })
-    dispatchWorkspaceStatusToast(deidentifyCopy.value.exportJobCompleted(artifact.modifiedCount), 'success', {
-      detail: savedFile.locationDescription
-        ? deidentifyCopy.value.savedDirectory(savedFile.locationDescription)
-        : deidentifyCopy.value.downloadStarted(artifact.fileName),
-      directoryPath: savedFile.directoryPath ?? null,
-      filePath: savedFile.filePath ?? null,
-      canOpenLocation: Boolean((savedFile.directoryPath || savedFile.filePath) && window.viewerApi?.openExportLocation),
-      busy: false,
-      durationMs: 10000
-    })
-  } catch (error) {
-    const detail = resolveBackendErrorDetail(error)
-    dispatchWorkspaceStatusToast(deidentifyCopy.value.exportFailed, 'error', {
-      detail: detail || (error instanceof Error ? error.message : undefined),
-      busy: false,
-      durationMs: 8000
-    })
-  } finally {
-    isDeidentifyingSeriesId.value = ''
+async function finishDeidentifyExportJob(source: MenuSource, initialJob: DicomTagModifyJob): Promise<void> {
+  const completedJob = await waitForDicomDeidentifyJob(source, initialJob)
+  checkCopyReceipt(source, completedJob, initialJob.jobId)
+  if (completedJob.status !== 'succeeded') {
+    reportCopyFailure(completedJob)
+    return
   }
+
+  const progress = getDicomJobProgress(completedJob, getDeidentifyJobToastCopy())
+  dispatchWorkspaceStatusToast(deidentifyCopy.value.exportJobSaving, 'info', {
+    busy: true,
+    durationMs: 0,
+    progressLabel: progress.label,
+    progressPercent: 100
+  })
+  const { getDicomDeidentifyJobArtifact } = await loadTypedApi()
+  checkCopyReceipt(source, completedJob, initialJob.jobId)
+  const artifact = await getDicomDeidentifyJobArtifact(completedJob.jobId, source.request)
+  checkCopySource(source, artifact.dataVersion)
+  const preference = await resolveDeidentifySavePreference()
+  checkCopySource(source, artifact.dataVersion)
+  const savedFile = await saveBinaryFile({
+    data: artifact.data,
+    fileName: artifact.fileName,
+    mimeType: artifact.mediaType,
+    preference
+  })
+  if (!source.active()) return
+  dispatchWorkspaceStatusToast(deidentifyCopy.value.exportJobCompleted(artifact.modifiedCount), 'success', {
+    detail: savedFile.locationDescription
+      ? deidentifyCopy.value.savedDirectory(savedFile.locationDescription)
+      : deidentifyCopy.value.downloadStarted(artifact.fileName),
+    directoryPath: savedFile.directoryPath ?? null,
+    filePath: savedFile.filePath ?? null,
+    canOpenLocation: Boolean((savedFile.directoryPath || savedFile.filePath) && window.viewerApi?.openExportLocation),
+    busy: false,
+    durationMs: 10000
+  })
 }
 
 function handleSeriesDragStart(event: DragEvent, series: FolderSeriesItem): void {
@@ -968,6 +983,7 @@ function handleSeriesDragEnd(): void {
           <button
             type="button"
             class="series-tree-group-header"
+            :aria-expanded="shouldShowPatientGroup(patientGroup)"
             :class="{ 'series-tree-group-header--active': isPatientGroupActive(patientGroup) }"
             @click="togglePatientGroup(patientGroup)"
           >
@@ -975,7 +991,7 @@ function handleSeriesDragEnd(): void {
               <AppIcon name="chevron-down" :size="15" />
             </span>
             <span class="min-w-0 flex-1">
-              <span class="block truncate text-xs font-semibold text-[var(--theme-text-primary)]">{{ patientGroup.title }}</span>
+              <span class="block truncate text-xs font-semibold text-[var(--theme-text-primary)]">{{ treeTitles.patients.get(patientGroup.key) }}</span>
               <span v-if="patientGroup.subtitle" class="mt-0.5 block truncate text-[10px] text-[var(--theme-text-muted)]">{{ patientGroup.subtitle }}</span>
             </span>
             <span class="series-tree-count">{{ patientGroup.count }}</span>
@@ -991,6 +1007,7 @@ function handleSeriesDragEnd(): void {
               <button
                 type="button"
                 class="series-tree-study-header"
+                :aria-expanded="shouldShowStudyGroup(studyGroup)"
                 :class="{ 'series-tree-study-header--active': isStudyGroupActive(studyGroup) }"
                 @click="toggleStudyGroup(studyGroup)"
               >
@@ -998,7 +1015,7 @@ function handleSeriesDragEnd(): void {
                   <AppIcon name="chevron-down" :size="13" />
                 </span>
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate text-[11px] font-semibold text-[var(--theme-text-primary)]">{{ studyGroup.title }}</span>
+                  <span class="block truncate text-[11px] font-semibold text-[var(--theme-text-primary)]">{{ treeTitles.studies.get(studyGroup.key) }}</span>
                   <span v-if="studyGroup.subtitle" class="mt-0.5 block truncate text-[10px] text-[var(--theme-text-muted)]">{{ studyGroup.subtitle }}</span>
                 </span>
                 <span class="series-tree-count series-tree-count--small">{{ studyGroup.count }}</span>
@@ -1008,7 +1025,8 @@ function handleSeriesDragEnd(): void {
                 <SeriesListCard
                   v-for="series in studyGroup.series"
                   :key="series.seriesId"
-                  :key-slice-count="getStarredSliceCount(series.seriesId)"
+                  :display-title="positions.get(series.seriesId)?.title"
+                  :key-slice-count="getStarredSliceCount(series)"
                   :selected="series.seriesId === selectedSeriesId"
                   :series="series"
                   @open-stack="openDefaultSeries(series)"
@@ -1029,6 +1047,9 @@ function handleSeriesDragEnd(): void {
       <div v-else class="theme-card-soft rounded-2xl border border-dashed px-4 py-5 text-sm leading-6 text-[var(--theme-text-muted)]">{{ t('noSeriesDesc') }}</div>
     </div>
 
+    <p v-if="unverifiedMarks" role="status" class="pt-2 text-xs text-[var(--theme-text-secondary)]">
+      {{ isZh ? '有旧版标记无法核对原片，原记录已保留。' : 'Some earlier marks could not be matched to the original images. The records were kept.' }}
+    </p>
     <div v-if="hasAllKeySliceDialogItems" class="series-list-favorites shrink-0 pt-2">
       <button
         type="button"
@@ -1130,7 +1151,7 @@ function handleSeriesDragEnd(): void {
                   <span class="truncate text-sm font-semibold text-[var(--theme-text-primary)]">{{ getCompatibilityIssueTitle(issue) }}</span>
                   <span class="compatibility-dialog__severity">{{ getCompatibilitySeverityLabel(issue) }}</span>
                 </span>
-                <span v-if="issue.detail" class="mt-1 block text-xs leading-5 text-[var(--theme-text-secondary)]">{{ issue.detail }}</span>
+                <span v-if="issue.detail" class="mt-1 block text-xs leading-5 text-[var(--theme-text-secondary)]">{{ compressionWarning(issue.code, isZh)?.detail || issue.detail }}</span>
                 <span class="mt-1 block truncate font-mono text-[10px] text-[var(--theme-text-muted)]">{{ getCompatibilityIssueMeta(issue) }}</span>
               </span>
             </div>
@@ -1225,7 +1246,7 @@ function handleSeriesDragEnd(): void {
         <div class="max-h-[480px] overflow-auto p-3">
           <div
             v-for="item in allKeySliceDialogItems"
-            :key="`${item.seriesId}-${item.sliceIndex}`"
+            :key="item.key"
             class="key-slice-dialog__item theme-card-soft grid w-full grid-cols-[34px_minmax(0,1fr)_auto] items-center gap-3 rounded-2xl border p-3 text-left transition duration-150"
           >
             <span class="key-slice-dialog__icon">
@@ -1234,15 +1255,15 @@ function handleSeriesDragEnd(): void {
             <span class="min-w-0">
               <span class="block truncate text-sm font-semibold text-[var(--theme-text-primary)]">{{ item.seriesTitle }}</span>
               <input
-                v-if="isEditingAllKeySliceLabel(item.seriesId, item.sliceIndex)"
+                v-if="editingAllKeySliceKey === item.key"
                 v-model="editingAllKeySliceLabel"
                 class="key-slice-dialog__label-input"
                 :placeholder="allKeySliceDialogCopy.labelPlaceholder"
                 maxlength="40"
                 @click.stop
-                @keydown.enter.prevent="saveAllKeySliceLabelEdit(item.seriesId, item.sliceIndex)"
+                @keydown.enter.prevent="saveAllKeySliceLabelEdit(item)"
                 @keydown.esc.prevent="cancelAllKeySliceLabelEdit"
-                @blur="saveAllKeySliceLabelEdit(item.seriesId, item.sliceIndex)"
+                @blur="saveAllKeySliceLabelEdit(item)"
               />
               <span v-else class="mt-0.5 block truncate text-[11px] text-[var(--theme-text-secondary)]">
                 {{ item.label }} / {{ item.seriesDescription }} / {{ item.seriesMeta }}
@@ -1250,12 +1271,12 @@ function handleSeriesDragEnd(): void {
             </span>
             <span class="key-slice-dialog__item-actions">
               <button
-                v-if="isEditingAllKeySliceLabel(item.seriesId, item.sliceIndex)"
+                v-if="editingAllKeySliceKey === item.key"
                 type="button"
                 class="key-slice-dialog__edit-action"
                 :title="allKeySliceDialogCopy.save"
                 @mousedown.prevent
-                @click.stop="saveAllKeySliceLabelEdit(item.seriesId, item.sliceIndex)"
+                @click.stop="saveAllKeySliceLabelEdit(item)"
               >
                 <AppIcon name="check" :size="14" />
               </button>
@@ -1271,7 +1292,7 @@ function handleSeriesDragEnd(): void {
               <button
                 type="button"
                 class="key-slice-dialog__action"
-                @click="openAllKeySlice(item.seriesId, item.sliceIndex)"
+                @click="openAllKeySlice(item)"
               >
                 <span>{{ allKeySliceDialogCopy.open }}</span>
                 <AppIcon name="chevron-right" :size="14" />
@@ -1307,13 +1328,12 @@ function handleSeriesDragEnd(): void {
               @click="chooseFusionCandidate(candidate)"
             >
               <span class="series-compare-dialog__thumb">
-                <img v-if="getSeriesThumbnailSrc(candidate)" :src="getSeriesThumbnailSrc(candidate)" :alt="candidate.seriesDescription || t('unnamedSeries')" loading="lazy" decoding="async" draggable="false" />
+                <img v-if="getSeriesThumbnailSrc(candidate)" :src="getSeriesThumbnailSrc(candidate)" :alt="pickerTitle(candidate)" loading="lazy" decoding="async" draggable="false" />
                 <span v-else>{{ getSeriesFallbackLabel(candidate) }}</span>
               </span>
               <span class="min-w-0">
-                <span class="block truncate text-sm font-semibold text-[var(--theme-text-primary)]">{{ candidate.seriesDescription || t('unnamedSeries') }}</span>
+                <span class="block truncate text-sm font-semibold text-[var(--theme-text-primary)]" :title="pickerTitle(candidate)">{{ pickerTitle(candidate) }}</span>
                 <span class="mt-1 block truncate text-xs text-[var(--theme-text-secondary)]">{{ getSeriesMetaLabel(candidate) }}</span>
-                <span class="mt-1 block truncate font-mono text-[11px] text-[var(--theme-text-muted)]" :title="candidate.seriesId">{{ candidate.seriesId }}</span>
               </span>
               <span class="series-compare-dialog__target-action">{{ isZh ? '打开' : 'Open' }}</span>
             </button>
@@ -1353,9 +1373,8 @@ function handleSeriesDragEnd(): void {
                 <span v-else>{{ compareSourcePreview.fallbackLabel }}</span>
               </span>
               <div class="min-w-0">
-                <div class="truncate text-base font-semibold text-[var(--theme-text-primary)]">{{ compareSourcePreview.title }}</div>
+                <div class="truncate text-base font-semibold text-[var(--theme-text-primary)]" :title="compareSourcePreview.title">{{ compareSourcePreview.title }}</div>
                 <div class="mt-1.5 text-xs leading-5 text-[var(--theme-text-secondary)]">{{ compareSourcePreview.meta }}</div>
-                <div class="mt-1.5 truncate font-mono text-[11px] text-[var(--theme-text-muted)]" :title="compareSourcePreview.id">{{ compareSourcePreview.id }}</div>
               </div>
             </div>
           </section>
@@ -1386,16 +1405,15 @@ function handleSeriesDragEnd(): void {
                 @click="confirmCompareSeries(candidate)"
               >
                 <span class="series-compare-dialog__thumb">
-                  <img v-if="getSeriesThumbnailSrc(candidate)" :src="getSeriesThumbnailSrc(candidate)" :alt="candidate.seriesDescription || t('unnamedSeries')" loading="lazy" decoding="async" draggable="false" />
+                  <img v-if="getSeriesThumbnailSrc(candidate)" :src="getSeriesThumbnailSrc(candidate)" :alt="pickerTitle(candidate)" loading="lazy" decoding="async" draggable="false" />
                   <span v-else>{{ getSeriesFallbackLabel(candidate) }}</span>
                 </span>
                 <span class="min-w-0">
                   <span class="flex min-w-0 items-center gap-2">
-                    <span class="truncate text-sm font-semibold text-[var(--theme-text-primary)]">{{ candidate.seriesDescription || t('unnamedSeries') }}</span>
+                    <span class="truncate text-sm font-semibold text-[var(--theme-text-primary)]" :title="pickerTitle(candidate)">{{ pickerTitle(candidate) }}</span>
                     <span class="shrink-0 text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--theme-text-secondary)]">{{ candidate.modality || 'N/A' }}</span>
                   </span>
                   <span class="mt-1 block truncate text-[11px] text-[var(--theme-text-secondary)]">{{ getSeriesValueMetaLabel(candidate) }}</span>
-                  <span class="mt-1 block truncate font-mono text-[10px] text-[var(--theme-text-muted)]">{{ candidate.seriesId }}</span>
                 </span>
                 <span class="series-compare-dialog__target-action">
                   <span>B</span>

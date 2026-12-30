@@ -122,14 +122,16 @@ export async function waitForDicomJob<TJob extends BackgroundJob>(
     await waitForDelay(intervalMs)
     try {
       job = await fetchJob(initialJob.jobId, { timeout: statusTimeoutMs })
-      failedStatusPollCount = 0
-      options.onProgress?.(job)
     } catch (error) {
       failedStatusPollCount += 1
       if (failedStatusPollCount >= maxStatusErrors) {
         throw error
       }
+      continue
     }
+    failedStatusPollCount = 0
+    // A consumer may reject a receipt. Only transport failures are retryable.
+    options.onProgress?.(job)
   }
 
   throw new Error(options.timeoutMessage)

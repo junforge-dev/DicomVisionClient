@@ -1,4 +1,6 @@
+import { confirmWebUpload } from './web-upload'
 import { fixturePath } from './support/fixturePath'
+import { disconnectViewer } from './support/disconnectViewer'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
 test.skip(process.env.VITE_CLIENT_SLICE_RENDERING === '1',
@@ -58,13 +60,21 @@ async function openPhantomDicomMpr(page: Page, isMobile: boolean): Promise<void>
   if (isMobile) await page.getByTestId('mobile-load-local').click()
   else await page.getByRole('button', { name: /上传文件夹/ }).click()
   await (await chooser).setFiles(fixturePath('e2e-mpr-series'))
+  await confirmWebUpload(page, isMobile)
+  if (isMobile) {
+    // A single-series import closes the picker when it opens the Stack.
+    // Reopen it from the painted Stack, after that transition has completed.
+    await expect(page.locator('img.viewer-image:not([aria-hidden="true"])').first()).toBeVisible()
+    if (!await page.getByTestId('mobile-open-mpr').isVisible()) {
+      await page.getByTestId('mobile-title-series-button').click()
+    }
+  }
   const seriesTitle = isMobile
     ? page.locator('.mobile-shell__series-title', { hasText: 'MPR geometry truth' })
     : page.getByText('MPR geometry truth', { exact: true })
   await expect(seriesTitle).toBeVisible()
 
   if (isMobile) {
-    if (!await page.getByTestId('mobile-open-mpr').isVisible()) await page.getByTestId('mobile-title-series-button').click()
     await expect(page.getByTestId('mobile-open-mpr')).toBeVisible()
     await page.getByTestId('mobile-open-mpr').click()
     await expect(page.getByTestId('mobile-mpr-viewport')).toBeVisible({ timeout: 30_000 })
@@ -233,7 +243,7 @@ async function dragOnStage(
   stage: Locator,
   deltaX: number,
   deltaY: number
-): Promise<{ width: number; height: number }> {
+): Promise<void> {
   const bounds = await stage.boundingBox()
   expect(bounds).not.toBeNull()
   if (!bounds) {
@@ -246,7 +256,19 @@ async function dragOnStage(
   await page.mouse.down()
   await page.mouse.move(startX + deltaX, startY + deltaY, { steps: 10 })
   await page.mouse.up()
-  return { width: bounds.width, height: bounds.height }
+}
+
+// The desktop viewport includes a border. Only the visible bitmap contains
+// the 512 × 329 phantom, with object-fit: contain applied to the encoded frame.
+async function phantomZoom(image: Locator): Promise<number> {
+  const [width, height] = await image.evaluate((el: HTMLImageElement) => {
+    const box = el.getBoundingClientRect()
+    const scale = Math.min(box.width / el.naturalWidth, box.height / el.naturalHeight)
+    return [el.naturalWidth * scale, el.naturalHeight * scale]
+  })
+  expect(width).toBeGreaterThan(0)
+  expect(height).toBeGreaterThan(0)
+  return Math.min(width / SAMPLE_COLUMNS, height / SAMPLE_ROWS)
 }
 
 async function clearMeasurements(page: Page, isMobile: boolean): Promise<void> {
@@ -520,7 +542,7 @@ test('rebinds the open DICOM view after a network disconnect and continues rende
   const fingerprintBeforeDisconnect = await imageFingerprint(image)
 
   try {
-    await context.setOffline(true)
+    await disconnectViewer(page)
     await expectConnectionState(page, isMobile, 'offline')
 
     await context.setOffline(false)
@@ -535,7 +557,7 @@ test('rebinds the open DICOM view after a network disconnect and continues rende
 
 test('line measurement reports DICOM physical millimetres on web and mobile', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  await loadDicomPhantom(page, isMobile)
+  const image = await loadDicomPhantom(page, isMobile)
   await selectMeasurementTool(page, isMobile, 'line')
 
   const stage = getStackStage(page, isMobile)
@@ -543,12 +565,11 @@ test('line measurement reports DICOM physical millimetres on web and mobile', as
   expect(bounds).not.toBeNull()
   if (!bounds) return
   const dragDistanceCssPixels = Math.min(100, Math.floor(bounds.width * 0.35))
-  const stageSize = await dragOnStage(page, stage, dragDistanceCssPixels, 0)
+  await dragOnStage(page, stage, dragDistanceCssPixels, 0)
 
-  // The backend contains the 512x329 source image inside the CSS canvas.
   // Canvas deltas are converted back to source columns and multiplied by
   // DICOM PixelSpacing[1], yielding the physical length in millimetres.
-  const containZoom = Math.min(stageSize.width / SAMPLE_COLUMNS, stageSize.height / SAMPLE_ROWS)
+  const containZoom = await phantomZoom(image)
   const expectedLengthMm = (dragDistanceCssPixels / containZoom) * SAMPLE_PIXEL_SPACING_MM
   await expect(page.getByText(`${expectedLengthMm.toFixed(1)} mm`, { exact: true })).toBeVisible({ timeout: 15_000 })
 })
@@ -563,8 +584,8 @@ test('physical measurement remains attached and numerically stable after a 2D ro
   expect(bounds).not.toBeNull()
   if (!bounds) return
   const dragDistanceCssPixels = Math.min(100, Math.floor(bounds.width * 0.35))
-  const stageSize = await dragOnStage(page, stage, dragDistanceCssPixels, 0)
-  const containZoom = Math.min(stageSize.width / SAMPLE_COLUMNS, stageSize.height / SAMPLE_ROWS)
+  await dragOnStage(page, stage, dragDistanceCssPixels, 0)
+  const containZoom = await phantomZoom(image)
   const expectedLengthMm = (dragDistanceCssPixels / containZoom) * SAMPLE_PIXEL_SPACING_MM
   const measurementLabel = page.getByText(`${expectedLengthMm.toFixed(1)} mm`, { exact: true })
   await expect(measurementLabel).toBeVisible({ timeout: 15_000 })
@@ -583,7 +604,7 @@ test('physical measurement remains attached and numerically stable after a 2D ro
 
 test('rectangle ROI reports physical size and area, then clear removes it', async ({ page }, testInfo) => {
   const isMobile = testInfo.project.name === 'mobile-chrome'
-  await loadDicomPhantom(page, isMobile)
+  const image = await loadDicomPhantom(page, isMobile)
   await selectMeasurementTool(page, isMobile, 'rect')
 
   const stage = getStackStage(page, isMobile)
@@ -592,8 +613,8 @@ test('rectangle ROI reports physical size and area, then clear removes it', asyn
   if (!bounds) return
   const dragWidth = Math.min(90, Math.floor(bounds.width * 0.3))
   const dragHeight = Math.min(60, Math.floor(bounds.height * 0.25))
-  const stageSize = await dragOnStage(page, stage, dragWidth, dragHeight)
-  const containZoom = Math.min(stageSize.width / SAMPLE_COLUMNS, stageSize.height / SAMPLE_ROWS)
+  await dragOnStage(page, stage, dragWidth, dragHeight)
+  const containZoom = await phantomZoom(image)
   const expectedWidthMm = dragWidth / containZoom * SAMPLE_PIXEL_SPACING_MM
   const expectedHeightMm = dragHeight / containZoom * SAMPLE_PIXEL_SPACING_MM
   const expectedAreaMm2 = expectedWidthMm * expectedHeightMm

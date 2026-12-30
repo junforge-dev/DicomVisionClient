@@ -26,17 +26,20 @@ type ImageSlotId = 0 | 1
 
 interface ImageSlot {
   id: ImageSlotId
+  loaded: boolean
   source: string
 }
 
 const slots = reactive<[ImageSlot, ImageSlot]>([
-  { id: 0, source: '' },
-  { id: 1, source: '' }
+  { id: 0, source: '', loaded: false },
+  { id: 1, source: '', loaded: false }
 ])
 const slotElements = new Map<ImageSlotId, HTMLImageElement>()
 const activeSlotId = ref<ImageSlotId>(0)
 const decodingSlotId = ref<ImageSlotId | null>(null)
 const retiringSlotId = ref<ImageSlotId | null>(null)
+const offlineSlotId = ref<ImageSlotId | null>(null)
+let retriedOffline = false
 const desiredSource = ref(props.source)
 let retireFrame: number | null = null
 
@@ -53,6 +56,7 @@ function setSlotSource(slotId: ImageSlotId, source: string): void {
   }
   retainRenderedImageObjectUrl(source)
   const previousSource = slot.source
+  slot.loaded = false
   slot.source = source
   releaseRenderedImageObjectUrl(previousSource)
 }
@@ -74,11 +78,29 @@ function publishActiveElement(): void {
 }
 
 function clearAllSlots(): void {
+  cancelOfflineRetry()
   cancelRetirement()
   decodingSlotId.value = null
   retiringSlotId.value = null
   setSlotSource(0, '')
   setSlotSource(1, '')
+}
+
+function cancelOfflineRetry(): void {
+  const id = offlineSlotId.value
+  if (id === null) return
+  window.removeEventListener('online', retryWhenOnline)
+  offlineSlotId.value = null
+  decodingSlotId.value = null
+  setSlotSource(id, '')
+}
+
+function retryWhenOnline(): void {
+  const id = offlineSlotId.value
+  if (id === null || navigator.onLine === false || slots[id].source !== props.source) return
+  window.removeEventListener('online', retryWhenOnline)
+  retriedOffline = true
+  offlineSlotId.value = null
 }
 
 function beginDecoding(source: string): void {
@@ -115,8 +137,19 @@ function retirePreviousSlot(slotId: ImageSlotId): void {
     retireFrame = window.requestAnimationFrame(() => {
       retireFrame = null
       if (retiringSlotId.value === slotId && activeSlotId.value !== slotId) {
-        retiringSlotId.value = null
+        const returning = slots[slotId].source === desiredSource.value
         setSlotSource(slotId, '')
+        if (returning) {
+          // In A → B → A Vue can batch removal and reinsertion of the same
+          // URL. The old element would never emit another load event.
+          void nextTick(() => {
+            if (retiringSlotId.value !== slotId) return
+            retiringSlotId.value = null
+            advanceToDesiredSource()
+          })
+          return
+        }
+        retiringSlotId.value = null
       }
       advanceToDesiredSource()
     })
@@ -126,10 +159,13 @@ function retirePreviousSlot(slotId: ImageSlotId): void {
 function handleImageLoad(slotId: ImageSlotId, event: Event): void {
   const image = event.currentTarget as HTMLImageElement | null
   const loadedSource = image?.getAttribute('src') ?? ''
-  if (!image || !loadedSource || loadedSource !== slots[slotId].source) {
+  if (!image || image !== slotElements.get(slotId) || !loadedSource || loadedSource !== slots[slotId].source) {
     return
   }
 
+  // Even a newly mounted active slot may already be decoded before its
+  // load callback commits the matching overlay and frame identity.
+  slots[slotId].loaded = true
   if (slotId === decodingSlotId.value) {
     const previousActiveSlotId = activeSlotId.value
     activeSlotId.value = slotId
@@ -148,7 +184,22 @@ function handleImageLoad(slotId: ImageSlotId, event: Event): void {
 function handleImageError(slotId: ImageSlotId, event: Event): void {
   const image = event.currentTarget as HTMLImageElement | null
   const failedSource = image?.getAttribute('src') ?? ''
-  if (!failedSource || failedSource !== slots[slotId].source || slotId !== decodingSlotId.value) {
+  if (!failedSource || image !== slotElements.get(slotId) || failedSource !== slots[slotId].source) return
+  if (slotId === activeSlotId.value && !slots[slotId].loaded) {
+    emit('error', failedSource)
+    if (desiredSource.value === failedSource) {
+      desiredSource.value = ''
+      setSlotSource(slotId, '')
+    }
+    return
+  }
+  if (slotId !== decodingSlotId.value) return
+  if (!retriedOffline && navigator.onLine === false && failedSource.startsWith('blob:') &&
+      failedSource === desiredSource.value && failedSource === props.source) {
+    // WebKit can receive the rebound frame before blob decoding is available.
+    // Keep this slot's URL and metadata pending. Only a new load may present it.
+    offlineSlotId.value = slotId
+    window.addEventListener('online', retryWhenOnline)
     return
   }
   decodingSlotId.value = null
@@ -180,6 +231,8 @@ onBeforeUnmount(() => {
 watch(
   () => props.source,
   (nextSource) => {
+    cancelOfflineRetry()
+    retriedOffline = false
     desiredSource.value = nextSource
     if (!nextSource) {
       clearAllSlots()
@@ -198,10 +251,11 @@ watch(
 <template>
   <template v-for="slot in orderedSlots" :key="slot.id">
     <img
-      v-if="slot.source"
+      v-if="slot.source && slot.id !== offlineSlotId"
       :ref="(element) => setSlotElement(slot.id, element)"
       :alt="slot.id === activeSlotId ? alt : ''"
-      :aria-hidden="slot.id === activeSlotId ? undefined : 'true'"
+      :hidden="!slot.loaded"
+      :aria-hidden="slot.loaded && slot.id === activeSlotId ? undefined : 'true'"
       :class="[
         slot.id === activeSlotId || slot.id === retiringSlotId ? displayClass : '',
         'viewer-image-buffer pointer-events-none absolute inset-0 h-full w-full object-contain object-center',
@@ -217,3 +271,12 @@ watch(
     />
   </template>
 </template>
+
+<style scoped>
+/* Keep the pending slot measurable through load. The old decoded bitmap
+   remains concealed until the matching frame identity has been published. */
+.viewer-image-buffer[hidden] {
+  display: block;
+  visibility: hidden;
+}
+</style>

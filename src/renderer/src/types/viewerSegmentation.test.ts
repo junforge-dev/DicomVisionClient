@@ -82,6 +82,59 @@ function createPetRegion(percentMax = 40, sampleCount = 0): MprThresholdRegion {
 }
 
 describe('normalizeMprSegmentationConfig', () => {
+  it.each(['absolute', 'percentMax'] as const)('keeps PET %s stats and computed thresholds in the same confirmed unit', thresholdMode => {
+    const previous = { modality: 'PT', unit: 'SUVbw' }
+    const current = normalizeMprSegmentationConfig({
+      enabled: true, clientRevision: 4, intensityContext: previous,
+      thresholdRegions: [{ ...createPetRegion(40, 75), thresholdMode, thresholdValue: 3.63 }]
+    })
+    const incoming = structuredClone(current)
+    incoming.intensityContext = { modality: 'PT', unit: 'kBqml' }
+    incoming.thresholdRegions[0].thresholdValue = 16
+    const stats = incoming.thresholdRegions[0].stats!
+    stats.intensityContext = previous
+    const pending = mergeMprSegmentationPreviewConfig(current, incoming)
+    expect(pending.thresholdRegions[0]).toMatchObject({ thresholdValue: 16, stats: null })
+    stats.intensityContext = incoming.intensityContext
+    stats.valueMean = 40
+    expect(mergeMprSegmentationPreviewConfig(current, incoming).thresholdRegions[0]).toMatchObject({
+      thresholdValue: 16, stats: { valueMean: 40 }
+    })
+    incoming.clientRevision = 3
+    expect(mergeMprSegmentationPreviewConfig(current, incoming)).toBe(current)
+  })
+  it('does not treat a fraction of the maximum as a percentile of the distribution', () => {
+    const current = normalizeMprSegmentationConfig({
+      thresholdRegions: [{ ...createRegion(), thresholdMode: 'percentile', thresholdPercentile: 40 }]
+    })
+    const incoming = normalizeMprSegmentationConfig({
+      thresholdRegions: [{ ...createRegion(1, 75), thresholdMode: 'percentMax', thresholdPercentMax: 40 }]
+    })
+    expect(mergeMprSegmentationPreviewConfig(current, incoming).thresholdRegions[0].stats).toBeNull()
+  })
+  it.each(['hu', 'absolute', 'percentile', 'percentMax'] as const)(
+    'rejects old stats across an arbitrarily small %s threshold step', thresholdMode => {
+      const target = (value: number, count = 0) => normalizeMprSegmentationConfig({
+        enabled: true, clientRevision: 5,
+        thresholdRegions: [{
+          ...createRegion(5, count), thresholdMode, thresholdValue: value, thresholdHu: value,
+          thresholdPercentile: value, thresholdPercentMax: value
+        }]
+      })
+      const pending = target(39.9999)
+      const previous = target(40, 82)
+      const kept = mergeMprSegmentationPreviewConfig(pending, previous)
+      expect(kept.thresholdRegions[0].stats).toBeNull()
+      expect(mergeMprSegmentationPreviewConfig(pending, target(39.9999, 133))
+        .thresholdRegions[0].stats?.sampleCount).toBe(133)
+    }
+  )
+  it.each([undefined, -100.25] as const)('keeps the fractional HU alias when editing an unbounded region (%s)', thresholdValue => {
+    const config = normalizeMprSegmentationConfig({
+      thresholdRegions: [{ ...createRegion(), thresholdHu: -100.25, thresholdValue }]
+    })
+    expect(config.thresholdRegions[0].thresholdHu).toBe(-100.25)
+  })
   it('accepts ready CT metrics when the backend canonicalizes hu to absolute', () => {
     const current = normalizeMprSegmentationConfig({ enabled: true, clientRevision: 3, thresholdRegions: [createRegion()] })
     const incoming = normalizeMprSegmentationConfig({ ...current, thresholdRegions: [{ ...createRegion(1, 2334), thresholdMode: 'absolute', thresholdValue: 300 }] })
@@ -805,5 +858,55 @@ describe('normalizeMprSegmentationConfig', () => {
         color: '#445566'
       }
     })
+  })
+})
+
+describe('CT interval authority and results', () => {
+  const intensityContext = { modality: 'CT', valueType: 'HU', unit: 'HU', quantitative: true }
+  function bounded(upper = 500, count = 0) {
+    const region = createRegion(4, count)
+    return normalizeMprSegmentationConfig({
+      enabled: true, supportsUpperThreshold: true, intensityContext,
+      thresholdRegions: [{ ...region, upperThreshold: upper,
+        stats: region.stats && { ...region.stats, effectiveUpperThreshold: upper } }]
+    })
+  }
+
+  it('keeps independent end points and matches both before accepting delayed metrics', () => {
+    const current = bounded()
+    expect(current.supportsUpperThreshold).toBe(true)
+    expect(current.thresholdRegions[0]?.upperThreshold).toBe(500)
+    expect(mergeMprSegmentationPreviewConfig(current, bounded(501, 99)).thresholdRegions[0]?.stats).toBeNull()
+    const confirmed = mergeMprSegmentationPreviewConfig(current, bounded(500, 27))
+    expect(confirmed.thresholdRegions[0]?.stats).toMatchObject({ effectiveUpperThreshold: 500, sampleCount: 27 })
+    const stale = bounded(499, 10)
+    stale.thresholdRegions[0]!.upperThreshold = 500
+    expect(normalizeMprSegmentationConfig(stale).thresholdRegions[0]?.stats).toBeNull()
+    const previous = bounded(500, 90)
+    delete previous.thresholdRegions[0]!.upperThreshold
+    expect(normalizeMprSegmentationConfig(previous).thresholdRegions[0]?.stats).toBeNull()
+  })
+
+  it('does not inherit a new server capability across an older response', () => {
+    const current = bounded()
+    const old = normalizeMprSegmentationConfig({ enabled: true }, current)
+    expect(old.supportsUpperThreshold).toBeUndefined()
+    expect(mergeMprSegmentationPreviewConfig(current, old).supportsUpperThreshold).toBeFalsy()
+    expect(mergeMprSegmentationPreviewConfig(old, current).supportsUpperThreshold).toBe(true)
+  })
+
+  it.each([NaN, Infinity, 299, 300, 3072, null, '500'])('does not turn invalid %s into an unbounded ROI', upper => {
+    expect(bounded(upper as number).thresholdRegions).toHaveLength(0)
+  })
+
+  it('preserves fractional inclusive limits and rejects reversed, conflicting or percentile bounds', () => {
+    const config = bounded(300.75)
+    const region = { ...config.thresholdRegions[0]!, thresholdValue: 300.5, thresholdHu: 300.5 }
+    const read = (patch: Partial<MprThresholdRegion>) =>
+      normalizeMprSegmentationConfig({ ...config, thresholdRegions: [{ ...region, ...patch }] }).thresholdRegions
+    expect(read({})[0]).toMatchObject({ thresholdValue: 300.5, thresholdHu: 300.5, upperThreshold: 300.75 })
+    expect(read({ thresholdMode: 'percentile' })).toHaveLength(0)
+    expect(read({ thresholdHu: 300.4 })).toHaveLength(0)
+    expect(read({ thresholdHu: -1025, thresholdValue: -1025 })).toHaveLength(0)
   })
 })

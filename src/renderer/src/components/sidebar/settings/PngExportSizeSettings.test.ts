@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import MobileSettingsOverlay from '../../../apps/mobile/MobileSettingsOverlay.vue'
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
@@ -155,4 +155,63 @@ it('resets PNG sizing with desktop section reset, but not when clearing the sele
     await byText('Reset').trigger('click')
     expect(prefs.exportPreference.value).toMatchObject({ pngSizePreset: 'current', pngCustomLongEdge: 2048, includePngDirections: true, includePngScale: true, revealPngAfterSave: false })
   } finally { wrapper.unmount() }
+})
+
+it.each(['zh-CN', 'en-US'] as const)('exposes independent PNG and DICOM content in desktop settings (%s)', async locale => {
+  prefs.setLocale(locale)
+  const wrapper = mount(SidebarSettingsDialog, {
+    props: { isOpen: true, initialSection: 'dicomExport' }, global: { stubs }
+  })
+  try {
+    const labels = locale === 'zh-CN'
+      ? ['导出测量', '导出标注', '导出四角信息']
+      : ['Export measurements', 'Export annotations', 'Export corner info']
+    const formats = [
+      ['PNG', ['includePngMeasurements', 'includePngAnnotations', 'includePngCornerInfo']],
+      ['DICOM', ['includeDicomMeasurements', 'includeDicomAnnotations']]
+    ] as const
+    for (const [format, keys] of formats) {
+      const group = wrapper.get(`[role=group][aria-label="${format}"]`)
+      const fields = group.findAll<HTMLInputElement>('input[type=checkbox]')
+      expect(fields).toHaveLength(keys.length)
+      for (const [index, key] of keys.entries()) {
+        const field = fields[index]!
+        expect(field.element.labels?.[0]?.textContent).toContain(labels[index])
+        const before = { ...prefs.exportPreference.value }
+        expect(field.element.checked).toBe(before[key])
+        await field.setValue(!before[key])
+        expect(prefs.exportPreference.value).toEqual({ ...before, [key]: !before[key] })
+      }
+    }
+  } finally { wrapper.unmount() }
+})
+
+it.each(['web', 'desktop'] as const)('distinguishes the default destination from the selected custom directory (%s)', async platform => {
+  const previousPlatform = viewerRuntime.platform
+  viewerRuntime.platform = platform
+  prefs.setLocale('zh-CN')
+  prefs.setExportPreference({ ...prefs.exportPreference.value, locationMode: 'custom',
+    desktopDirectory: '/chosen', webDirectoryName: 'chosen' })
+  const wrapper = mount(SidebarSettingsDialog, {
+    props: { isOpen: true, initialSection: 'dicomExport' }, global: { stubs }
+  })
+  try {
+    await flushPromises()
+    const card = wrapper.findAll('button').find(item => item.text().includes('默认位置'))!
+    const custom = wrapper.findAll('button').find(item => item.text().startsWith('自定义位置'))!
+    const current = () => wrapper.get('[data-testid=settings-current-export-location]').text()
+    expect(card.text()).not.toContain('chosen')
+    expect(card.text()).toContain(platform === 'desktop' ? 'Downloads' : '浏览器默认下载位置')
+    expect(custom.text()).toContain('chosen')
+    expect(current()).toBe(platform === 'desktop' ? '/chosen' : 'chosen')
+    await card.trigger('click')
+    expect(current()).toBe(platform === 'desktop' ? 'Downloads' : '浏览器默认下载位置')
+    prefs.setLocale('en-US')
+    await flushPromises()
+    expect(current()).toBe(platform === 'desktop' ? 'Downloads' : 'Browser default downloads')
+    expect(custom.text()).toContain('chosen')
+  } finally {
+    wrapper.unmount()
+    viewerRuntime.platform = previousPlatform
+  }
 })

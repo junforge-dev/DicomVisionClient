@@ -1,3 +1,4 @@
+import type { SegmentationDelivery } from '../composables/workspace/segmentation/mprSegmentationDelivery'
 import type {
   MaskPlaneReference,
   MtfPlane,
@@ -140,6 +141,7 @@ export type DraftMeasurementMode = 'draft' | 'selected' | 'moving'
 
 export interface MeasurementDraftPayload {
   viewId: string
+  frameId?: string
   viewportKey: string
   toolType: MeasurementToolType
   labelLines: string[]
@@ -283,6 +285,34 @@ export interface FusionProjectionInfo {
 
 export type MprMipOperationConfig = (Partial<Omit<MprMipConfig, 'enabled'>> & { enabled: boolean })
 
+// Keep the algorithm coupled to the returned image. The tab's controls
+// already contain the requested thickness while the previous pixels remain.
+export interface MprProjectionFrame {
+  source: string
+  provisional?: boolean
+  algorithm: MprMipAlgorithm | 'slice'
+  thickness: number
+}
+
+const MPR_PROJECTION_NAMES = { maximum: 'MIP', minimum: 'MinIP', average: 'Avg', sum: 'Sum' }
+
+export function formatMprProjection(frame: MprProjectionFrame): string {
+  return frame.algorithm === 'slice' ? '' : `${MPR_PROJECTION_NAMES[frame.algorithm]} ${frame.thickness} mm`
+}
+
+export function mprProjectionFrame(
+  source: string, viewport: MprViewportKey, config?: MprMipOperationConfig | null, provisional = false
+): MprProjectionFrame | null {
+  if (!source || !config) return null
+  if (config.enabled === false) return { source, algorithm: 'slice', thickness: 0, provisional }
+  const thickness = config.viewports?.[viewport]?.thickness
+  const algorithm = config.algorithm
+  if (config.enabled !== true || typeof thickness !== 'number' || !Number.isInteger(thickness) ||
+      thickness < 0 || thickness > 100 || !algorithm ||
+      !['maximum', 'minimum', 'average', 'sum'].includes(algorithm)) return null
+  return { source, algorithm: thickness ? algorithm : 'slice', thickness, provisional }
+}
+
 export function createDefaultMprMipConfig(): MprMipConfig {
   return {
     enabled: false,
@@ -350,6 +380,7 @@ export interface MprThresholdRegionStats {
   sampleCount: number
   effectiveThresholdValue?: number | null
   effectiveThresholdHu: number | null
+  effectiveUpperThreshold?: number
   intensityContext?: MprIntensityContext
   uptakePeak?: number | null
   uptakePeakReason?: string | null
@@ -385,6 +416,7 @@ export interface MprThresholdRegion {
   label: string
   thresholdHu: number
   thresholdValue?: number | null
+  upperThreshold?: number
   thresholdMode: 'hu' | 'absolute' | 'percentile' | 'percentMax'
   thresholdPercentMax?: number | null
   thresholdPercentile: number
@@ -658,6 +690,8 @@ export function normalizeMprThresholdRegionStats(value?: Partial<MprThresholdReg
     volumeCm3: clampNumber(value.volumeCm3, 0, Number.MAX_SAFE_INTEGER, 0),
     sampleCount: Math.round(clampNumber(value.sampleCount, 0, Number.MAX_SAFE_INTEGER, 0)),
     effectiveThresholdHu: normalizeNullableMetric(value.effectiveThresholdHu ?? effectiveThresholdValue),
+    ...(typeof value.effectiveUpperThreshold === 'number' && Number.isFinite(value.effectiveUpperThreshold)
+      ? { effectiveUpperThreshold: value.effectiveUpperThreshold } : {}),
     ...(Object.prototype.hasOwnProperty.call(value, 'valueMean') ? { valueMean } : {}),
     ...(Object.prototype.hasOwnProperty.call(value, 'valueMin') ? { valueMin } : {}),
     ...(Object.prototype.hasOwnProperty.call(value, 'valueMax') ? { valueMax } : {}),
@@ -693,6 +727,21 @@ export function normalizeMprThresholdRegionBox(value?: Partial<MprThresholdRegio
   }
 }
 
+export function supportsHuInterval(config?: MprSegmentationConfig | null): boolean {
+  const context = config?.intensityContext
+  return config?.supportsUpperThreshold === true &&
+    context?.modality === 'CT' && context.unit === 'HU' && context.valueType === 'HU' && context.quantitative === true
+}
+
+export function validUpperHu(value: Partial<MprThresholdRegion>) {
+  const lower = value.thresholdValue ?? value.thresholdHu
+  const upper = value.upperThreshold
+  return (value.thresholdMode === 'hu' || value.thresholdMode === 'absolute') &&
+    typeof lower === 'number' && typeof upper === 'number' &&
+    (value.thresholdHu == null || value.thresholdHu === lower) &&
+    MPR_SEGMENTATION_HU_LIMITS.min <= lower && lower < upper && upper <= MPR_SEGMENTATION_HU_LIMITS.max
+}
+
 export function normalizeMprThresholdRegion(value?: Partial<MprThresholdRegion> | null): MprThresholdRegion | null {
   if (!value) {
     return null
@@ -706,26 +755,31 @@ export function normalizeMprThresholdRegion(value?: Partial<MprThresholdRegion> 
   const normalizedThresholdValue = Number.isFinite(thresholdValue)
     ? thresholdValue
     : DEFAULT_MPR_SEGMENTATION_THRESHOLD_HU
-  const legacyThresholdHu = Number(value.thresholdHu)
-  const normalizedLegacyThresholdHu = Math.round(
-    clampNumber(
-      legacyThresholdHu,
-      MPR_SEGMENTATION_HU_LIMITS.min,
-      MPR_SEGMENTATION_HU_LIMITS.max,
-      DEFAULT_MPR_SEGMENTATION_THRESHOLD_HU
-    )
-  )
+  if (value.upperThreshold !== undefined && !validUpperHu(value)) return null
+  const stats = normalizeMprThresholdRegionStats(value.stats)
+  const mode = normalizeMprThresholdMode(value.thresholdMode)
+  // For 'hu' the server prioritizes thresholdHu, while current viewers read
+  // thresholdValue. Both must express the same strict lower bound.
+  const thresholdHu = value.thresholdValue != null && (mode === 'hu' || mode === 'absolute')
+    ? normalizedThresholdValue
+    : clampNumber(
+        Number(value.thresholdHu),
+        MPR_SEGMENTATION_HU_LIMITS.min,
+        MPR_SEGMENTATION_HU_LIMITS.max,
+        DEFAULT_MPR_SEGMENTATION_THRESHOLD_HU
+      )
   return {
     id,
     enabled: value.enabled !== false,
     label: typeof value.label === 'string' ? value.label.trim() : '',
-    thresholdHu: normalizedLegacyThresholdHu,
-    thresholdMode: normalizeMprThresholdMode(value.thresholdMode),
+    thresholdHu,
+    thresholdMode: mode,
     thresholdPercentile: clampNumber(value.thresholdPercentile, 0, 100, 80),
     componentMode: value.componentMode === 'all' ? 'all' : 'hotspotConnected',
     color: normalizeHexColor(value.color, DEFAULT_MPR_SEGMENTATION_COLOR),
     box,
-    stats: normalizeMprThresholdRegionStats(value.stats),
+    ...(value.upperThreshold !== undefined ? { upperThreshold: value.upperThreshold } : {}),
+    stats: stats?.effectiveUpperThreshold === value.upperThreshold ? stats : null,
     ...(Object.prototype.hasOwnProperty.call(value, 'thresholdValue') || ['absolute', 'percentMax'].includes(String(value.thresholdMode))
       ? { thresholdValue: normalizedThresholdValue }
       : {}),
@@ -869,6 +923,9 @@ export function normalizeMprSegmentationConfig(
     selectedVoi,
     selectedVoiId,
     thresholdRegions: regions,
+    ...(value?.supportsDataVersionCheck === true ? { supportsDataVersionCheck: true } : {}),
+    ...(value && 'supportsUpperThreshold' in value && value.supportsUpperThreshold === true
+      ? { supportsUpperThreshold: true } : {}),
     voiSpheres,
     voiSphere: legacyVoiSphere,
     ...(Object.prototype.hasOwnProperty.call(value ?? {}, 'lowerValue')
@@ -919,7 +976,7 @@ function withMprThresholdRegionBox(region: MprThresholdRegion, box?: MprThreshol
 }
 
 function isSameMprThresholdRegionStatsTarget(left: MprThresholdRegion, right: MprThresholdRegion): boolean {
-  if (!isSameMprThresholdRegionBox(left, right)) {
+  if (!isSameMprThresholdRegionBox(left, right) || left.upperThreshold !== right.upperThreshold) {
     return false
   }
   if ((left.componentMode ?? 'hotspotConnected') !== (right.componentMode ?? 'hotspotConnected')) {
@@ -930,25 +987,13 @@ function isSameMprThresholdRegionStatsTarget(left: MprThresholdRegion, right: Mp
   if (leftMode !== rightMode) {
     return false
   }
+  // Even a small cutoff change can add or remove an entire intensity level.
+  // Geometry tolerances do not apply to the predicate that selects voxels.
   if (leftMode === 'relative') {
-    return nearlyEqualSegmentationNumber(
-      getMprThresholdRelativePercent(left),
-      getMprThresholdRelativePercent(right)
-    )
+    return left.thresholdMode === right.thresholdMode &&
+      getMprThresholdRelativePercent(left) === getMprThresholdRelativePercent(right)
   }
-  return nearlyEqualSegmentationNumber(
-    left.thresholdValue ?? left.thresholdHu,
-    right.thresholdValue ?? right.thresholdHu
-  )
-}
-
-function isSameMprThresholdRegionGeometry(left: MprThresholdRegion, right: MprThresholdRegion): boolean {
-  return isSameMprThresholdRegionBox(left, right) &&
-    nearlyEqualSegmentationNumber(left.thresholdValue ?? left.thresholdHu, right.thresholdValue ?? right.thresholdHu) &&
-    left.thresholdMode === right.thresholdMode &&
-    nearlyEqualSegmentationNumber(left.thresholdPercentMax ?? 40, right.thresholdPercentMax ?? 40) &&
-    nearlyEqualSegmentationNumber(left.thresholdPercentile, right.thresholdPercentile) &&
-    (left.componentMode ?? 'hotspotConnected') === (right.componentMode ?? 'hotspotConnected')
+  return (left.thresholdValue ?? left.thresholdHu) === (right.thresholdValue ?? right.thresholdHu)
 }
 
 function isSameMprVoiSphereGeometry(left: MprVoiSphere, right: MprVoiSphere): boolean {
@@ -967,34 +1012,53 @@ export function mergeMprSegmentationPreviewConfig(
   }
   const incomingRegionsById = new Map(incomingConfig.thresholdRegions.map((region) => [region.id, region]))
   const incomingVoiSpheresById = new Map(incomingConfig.voiSpheres.map((sphere) => [sphere.id, sphere]))
+  const previousUnit = currentConfig.intensityContext?.unit
+  const nextUnit = incomingConfig.intensityContext?.unit
+  const petConversion = Boolean(previousUnit && nextUnit && previousUnit !== nextUnit &&
+    [currentConfig, incomingConfig].every(config => ['PT', 'PET'].includes(config.intensityContext?.modality ?? '')))
+  // Keep the prior unit until every absolute value can be replaced together.
+  // Matching revision alone cannot identify a box still being dragged locally.
+  if (petConversion && currentConfig.thresholdRegions.some(region => {
+    const updated = incomingRegionsById.get(region.id)
+    if (!updated || updated.thresholdMode !== region.thresholdMode ||
+        (updated.componentMode ?? 'hotspotConnected') !== (region.componentMode ?? 'hotspotConnected')) return true
+    const target = withMprThresholdRegionBox(updated, options.displayBoxesByRegionId?.get(region.id))
+    return region.thresholdMode === 'absolute'
+      ? !Number.isFinite(updated.thresholdValue) || !isSameMprThresholdRegionBox(region, target)
+      : !isSameMprThresholdRegionStatsTarget(region, target)
+  })) return currentConfig
+  function confirmedStats<T extends { intensityContext?: MprIntensityContext }>(incoming?: T | null, previous?: T | null) {
+    const stats = incoming ?? (petConversion ? null : previous ?? null)
+    return stats?.intensityContext?.unit && nextUnit && stats.intensityContext.unit !== nextUnit ? null : stats
+  }
   const nextThresholdRegions = currentConfig.thresholdRegions.map((region) => {
     const incomingRegion = incomingRegionsById.get(region.id)
     const incomingComparisonRegion = incomingRegion
       ? withMprThresholdRegionBox(incomingRegion, options.displayBoxesByRegionId?.get(region.id))
       : null
-    const sameGeometry = incomingComparisonRegion ? isSameMprThresholdRegionGeometry(region, incomingComparisonRegion) : false
-    const sameStatsTarget = incomingComparisonRegion ? isSameMprThresholdRegionStatsTarget(region, incomingComparisonRegion) : false
-    if (!incomingRegion || (!sameGeometry && !sameStatsTarget)) {
+    const sameStatsTarget = incomingComparisonRegion ? petConversion || isSameMprThresholdRegionStatsTarget(region, incomingComparisonRegion) : false
+    if (!incomingRegion || !sameStatsTarget) {
       return region
     }
     return {
       ...region,
-      thresholdMode: sameStatsTarget ? incomingRegion.thresholdMode : region.thresholdMode,
-      thresholdValue: sameStatsTarget ? incomingRegion.thresholdValue ?? region.thresholdValue : region.thresholdValue,
-      thresholdPercentMax: sameStatsTarget ? incomingRegion.thresholdPercentMax ?? region.thresholdPercentMax : region.thresholdPercentMax,
-      thresholdPercentile: sameStatsTarget ? incomingRegion.thresholdPercentile : region.thresholdPercentile,
-      componentMode: sameStatsTarget ? incomingRegion.componentMode : region.componentMode,
-      stats: incomingRegion.stats ?? (sameStatsTarget ? region.stats ?? null : null)
+      thresholdHu: incomingRegion.thresholdValue ?? incomingRegion.thresholdHu,
+      thresholdMode: incomingRegion.thresholdMode,
+      thresholdValue: incomingRegion.thresholdValue ?? region.thresholdValue,
+      thresholdPercentMax: incomingRegion.thresholdPercentMax ?? region.thresholdPercentMax,
+      thresholdPercentile: incomingRegion.thresholdPercentile,
+      componentMode: incomingRegion.componentMode,
+      stats: confirmedStats(incomingRegion.stats, region.stats)
     }
   })
   const nextVoiSpheres = currentConfig.voiSpheres.map((sphere) => {
     const incomingSphere = incomingVoiSpheresById.get(sphere.id)
     if (!incomingSphere || !isSameMprVoiSphereGeometry(sphere, incomingSphere)) {
-      return sphere
+      return petConversion ? { ...sphere, stats: null } : sphere
     }
     return {
       ...sphere,
-      stats: incomingSphere.stats ?? sphere.stats ?? null
+      stats: confirmedStats(incomingSphere.stats, sphere.stats)
     }
   })
   const nextSelectedVoiId = currentConfig.selectedVoi && currentConfig.selectedVoiId && nextVoiSpheres.some((sphere) => sphere.id === currentConfig.selectedVoiId)
@@ -1007,6 +1071,10 @@ export function mergeMprSegmentationPreviewConfig(
   return {
     ...currentConfig,
     clientRevision: incomingConfig.clientRevision,
+    ...(incomingConfig.supportsDataVersionCheck || currentConfig.supportsDataVersionCheck
+      ? { supportsDataVersionCheck: incomingConfig.supportsDataVersionCheck === true } : {}),
+    ...(incomingConfig.supportsUpperThreshold || currentConfig.supportsUpperThreshold
+      ? { supportsUpperThreshold: incomingConfig.supportsUpperThreshold === true } : {}),
     selectedRegionId: nextSelectedRegionId,
     selectedVoi: nextSelectedVoiId !== null,
     selectedVoiId: nextSelectedVoiId,
@@ -1137,6 +1205,7 @@ export interface FourDPhaseCacheItem {
   viewportCrosshairs?: Partial<Record<MprViewportKey, MprCrosshairInfo | null>>
   viewportScaleBars?: Partial<Record<MprViewportKey, ScaleBarInfo | null>>
   viewportMeasurements?: Partial<Record<MprViewportKey, MeasurementOverlay[]>>
+  viewportAnnotations?: Partial<Record<MprViewportKey, AnnotationOverlay[]>>
   viewportCornerInfos?: Partial<Record<MprViewportKey, CornerInfo>>
   viewportOrientations?: Partial<Record<MprViewportKey, OrientationInfo>>
   viewportTransformStates?: Partial<Record<MprViewportKey, ViewTransformInfo>>
@@ -1191,6 +1260,7 @@ export interface FourDPlaybackPhaseEvent {
 export interface FourDPlaybackStateEvent {
   tabKey: string
   isPlaying: boolean
+  code?: 'phase-source-conflict' | null
   fps?: number | null
   phaseIndex?: number | null
 }
@@ -1380,6 +1450,8 @@ export interface VolumeClipState {
 }
 
 export interface VolumeRenderOptions {
+  /** Set only by the current volume response. Older servers do not identify eligible sources. */
+  supportsRemoveBed?: boolean
   removeBed: boolean
   clip?: VolumeClipState | null
 }
@@ -1403,7 +1475,7 @@ export function normalizeVolumeRenderOptions(
     remove_bed?: unknown
     clip?: Partial<VolumeClipState> | null
   }
-  const rawClip = rawValue.clip ?? fallback.clip ?? null
+  const rawClip = rawValue.clip === undefined ? fallback.clip : rawValue.clip
   const clipMode = normalizeVolumeClipMode(rawClip?.mode)
   const clipPoints = Array.isArray(rawClip?.points)
     ? rawClip.points
@@ -1415,6 +1487,7 @@ export function normalizeVolumeRenderOptions(
     : []
 
   return {
+    ...(typeof rawValue.supportsRemoveBed === 'boolean' ? { supportsRemoveBed: rawValue.supportsRemoveBed } : {}),
     removeBed: Boolean(rawValue.removeBed ?? rawValue.remove_bed ?? fallback.removeBed),
     clip: clipMode && clipPoints.length >= 3
       ? {
@@ -1430,6 +1503,8 @@ export interface ViewTransformInfo {
   horFlip: boolean
   verFlip: boolean
   zoom?: number | null
+  /** Absolute transform at fit. Omitted by older servers and camera views. */
+  fitZoom?: number | null
   offsetX?: number | null
   offsetY?: number | null
 }
@@ -1440,8 +1515,18 @@ export interface MontageTransformInfo {
   offsetY: number
 }
 
+export interface StackWindowSource {
+  viewId: string
+  dataVersion: string
+  domain: string
+  unit?: 'HU'
+}
+
 export interface WindowLevelInfo {
   sourceVoiLut?: boolean
+  /** Present only on the initial window of an identified stack domain. */
+  sourceKey?: string
+  windowSource?: StackWindowSource
   ww: number
   wl: number
 }
@@ -1451,6 +1536,15 @@ export interface ViewColorInfo {
 }
 
 export interface ViewImageResponse {
+  volumeClipToken?: string
+  supportsWindowCheck?: boolean
+  windowDomain?: string
+  windowUnit?: 'HU'
+  /** Local label is useful for rebasing, but cannot confirm calibration across series. */
+  windowLayerUnit?: string | null
+  sourceDataVersions?: Record<string, string>
+  supportsFrameCheck?: boolean
+  supportsSourceGeometryExport?: boolean
   frameId?: string | null
   dataVersion?: string | null
   exportFrameToken?: string | null
@@ -1490,6 +1584,7 @@ export interface ViewImageResponse {
   volumeConfig?: VolumeRenderConfig | null
   render3dMode?: Render3DMode | null
   surfaceConfig?: SurfaceRenderConfig | null
+  volumeValueUnit?: 'HU' | null
   volumeRenderOptions?: VolumeRenderOptions | null
   transform?: ViewTransformInfo | null
   color?: ViewColorInfo | null
@@ -1516,6 +1611,7 @@ export interface DicomTagItem {
 }
 
 export interface DicomTagsResponse {
+  dataVersion?: string
   seriesId: string
   index: number
   total: number
@@ -1527,6 +1623,7 @@ export interface DicomTagsResponse {
 
 export interface ViewerTabItem {
   sourceRevision?: string
+  montageDataVersion?: string
   viewportMaskBases?: Partial<Record<MprViewportKey, OrganMaskBase | null>>
   key: string
   seriesId: string
@@ -1561,6 +1658,7 @@ export interface ViewerTabItem {
   fusionSeriesDescriptions?: { ct?: string | null; pet?: string | null }
   fusionViewIds?: Partial<Record<FusionPaneKey, string>>
   fusionImages?: Partial<Record<FusionPaneKey, string>>
+  fusionImageRevisions?: Partial<Record<FusionPaneKey, number | null>>
   fusionLayerImages?: Partial<Record<FusionPaneKey, FusionLayerImages | null>>
   fusionComposites?: Partial<Record<FusionPaneKey, FusionCompositeInfo | null>>
   fusionSliceLabels?: Partial<Record<FusionPaneKey, string>>
@@ -1575,13 +1673,18 @@ export interface ViewerTabItem {
   fusionLoadingProgress?: Partial<Record<FusionPaneKey, ViewProgressInfo | null>>
   fusionInfo?: FusionInfo | null
   fusionPendingAlpha?: FusionPendingAlpha | null
+  pendingFusionPetUnit?: { unit: string; views: string[] } | null
   petInfo?: PetInfo | null
+  // null until a new PET image confirms the binding after connection loss.
+  // Older servers may omit the version on their initial frame.
+  petFrameVersion?: string | null
   petSeriesDisplayPending?: {
     petUnit?: string
     petWindowMin?: number
     petWindowMax?: number
     controlWindowMax?: number
   } | null
+  pendingMprPetUnit?: { unit: string; views: string[] } | null
   fusionManualRegistration?: boolean
   fusionFrameOfReferenceWarningDismissed?: boolean
   fusionRegistrationDragActive?: boolean
@@ -1633,7 +1736,11 @@ export interface ViewerTabItem {
   viewportInitialWindowInfos?: Partial<Record<MprViewportKey, WindowLevelInfo>>
   viewportCurrentWindowInfos?: Partial<Record<MprViewportKey, WindowLevelInfo>>
   mprMipConfig?: MprMipConfig | null
+  viewportProjections?: Partial<Record<MprViewportKey, MprProjectionFrame | null>>
   mprSegmentationConfig?: MprSegmentationConfig | null
+  mprSegmentationBeforeMove?: MprSegmentationConfig | null
+  mprSegmentationPreviewRevision?: number | null
+  mprSegmentationDelivery?: SegmentationDelivery | null
   viewportSegmentationOverlays?: Partial<Record<MprViewportKey, MprSegmentationOverlay | null>>
   mprSegmentationPanelState?: MprSegmentationPanelState | null
   mprCrosshairMode?: MprCrosshairMode
@@ -1641,10 +1748,17 @@ export interface ViewerTabItem {
   volumeRenderConfig?: VolumeRenderConfig | null
   render3dMode?: Render3DMode
   surfaceRenderConfig?: SurfaceRenderConfig | null
+  volumeValueUnit?: 'HU' | null
   volumeRenderOptions?: VolumeRenderOptions | null
   mtfState?: ViewerMtfState | null
   mtfPlane?: MtfPlane | null
   tagIndex?: number
+  tagSelectedIndex?: number
+  tagParentSeriesId?: string
+  tagPhaseIndex?: number
+  tagVersionRequired?: boolean
+  tagDataVersion?: string | null
+  tagSourceStatus?: 'verified' | 'unverified' | 'changed' | 'unsupported'
   tagTotal?: number
   tagItems?: DicomTagItem[]
   tagFilePath?: string | null
@@ -1721,7 +1835,9 @@ export interface ViewerOperationItem {
   label: string
 }
 
-export interface ViewerLayoutSlot {
+export interface ViewerLayoutSlot extends Pick<ViewerTabItem,
+  'volumePreset' | 'volumeRenderConfig' | 'render3dMode' | 'surfaceRenderConfig' | 'volumeRenderOptions' | 'volumeValueUnit'
+> {
   id: string
   row: number
   column: number

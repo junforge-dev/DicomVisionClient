@@ -16,7 +16,7 @@ await mkdir(dirname(targetDirectory), { recursive: true })
 if (process.env.VITE_CLIENT_SLICE_RENDERING === '1') {
   execFileSync(resolve(serverRoot, '.venv/bin/python'), [resolve(clientRoot, 'e2e/prepare-numeric-fixture.py'), targetDirectory], { cwd: serverRoot, stdio: 'inherit' })
 } else {
-  execFileSync(resolve(serverRoot, '.venv/bin/python'), [resolve(clientRoot, 'e2e/prepare-numeric-fixture.py'), targetDirectory, '--qa-only'], { cwd: serverRoot, stdio: 'inherit' })
+  execFileSync(resolve(serverRoot, '.venv/bin/python'), [resolve(clientRoot, 'e2e/prepare-numeric-fixture.py'), targetDirectory, '--remote'], { cwd: serverRoot, stdio: 'inherit' })
   execFileSync(resolve(serverRoot, '.venv/bin/python'), [resolve(serverRoot, 'scripts/create_demo.py'), targetDirectory], { cwd: serverRoot, stdio: 'inherit' })
   const mprTarget = resolve(fixtureRoot, 'e2e-mpr-series')
   await rm(mprTarget, { recursive: true, force: true })

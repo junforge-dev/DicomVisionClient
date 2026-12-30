@@ -83,6 +83,40 @@ describe('navigation and business snapshots', () => {
 })
 
 describe('patient-based fusion gestures', () => {
+  it('projects calibration marks through the displayed plane, including the coronal MIP', () => {
+    const h = header(4)
+    h.metadata.viewType = 'FusionOverlayAxial'
+    h.metadata.fusionInfo = { paneRole: 'fusion-overlay-ax', ctSeriesId: 'ct', petSeriesId: 'pet', revision: 0,
+      petPseudocolorPreset: 'hotiron', alpha: .5,
+      registration: { translateRowMm: 0, translateColMm: 0, rotationDegrees: 0, saved: false } }
+    acceptSlice(h, pixels())
+    resizeSliceViewport('v', 500, 400)
+    const first = slicePresentation(getSliceViewport('v')!).fusionProjection!
+    expect(first?.referenceWorld).toEqual([59.5,119,12])
+    const world = (x: number, y: number) => first.normalizedToWorldOrigin.map((v, i) =>
+      v + first.normalizedToWorldX[i] * x + first.normalizedToWorldY[i] * y)
+    const mip = structuredClone(h)
+    mip.viewId = 'mip'
+    mip.metadata.viewType = 'FusionPETCoronalMip'
+    mip.metadata.fusionInfo!.paneRole = 'fusion-pet-cor-mip'
+    mip.geometry.pixelToPatient = [[1,0,0,10],[0,0,1,119],[0,-2,0,112],[0,0,0,1]]
+    mip.geometry.patientToPixel = [[1,0,0,-10],[0,0,-.5,56],[0,1,0,-119],[0,0,0,1]]
+    acceptSlice(mip, pixels())
+    resizeSliceViewport('mip', 500, 400)
+    const project = (w: number[]) => {
+      const m = slicePresentation(getSliceViewport('mip')!).fusionProjection!
+      return [m.worldToNormalizedX, m.worldToNormalizedY].map(row =>
+        row[0]*w[0]+row[1]*w[1]+row[2]*w[2]+row[3])
+    }
+    expect(project(world(.5, .5))[1]).toBeCloseTo(50.5 / 100)
+    expect(project(world(.53, .65))[1]).toBeCloseTo(50.5 / 100)
+    expect(project(world(.53, .65))[0]).toBeCloseTo(.53)
+    applyLocalSliceOperation({ viewId:'mip', opType:'transform2d', hor_flip:true, rotationDegrees:37, zoom:1.6 })
+    const view = getSliceViewport('mip')!
+    const xy = patientToScreen([67,149,12], mip.geometry, displayMatrix(mip.geometry, view.display.transform, 500, 400))!
+    project([67,149,12]).forEach((p,i) => expect(p * [500,400][i]).toBeCloseTo(xy[i], 9))
+  })
+
   it('keeps CT patient landmarks fixed when registered PET expands the sampled canvas', () => {
     const h = header(); h.metadata.viewType = 'FusionOverlayAxial'
     h.metadata.fusionInfo = { paneRole: 'fusion-overlay-ax', ctSeriesId: 'ct', petSeriesId: 'pet', revision: 0,

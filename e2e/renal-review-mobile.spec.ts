@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { observeAiRequests } from './local-ai-settings'
@@ -21,6 +22,7 @@ test('opens a desktop KiTS23 renal review on mobile without enabling inference',
   await page.getByTestId('mobile-settings-close').tap()
   const [choose]=await Promise.all([page.waitForEvent('filechooser'),page.getByTestId('mobile-load-local').tap()])
   await choose.setFiles(dicom!)
+  await confirmWebUpload(page, true)
   await expect(page.locator('.mobile-shell__series-title',{hasText:'KiTS23 case 00002'})).toBeVisible({timeout:60000})
   if (!await page.getByTestId('mobile-open-mpr').isVisible()) await page.getByTestId('mobile-title-series-button').tap()
   await page.getByTestId('mobile-open-mpr').tap()

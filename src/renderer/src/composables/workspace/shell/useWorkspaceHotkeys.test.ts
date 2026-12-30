@@ -50,6 +50,36 @@ function dispatchKey(key: string): KeyboardEvent {
 }
 
 describe('useWorkspaceHotkeys', () => {
+  it('keeps an unconfirmed 4D phase inert for shortcuts while preserving cancel, sidebar and close', () => {
+    const { options, wrapper } = mountHotkeys({ activeViewportKey: ref('mpr-ax') })
+    const first = { 'mpr-ax': 'a', 'mpr-cor': 'b', 'mpr-sag': 'c' }
+    const next = { 'mpr-ax': 'd', 'mpr-cor': 'e', 'mpr-sag': 'f' }
+    try {
+      options.activeTab.value = { ...options.activeTab.value!, viewType: '4D', fourDPhaseIndex: 1,
+        fourDPhaseCount: 2, viewportViewIds: first, fourDPhaseViewIds: { '0': first, '1': next } }
+      const command = (key: string) => window.dispatchEvent(new KeyboardEvent('keydown', {
+        key, metaKey: true, bubbles: true, cancelable: true
+      }))
+      for (const key of ['F9','F10','PageDown','Home','End','ArrowLeft','Backspace','Delete','Enter']) dispatchKey(key)
+      command('c')
+      expect(options.exportCurrentView).not.toHaveBeenCalled()
+      expect(options.viewportWheel).not.toHaveBeenCalled()
+      expect(options.deleteSelectedMeasurement).not.toHaveBeenCalled()
+      expect(options.copySelectedAnnotation).not.toHaveBeenCalled()
+      expect(options.finishPointSequenceMeasurement).not.toHaveBeenCalled()
+      dispatchKey('Escape')
+      dispatchKey('Tab')
+      command('w')
+      expect(options.cancelMeasurementDraft).toHaveBeenCalledOnce()
+      expect(options.toggleSidebar).toHaveBeenCalledOnce()
+      expect(options.closeActiveTab).toHaveBeenCalledOnce()
+      options.activeTab.value.viewportViewIds = next
+      dispatchKey('PageDown')
+      dispatchKey('F10')
+      expect(options.viewportWheel).toHaveBeenCalledOnce()
+      expect(options.exportCurrentView).toHaveBeenCalledExactlyOnceWith('dicom')
+    } finally { wrapper.unmount() }
+  })
   it('routes history to the active brush, but not behind a modal or inside a text field', () => {
     const brush = {brushMaskId:ref<string|null>('m'), canUndo:ref(true), canRedo:ref(true), moveHistory:vi.fn(async()=>true)}
     const air = {canUndo:ref(true),canRedo:ref(true),undo:vi.fn(async()=>{}),redo:vi.fn(async()=>{})}

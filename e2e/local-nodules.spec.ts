@@ -1,3 +1,4 @@
+import { confirmWebUpload } from './web-upload'
 import { execFileSync } from 'node:child_process'
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -116,6 +117,7 @@ assert (ds.pixel_array != dcmread(p).pixel_array).sum()==1
         const upload=page.waitForEvent('filechooser')
         await page.getByRole('button',{name:/上传文件夹/}).click()
         await (await upload).setFiles(phase==='reject'?changed:original)
+        await confirmWebUpload(page)
         await expect(page.getByText('Nodule QA',{exact:true})).toBeVisible()
         await page.getByRole('button',{name:'MPR',exact:true}).first().click()
         const pane=(id:string)=>page.locator(`[data-viewport-key="${id}"]`)
@@ -227,6 +229,7 @@ test('navigates two real nodule candidates on confirmed patient planes',async ({
     const chooser=page.waitForEvent('filechooser')
     await page.getByRole('button',{name:/上传文件夹/}).click()
     await (await chooser).setFiles(directory)
+    await confirmWebUpload(page)
     await expect(page.getByText('Nodule QA',{exact:true})).toBeVisible()
     await page.getByRole('button',{name:'MPR',exact:true}).first().click()
     await page.getByTestId('workspace-nodules').click()
@@ -342,6 +345,7 @@ test('opens the exact real lesion batch result on the phantom', async ({page,isM
     if (isMobile) await page.getByTestId('mobile-load-local').tap()
     else await page.getByRole('button',{name:/上传文件夹/}).click()
     await (await chooser).setFiles(directory)
+    await confirmWebUpload(page, isMobile)
     if (isMobile) {
       await expect(page.locator('.mobile-shell__series-title',{hasText:'Nodule QA'})).toBeVisible()
       if (!await page.getByTestId('mobile-open-mpr').isVisible()) await page.getByTestId('mobile-title-series-button').tap()
@@ -447,6 +451,7 @@ test('restores nodule review after switching CT workspace tabs without new infer
     const chooser=page.waitForEvent('filechooser')
     await page.getByRole('button',{name:/上传文件夹/}).click()
     await (await chooser).setFiles(directory)
+    await confirmWebUpload(page)
     const openMpr=async (title:string) => {
       await page.locator('.series-list-panel').getByText(title,{exact:true}).click({button:'right'})
       await page.getByTestId('series-context-mpr').click()
@@ -538,6 +543,7 @@ test(`detects, locates and paints a synthetic CT candidate: ${firstAction} first
     const chooser=page.waitForEvent('filechooser')
     await page.getByRole('button',{name:/上传文件夹/}).click()
     await (await chooser).setFiles(directory)
+    await confirmWebUpload(page)
     await expect(page.getByText('Nodule QA',{exact:true})).toBeVisible()
     await page.getByRole('button',{name:'MPR',exact:true}).first().click()
     await expect(page.getByTestId('workspace-automatic')).toBeDisabled()
@@ -650,16 +656,21 @@ test(`detects, locates and paints a synthetic CT candidate: ${firstAction} first
         const ctx=c.getContext('2d')!
         ctx.drawImage(bitmap,0,0); bitmap.close()
         const rgba=ctx.getImageData(0,0,c.width,c.height).data
-        let bright=0, yellow=0
+        // The phantom has +50 HU at the target with WW 2000 and WL 0.
+        // Matching all three channels excludes crosshairs and allows for 8-bit quantization.
+        const expectedGrey = Math.round(255 * ((50 + 0.5) / (2000 - 1) + 0.5))
+        // The server's nodule mask is #ffd363, composited at 35% opacity.
+        const [red, green, blue] = [0xff, 0xd3, 0x63].map(v => Math.round(v * .35 + expectedGrey * .65))
+        let tissue=0, yellow=0
         for(let i=0;i<rgba.length;i+=4) {
           const [r,g,b]=[rgba[i],rgba[i+1],rgba[i+2]]
-          if(Math.min(r,g,b)>175) bright++
-          if(r>180 && r-g>4 && g-b>15) yellow++
+          if (Math.max(Math.abs(r - expectedGrey), Math.abs(g - expectedGrey), Math.abs(b - expectedGrey)) <= 2) tissue++
+          if (Math.max(Math.abs(r - red), Math.abs(g - green), Math.abs(b - blue)) <= 3) yellow++
         }
-        return {bright:bright/(rgba.length/4),yellow}
+        return {tissue:tissue/(rgba.length/4),yellow}
       },encoded)
     }
-    await expect.poll(async ()=>(await visiblePhantom()).bright).toBeGreaterThan(.15)
+    await expect.poll(async ()=>(await visiblePhantom()).tissue).toBeGreaterThan(.15)
     const baselineYellow=(await visiblePhantom()).yellow
     const painted=()=>active.getByTestId('organ-mask-overlay').evaluate((el,pt)=>{
       const c=el as HTMLCanvasElement, r=c.getBoundingClientRect()

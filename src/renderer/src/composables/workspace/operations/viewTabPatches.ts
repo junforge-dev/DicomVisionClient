@@ -160,6 +160,9 @@ export function applyTransformPatchToTabTargets(
     })
     return {
       ...tab,
+      ...(tab.viewType === 'MPR' && viewportKeys.has('volume')
+        ? { transformState: getNextTransform(tab.transformState ?? fallbackTransform, 'volume') }
+        : {}),
       viewportTransformStates: nextStates
     }
   }

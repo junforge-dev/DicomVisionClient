@@ -1,3 +1,4 @@
+import { registerPresentedExportPane } from '../../../rendering/presentedExportFrame'
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
@@ -5,6 +6,7 @@ import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
 import type { ViewerTabItem } from '../../../types/viewer'
 import type { StackTool } from './toolbarTypes'
 import ViewerToolbarDock from './ViewerToolbarDock.vue'
+import { createFusionReading, FUSION_READING } from '../../../composables/workspace/views/fusionReading'
 
 function ensureLocalStorage(): void {
   const store = new Map<string, string>()
@@ -38,8 +40,9 @@ const tools: StackTool[] = [
   }
 ]
 
-function mountDock(overrides: Partial<InstanceType<typeof ViewerToolbarDock>['$props']> = {}) {
+function mountDock(overrides: Partial<InstanceType<typeof ViewerToolbarDock>['$props']> = {}, readings?: ReturnType<typeof createFusionReading>) {
   return mount(ViewerToolbarDock, {
+    global: { provide: readings ? { [FUSION_READING]: readings } : {} },
     props: {
       activeTab,
       activeTools: tools,
@@ -420,12 +423,59 @@ describe('ViewerToolbarDock', () => {
     expect(wrapper.emitted('selectToolOption')?.[0]).toEqual([tools[1], '400|40', { keepMenuOpen: true }])
   })
 
+  it('separates the sync checkbox icon and label from its help button', async () => {
+    const option = { value: 'compare-sync:view', label: 'Zoom / Pan', icon: 'pan', checked: true, description: 'Sync zoom and pan' }
+    const tool: StackTool = {
+      key: 'compareSync', label: 'Sync', icon: 'sync', kind: 'action',
+      optionSelectionMode: 'multiple', options: [option]
+    }
+    const wrapper = mountDock({ activeTools: [tool], openMenuKey: tool.key })
+    const checkbox = wrapper.get('[role="checkbox"]')
+    const help = checkbox.get('.dock-info-popover__trigger')
+    try {
+      await help.get('svg path').trigger('click')
+      expect(help.attributes('aria-expanded')).toBe('true')
+      await help.trigger('keydown', { key: 'Enter' })
+      expect(help.attributes('aria-expanded')).toBe('false')
+      await help.trigger('keydown', { key: ' ' })
+      expect(help.attributes('aria-expanded')).toBe('true')
+      expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+
+      const icon = checkbox.get('[data-icon-name="pan"] path')
+      const label = checkbox.get('.viewer-toolbar-dock-panel-content__option-label')
+      const check = checkbox.get('[data-icon-name="check"] path')
+      for (const target of [icon, label, check, checkbox]) {
+        await target.trigger('click')
+      }
+      expect(wrapper.emitted('selectToolOption')).toEqual(
+        [icon, label, check, checkbox].map(() => [tool, option.value, { keepMenuOpen: true }])
+      )
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('keeps window values visible in the option row instead of an info popover', () => {
     const wrapper = mountDock({ openMenuKey: 'window' })
     const option = wrapper.get('.viewer-toolbar-dock-panel-content__option')
 
     expect(option.get('.viewer-toolbar-dock-panel-content__option-description').text()).toBe('WW 400 / WL 40')
     expect(option.find('.dock-info-popover__trigger').exists()).toBe(false)
+  })
+
+  it('leaves the existing presentation untouched when applying a prefilled custom window', async () => {
+    const wrapper = mountDock({ openMenuKey: 'window', stackToolSelections: { window: '1|0.26' } })
+    const form = wrapper.get('.viewer-toolbar-dock-panel-content__custom-window')
+    await form.trigger('submit')
+    expect.soft(wrapper.emitted('selectToolOption')).toBeUndefined()
+    await form.findAll('input')[1]!.setValue('0.25')
+    await form.trigger('submit')
+    await form.findAll('input')[1]!.setValue('0.26')
+    await form.trigger('submit')
+    expect(wrapper.emitted('selectToolOption')).toEqual([
+      [tools[1], '1|0.25', { keepMenuOpen: true }],
+      [tools[1], '1|0.26', { keepMenuOpen: true }]
+    ])
   })
 
   it('applies a temporary custom window value from the right dock window panel', async () => {
@@ -443,6 +493,23 @@ describe('ViewerToolbarDock', () => {
     expect(wrapper.emitted('selectToolOption')?.[0]).toEqual([tools[1], '1500|-600', { keepMenuOpen: true }])
   })
 
+  it('keeps a malformed dock value inactive and submits small positive widths with negative levels', async () => {
+    const wrapper = mountDock({ openMenuKey: 'window', stackToolSelections: { window: '77tail|5' } })
+    const [ww, wl] = wrapper.findAll<HTMLInputElement>('.viewer-toolbar-dock-panel-content__custom-window-field input')
+    const form = wrapper.get<HTMLFormElement>('.viewer-toolbar-dock-panel-content__custom-window')
+    await form.trigger('submit')
+    expect.soft(wrapper.emitted('selectToolOption')).toBeUndefined()
+    await ww.setValue('0.0000001')
+    await wl.setValue('')
+    await form.trigger('submit')
+    expect.soft(wrapper.emitted('selectToolOption')).toBeUndefined()
+    await wl.setValue('-2.5')
+    expect(form.element.checkValidity()).toBe(true)
+    await form.trigger('submit')
+    expect(wrapper.emitted('selectToolOption')).toEqual([[tools[1], '1e-7|-2.5', { keepMenuOpen: true }]])
+    wrapper.unmount()
+  })
+
   it('shows current window values and preserves an unfinished custom draft on unrelated updates', async () => {
     const wrapper = mountDock({ openMenuKey: 'window', stackToolSelections: { window: '300|40' } })
     const fields = wrapper.findAll<HTMLInputElement>('.viewer-toolbar-dock-panel-content__custom-window-field input')
@@ -452,6 +519,32 @@ describe('ViewerToolbarDock', () => {
     expect(fields[0].element.value).toBe('450')
     await wrapper.setProps({ stackToolSelections: { window: '0.4|0.2' } })
     expect(fields.map(field => field.element.value)).toEqual(['0.4', '0.2'])
+    expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('discards an unfinished draft after switching equal windows or replacing the source in one pane', async () => {
+    const initial = () => ({ ww: 300, wl: 40 })
+    const tab: ViewerTabItem = {
+      ...activeTab, viewType: 'CompareStack',
+      compareViewIds: { 'compare-a': 'a', 'compare-b': 'b' },
+      compareInitialWindowInfos: { 'compare-a': initial(), 'compare-b': initial() }
+    }
+    const wrapper = mountDock({
+      activeTab: tab, activeViewportKey: 'compare-a',
+      openMenuKey: 'window', stackToolSelections: { window: '300|40' }
+    })
+    const [width, level] = wrapper.findAll<HTMLInputElement>('.viewer-toolbar-dock-panel-content__custom-window-field input')
+    await width.setValue('450')
+    await wrapper.setProps({ activeViewportKey: 'compare-b' })
+    expect(width.element.value).toBe('300')
+    await level.setValue('75')
+    await wrapper.setProps({ activeTab: { ...tab, sliceLabel: '2 / 92' } })
+    expect(level.element.value).toBe('75')
+    await wrapper.setProps({ activeTab: {
+      ...tab, compareInitialWindowInfos: { ...tab.compareInitialWindowInfos!, 'compare-b': initial() }
+    } })
+    expect(level.element.value).toBe('40')
     expect(wrapper.emitted('selectToolOption')).toBeUndefined()
     wrapper.unmount()
   })
@@ -1043,6 +1136,275 @@ describe('ViewerToolbarDock', () => {
     ])
   })
 
+  function mountFusionIntensity(viewType: ViewerTabItem['viewType'] = 'PETCTFusion') {
+    const petInfo = { seriesId: 'pt', petUnit: 'SUVbw', petWindowMin: 0, petWindowMax: 8 }
+    const tab = {
+      ...activeTab, viewType, petInfo,
+      compareSeriesIds: { 'compare-a': 'pt', 'compare-b': 'pt' },
+      compareViewIds: { 'compare-a': 'a', 'compare-b': 'b' },
+      comparePetInfos: { 'compare-a': petInfo, 'compare-b': petInfo },
+      layoutSlots: ['a', 'b'].map((viewId, column) => ({
+        id: 'slot-' + viewId, viewId, seriesId: 'pt', viewType: 'PET', petInfo,
+        row: 0, column, rowSpan: 1, columnSpan: 1
+      }))
+    } as ViewerTabItem
+    const wrapper = mountDock({
+      activeTab: tab,
+      activeViewportKey: viewType === 'Layout' ? 'slot-a' : viewType === 'CompareStack' ? 'compare-a' : 'single',
+      activeTools: [{
+        key: 'petIntensity', label: 'PET Intensity', icon: 'window', kind: 'mode', inlineKind: 'petIntensity',
+        dockOptions: [{ value: 'fusionPetDisplay:reset', label: 'Reset', icon: 'reset' }]
+      }],
+      openMenuKey: 'petIntensity'
+    })
+    return { tab, wrapper }
+  }
+
+  it.each(['CompareStack', 'Layout'] as const)(
+    'cancels pending PET input when the %s view changes within the same series',
+    async viewType => {
+      vi.useFakeTimers()
+      const { tab, wrapper } = mountFusionIntensity(viewType)
+      try {
+        const input = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input')
+        await input.setValue('6.25')
+        await wrapper.setProps({ activeViewportKey: viewType === 'Layout' ? 'slot-b' : 'compare-b' })
+        await vi.advanceTimersByTimeAsync(380)
+        expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+        const slider = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-track input')
+        slider.element.value = '3'
+        await slider.trigger('input')
+        await wrapper.setProps({ activeTab: {
+          ...tab,
+          compareViewIds: { 'compare-a': 'a', 'compare-b': 'new' },
+          layoutSlots: tab.layoutSlots!.map(slot => ({ ...slot, viewId: 'new' }))
+        } })
+        await vi.advanceTimersByTimeAsync(380)
+        expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+        await wrapper.setProps({ activeViewportKey: 'missing' })
+        expect(wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input').element.disabled).toBe(true)
+      } finally {
+        wrapper.unmount()
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it.each(['3D', 'PETCTFusion', 'PET', 'MPR', 'Montage', 'CompareStack', 'Layout'] as const)(
+    'restores an invalid %s upper limit on Enter or blur without sending it',
+    async (viewType) => {
+      vi.useFakeTimers()
+      const { wrapper } = mountFusionIntensity(viewType)
+      try {
+        const input = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input')
+        const slider = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-track input')
+        for (const value of ['0', '-2', '', '0.0000005', '31']) {
+          await input.trigger('focus')
+          await input.setValue(value)
+          if (value === '0') {
+            await vi.advanceTimersByTimeAsync(380)
+            expect(input.element.value).toBe('0')
+            await input.trigger('keydown', { key: 'Enter' })
+            expect(input.element.value).toBe('8')
+          }
+          await input.trigger('blur')
+          await vi.advanceTimersByTimeAsync(380)
+          expect(input.element.value).toBe('8')
+          expect(slider.element.value).toBe('8')
+          expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+        }
+      } finally {
+        wrapper.unmount()
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it('restores the latest confirmed limit if the PET frame changed while editing', async () => {
+    const { wrapper, tab } = mountFusionIntensity('3D')
+    try {
+      const input = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input')
+      await input.trigger('focus')
+      await input.setValue('0')
+      await wrapper.setProps({ activeTab: { ...tab, petInfo: { ...tab.petInfo!, petWindowMax: 0.00042 } } })
+      expect(input.element.value).toBe('0')
+      await input.trigger('blur')
+      expect(Number(input.element.value)).toBe(0.00042)
+      expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([0.000284, 0.000001])('keeps a typed PET limit of %d below the normal slider step', async (max) => {
+    vi.useFakeTimers()
+    const { wrapper } = mountFusionIntensity('3D')
+    try {
+      const input = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input')
+      const slider = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-track input')
+      await input.trigger('focus')
+      await input.setValue('0')
+      await vi.advanceTimersByTimeAsync(380)
+      await input.setValue(String(max))
+      await input.trigger('keydown', { key: 'Enter' })
+      await input.trigger('blur')
+      await vi.advanceTimersByTimeAsync(380)
+      expect(wrapper.emitted('selectToolOption')?.map(event => event[1])).toEqual(['petWindow:0:' + max])
+      expect(Number(input.element.value)).toBe(max)
+      expect(Number(slider.element.value)).toBe(max)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([[30, 0.01], [5, 0.005]])('sets a usable first slider value for PET control range %d', async (max, start) => {
+    const { wrapper } = mountFusionIntensity()
+    try {
+      const limit = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-max-input')
+      await limit.setValue(String(max))
+      const slider = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-track input')
+      expect(Number(slider.element.min)).toBe(start)
+      await slider.setValue(slider.element.min)
+      expect(wrapper.emitted('selectToolOption')?.at(-1)?.[1]).toBe('fusionPetWindow:0:' + start)
+      expect(wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input').element.value).toBe(String(start))
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each([[5, 0.005], [0.000284, 0.000001]])(
+    'keeps the confirmed PET control limit %d instead of replacing it with the unit preset',
+    async (max, start) => {
+      const { wrapper, tab } = mountFusionIntensity('3D')
+      try {
+        await wrapper.setProps({ activeTab: {
+          ...tab, petInfo: { ...tab.petInfo!, petWindowMax: max / 2, controlWindowMax: max }
+        } })
+        const slider = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-track input')
+        const control = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-max-input')
+        expect(Number(control.element.value)).toBe(max)
+        expect(Number(slider.element.max)).toBe(max)
+        expect(Number(slider.element.min)).toBe(start)
+        const upper = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input')
+        await upper.setValue('6')
+        await upper.trigger('blur')
+        expect(Number(upper.element.value)).toBe(max / 2)
+        expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+      } finally {
+        wrapper.unmount()
+      }
+    }
+  )
+
+  it.each([12.5, 0.000284])('does not round a confirmed PET upper value of %d to an integer', async (max) => {
+    const { tab, wrapper } = mountFusionIntensity()
+    try {
+      await wrapper.setProps({ activeTab: { ...tab, petInfo: { ...tab.petInfo!, petWindowMax: max } } })
+      const input = wrapper.find<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input')
+      expect(Number(input.element.value)).toBe(max)
+      await input.trigger('focus')
+      await input.trigger('blur')
+      expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('updates the PET input after editing ends and a later slider change is confirmed', async () => {
+    vi.useFakeTimers()
+    const { tab, wrapper } = mountFusionIntensity()
+    try {
+      const input = wrapper.find<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input')
+      const slider = wrapper.find<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-track input')
+      await input.trigger('focus')
+      await input.setValue('3.25')
+      await input.trigger('keydown', { key: 'Enter' })
+      await input.trigger('blur')
+      await wrapper.setProps({ activeTab: { ...tab, petInfo: { ...tab.petInfo!, petWindowMax: 3.25 } } })
+      slider.element.value = '4.5'
+      await slider.trigger('input')
+      await vi.advanceTimersByTimeAsync(400)
+      await wrapper.setProps({ activeTab: { ...tab, petInfo: { ...tab.petInfo!, petWindowMax: 4.5 } } })
+      expect(Number(input.element.value)).toBe(4.5)
+      expect(wrapper.emitted('selectToolOption')?.map(([, value]) => value)).toEqual([
+        'fusionPetWindow:0:3.25', 'fusionPetWindow:0:4.5'
+      ])
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['unit', 'tab', 'pending', 'series'].flatMap(change =>
+    ['slider', 'text'].map(control => ({ change, control }))
+  ))('discards a queued PET $control edit on a $change change', async ({ change, control }) => {
+    vi.useFakeTimers()
+    const { tab, wrapper } = mountFusionIntensity()
+    try {
+      const input = wrapper.find<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input')
+      const slider = wrapper.find<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-track input')
+      if (control === 'slider') {
+        slider.element.value = '12'
+        await slider.trigger('input')
+      } else {
+        await input.setValue('6.25')
+      }
+      const next = { ...tab, petInfo: { ...tab.petInfo!, petWindowMax: 14 } }
+      if (change === 'unit') next.petInfo.petUnit = 'kBqml'
+      if (change === 'tab') next.key = 'new-tab'
+      if (change === 'series') next.petInfo.seriesId = 'new-pt'
+      if (change === 'pending') next.pendingFusionPetUnit = { unit: 'kBqml', views: ['ax'] }
+      await wrapper.setProps({ activeTab: next })
+      await vi.advanceTimersByTimeAsync(380)
+      expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+      const updated = wrapper.find<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-current-upper-input')
+      expect(updated.element.disabled).toBe(change === 'pending')
+      expect(Number(updated.element.value)).toBe(14)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('offers a signed interval when the standalone PET server checks both the source and unit', async () => {
+    const petTab = {
+      ...activeTab, key: 'pet::PET', viewType: 'PET', viewId: 'pet-v',
+      petInfo: { seriesId: 'pet', supportsPetWindowCheck: true, petUnit: 'SUVbw', petUnitLabel: 'g/ml',
+        petWindowMin: -3, petWindowMax: 17 }
+    } as ViewerTabItem
+    const wrapper = mountDock({
+      activeTab: petTab,
+      activeTools: [{ key: 'petIntensity', label: 'PET', icon: 'window', kind: 'mode', inlineKind: 'petIntensity' }],
+      isToolSelected: vi.fn(() => false), openMenuKey: 'petIntensity'
+    })
+    const low = wrapper.get<HTMLInputElement>('[data-testid="pet-range-low"]')
+    expect(low.element.value).toBe('-3')
+    await low.setValue('2')
+    const unit = wrapper.get<HTMLButtonElement>('.viewer-toolbar-dock-panel-content__pet-unit-grid [role=radio]')
+    const apply = wrapper.get<HTMLButtonElement>('[data-testid="pet-range-apply"]')
+    expect(apply.element.disabled).toBe(true)
+    expect(unit.element.disabled).toBe(true)
+    const remove = registerPresentedExportPane({
+      matches: (id, key) => id === 'pet-v' && key === 'single',
+      readIdentity: () => ({ mode: 'remote', dataVersion: 'volume::' + 'e'.repeat(64), frameId: 'pet' }),
+      read: () => null, readNumericCorners: () => null
+    })
+    try {
+      await nextTick()
+      expect(unit.element.disabled).toBe(false)
+      expect(apply.element.disabled).toBe(false)
+      await apply.trigger('click')
+      expect(JSON.stringify(wrapper.emitted())).toContain('petWindow:2:17')
+      const slider = wrapper.get<HTMLInputElement>('.viewer-toolbar-dock-panel-content__pet-range-track input')
+      expect(Number(slider.element.min)).toBe(-2.99)
+      await slider.setValue(slider.element.min)
+      expect(wrapper.emitted('selectToolOption')?.at(-1)?.[1]).toBe('petWindow:-3:-2.99')
+    } finally {
+      remove()
+    }
+  })
+
   it('splits PET intensity, pseudocolor, and quantification from CT window templates', async () => {
     vi.useFakeTimers()
     const petIntensityTool: StackTool = {
@@ -1445,13 +1807,15 @@ describe('ViewerToolbarDock', () => {
       key: 'fusion::ct::pet',
       title: 'CT + PET',
       viewType: 'PETCTFusion',
+      fusionViewIds: { 'fusion-overlay-ax': 'overlay' },
       fusionManualRegistration: true
     } as ViewerTabItem
+    const readings = createFusionReading(() => fusionTab, vi.fn())
     const wrapper = mountDock({
       activeTab: fusionTab,
       activeTools: [registrationTool],
       isToolSelected: vi.fn(() => false)
-    })
+    }, readings)
 
     await wrapper.find('.viewer-toolbar-dock__button').trigger('click')
 
@@ -1463,6 +1827,17 @@ describe('ViewerToolbarDock', () => {
     expect(wrapper.find('.viewer-toolbar-dock__panel-title').text()).toContain('Registration')
     expect(wrapper.find('[data-testid="fusion-registration-dock-toggle"]').exists()).toBe(true)
     expect(wrapper.find('.toolbar-menu-option').exists()).toBe(false)
+
+    readings.disconnect([fusionTab])
+    await nextTick()
+    for (const action of ['toggle', 'action-save', 'action-load', 'action-reset']) {
+      const item = wrapper.get('[data-testid="fusion-registration-dock-' + action + '"]')
+      expect(item.attributes('disabled')).toBeDefined()
+      await item.trigger('click')
+    }
+    expect(wrapper.emitted('selectToolOption')).toBeUndefined()
+    readings.release('overlay')
+    await nextTick()
 
     await wrapper.find('[data-testid="fusion-registration-dock-action-save"]').trigger('click')
     expect(wrapper.emitted('selectToolOption')?.at(-1)).toEqual([

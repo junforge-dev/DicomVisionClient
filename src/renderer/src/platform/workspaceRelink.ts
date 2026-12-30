@@ -1,4 +1,5 @@
 import { isLocalAiOrigin } from '@shared/localAi'
+import { throwIfAborted } from '../utils/abort'
 import { toUploadItems, type DicomLoadSource, type ViewerRuntimeApi } from './runtime'
 
 async function pickNativeDirectory(): Promise<DicomLoadSource | null> {
@@ -31,7 +32,7 @@ export async function chooseWorkspaceDirectory(
   submit: (source: DicomLoadSource, signal: AbortSignal) => Promise<void>,
   signal: AbortSignal
 ): Promise<void> {
-  signal.throwIfAborted()
+  throwIfAborted(signal)
   const selectedOrigin = origin()
   const desktop = runtime.platform === 'desktop'
   if (desktop && !isLocalAiOrigin(selectedOrigin)) throw new Error('A loopback backend is required')
@@ -47,7 +48,7 @@ export async function chooseWorkspaceDirectory(
   } finally {
     listeners.abort()
   }
-  signal.throwIfAborted()
+  throwIfAborted(signal)
   if (!source) return
   if (origin() !== selectedOrigin) throw new Error('Backend origin changed during directory selection')
   await submit(source, signal)

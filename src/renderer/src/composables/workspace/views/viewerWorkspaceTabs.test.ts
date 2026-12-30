@@ -6,6 +6,7 @@ import {
   FUSION_PET_AXIAL_PANE_KEY,
   FUSION_PET_CORONAL_MIP_PANE_KEY,
   buildTabTitle,
+  normalizeOrientationInfo,
   createTab,
   createDefaultPetInfo,
   createEmptyFusionPseudocolorPresets,
@@ -81,5 +82,17 @@ describe('viewerWorkspaceTabs fusion helpers', () => {
   it('uses 2D Compare as the user-facing label for CompareStack', () => {
     expect(getViewTypeDisplayLabel('CompareStack')).toBe('2D Compare')
     expect(getViewTypeDisplayLabel('CompareStack', 'zh-CN')).toBe('2D 对比')
+  })
+})
+
+describe('3D orientation metadata', () => {
+  it('rejects an invalid quaternion without assuming an anterior view', () => {
+    for (const q of [null, [0, 0, 0, 0], [null, 0, 0, 1], ['0', 0, 0, 1], [0, 0, 1], [0, 0, NaN, 1], [0, 0, 1, Infinity]]) {
+      expect(normalizeOrientationInfo({ volumeQuaternion: q }).volumeQuaternion).toBeNull()
+    }
+    const q = [0, 0, 0.6, 0.8]
+    const pose = normalizeOrientationInfo({ volumeQuaternion: q })
+    q[3] = 0
+    expect(pose.volumeQuaternion).toEqual([0, 0, 0.6, 0.8])
   })
 })

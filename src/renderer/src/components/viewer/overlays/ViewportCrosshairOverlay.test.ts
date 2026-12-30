@@ -37,7 +37,7 @@ afterEach(() => {
 })
 
 describe('ViewportCrosshairOverlay', () => {
-  it('draws the initial crosshair after the canvas is mounted', () => {
+  it('draws with the first presented image and follows later frame-only changes', async () => {
     const raf = installQueuedRaf()
     const context = createCanvasContext()
     const getContext = vi
@@ -65,12 +65,28 @@ describe('ViewportCrosshairOverlay', () => {
       }
     })
 
-    expect(getContext).not.toHaveBeenCalled()
-
-    raf.flush()
-
+    // A 4D phase can present a new raster in rAF. Drawing the overlay in
+    // another rAF leaves the first visible frame without its locator.
     expect(getContext).toHaveBeenCalledTimes(1)
     expect(context.stroke).toHaveBeenCalled()
+    expect(wrapper.get('canvas').element.width).toBe(320 * window.devicePixelRatio)
+    raf.flush()
+    expect(getContext).toHaveBeenCalledTimes(1)
+
+    const previous = vi.mocked(context.lineTo).mock.calls.slice()
+    vi.mocked(context.lineTo).mockClear()
+    await wrapper.setProps({
+      mprFrame: {
+        center: [2, 3, 3],
+        axisSlice: [1, 0, 0],
+        axisRow: [0, 0.8, 0.6],
+        axisCol: [0, -0.6, 0.8]
+      }
+    })
+    raf.flush()
+    expect(getContext).toHaveBeenCalledTimes(2)
+    expect(context.lineTo).toHaveBeenCalled()
+    expect(vi.mocked(context.lineTo).mock.calls).not.toEqual(previous)
     wrapper.unmount()
   })
 })

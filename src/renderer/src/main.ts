@@ -1,3 +1,4 @@
+import { viewerDiagnostic } from './services/viewerDiagnostic'
 import { isMobileHostname, isMobileRoute, resolveShellKind, rewritePathForMobileShell } from './shell/shellSelection'
 
 function waitForFirstPaint(): Promise<void> {
@@ -23,7 +24,7 @@ function waitForFirstPaint(): Promise<void> {
 }
 
 function showBootError(error: unknown): void {
-  console.error(error)
+  console.error(viewerDiagnostic('Viewer startup failed.', error))
   const root = document.getElementById('app')
   if (!root) {
     return
@@ -53,7 +54,9 @@ function resolveInitialShellKind() {
     hostname: typeof window !== 'undefined' ? window.location.hostname : '',
     maxTouchPoints: typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0,
     pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
-    viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1024
+    viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1024,
+    viewportHeight: typeof window !== 'undefined' ? window.innerHeight : undefined,
+    screenShortEdge: typeof screen !== 'undefined' ? Math.min(screen.width, screen.height) : undefined
   })
 }
 

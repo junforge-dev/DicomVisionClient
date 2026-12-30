@@ -30,23 +30,6 @@ fi
 
 systemctl enable --now docker
 
-mkdir -p /etc/docker
-if [ ! -f /etc/docker/daemon.json ] || ! grep -q '"registry-mirrors"' /etc/docker/daemon.json; then
-  cat > /etc/docker/daemon.json <<'JSON'
-{
-  "registry-mirrors": [
-    "https://docker.m.daocloud.io",
-    "https://docker.1ms.run"
-  ]
-}
-JSON
-  systemctl restart docker
-fi
-
-ufw allow OpenSSH
-ufw allow 80/tcp
-ufw --force enable
-
 if ! grep -q '^vm\.swappiness' /etc/sysctl.conf; then
   echo 'vm.swappiness=20' >> /etc/sysctl.conf
 fi
@@ -61,4 +44,4 @@ fi
 
 sysctl -p || true
 
-echo "Docker, Compose, firewall and 2G swap are ready."
+echo "Docker and Compose installed. Configure network access and registry mirrors separately."
