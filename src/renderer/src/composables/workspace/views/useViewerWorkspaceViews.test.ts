@@ -685,6 +685,38 @@ function createPetHarness(pseudocolorPreset = 'bwinverse') {
 describe('Stack layout changes before initial pixels arrive', () => {
   afterEach(() => vi.restoreAllMocks())
 
+  it.each(['socket', 'http'])('never reports a withdrawn layout source as loaded after a %s rejection', async transport => {
+    vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(false)
+    const tab = createPetLayoutTab()
+    const series = createSeriesItem()
+    const stage = document.createElement('div')
+    stage.appendChild(createSingleViewportStage())
+    document.body.appendChild(stage)
+    const { views, viewerTabs } = createLifecycleHarness([tab], tab.key, [series], series.seriesId, stage)
+    const drop = () => views.setLayoutSlotSeries({ tabKey: tab.key, slotId: 'single', series })
+    let created = 0
+    postApiMock.mockImplementation((name, body) => {
+      if (name === 'CreateViewApiV1ViewCreatePost') return { viewId: 'remote-' + ++created }
+      if (name === 'SetViewSizeApiV1ViewSetSizePost' && body.viewId === 'remote-1') {
+        if (transport === 'http') throw { response: { status: 409, data: { detail: { code: 'source-changed' } } } }
+        views.markSourceChanged(body.viewId)
+      }
+      return {}
+    })
+    try {
+      expect(await drop()).toBe(false)
+      const slot = () => viewerTabs.value[0].layoutSlots![0]
+      expect(slot().changedSourceViewId).toBe('remote-1')
+      expect(await drop()).toBe(true)
+      expect(slot().viewId).toBe('remote-2')
+      views.markSourceChanged('remote-1')
+      expect(slot().changedSourceViewId).toBeUndefined()
+    } finally {
+      views.closeTab(tab.key)
+      stage.remove()
+    }
+  })
+
   it.each(['delayed', 'unconfirmed', 'conditional', 'error', 'timeout', 'palette'])(
     'tracks the first encoded frame of a remote layout slot during %s', async scenario => {
       vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(false)
@@ -2207,9 +2239,12 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
     expect(viewerTabs.value[0].fourDPhaseCache!['1'].status).toBe('error')
   })
 
-  it.each(['current', 'moved', 'closed', 'interrupted'] as const)(
-    'rechecks the source on a rejected phase without interrupting another task (%s)',
-    async (owner) => {
+  it.each((['current', 'moved', 'closed', 'interrupted'] as const).flatMap(owner => [
+    { owner, response: { status: 422 } },
+    { owner, response: { status: 409, data: { detail: { code: 'source-changed' } } } }
+  ]))(
+    'rechecks the source on a rejected phase without interrupting another task ($owner, $response.status)',
+    async ({ owner, response }) => {
       const { tab, views, viewerTabs, activeTabKey, seriesList, onViewUnavailable } = warmPhases()
       seriesList.value = [{ ...createSeriesItem(tab.seriesId), isFourDSeries: true, fourDPhaseCount: 2,
         fourDPhases: tab.fourDPhaseItems, viewCapabilities: { '4d': { supported: true } } }]
@@ -2217,7 +2252,7 @@ describe('useViewerWorkspaceViews tab lifecycle', () => {
       delete viewerTabs.value[0].fourDPhaseCache!['1']
       let rejectPane!: () => void
       const failed = new Promise((_resolve, reject) => {
-        rejectPane = () => reject({ response: { status: 422 } })
+        rejectPane = () => reject({ response })
       })
       const manifest = 'GetFourDPhasesApiV1DicomFourDPhasesPost'
       postApiMock.mockImplementation(async (id) => {

@@ -11,7 +11,12 @@ import { displayMatrix } from '../../../rendering/slice/geometry'
 import type { SliceHeader } from '../../../rendering/slice/protocol'
 import { maskGeometryIdentity, type NumericMaskPresentation } from '../../../rendering/segmentation/maskFrames'
 
-const props = defineProps<{ source: string; alt?: string }>()
+const props = defineProps<{
+  source: string
+  alt?: string
+  cornerInsets?: { top: number; bottom: number }
+  noticeHost?: HTMLElement | null
+}>()
 const emit = defineEmits<{ presented: [source: string, presentation: NumericMaskPresentation] }>()
 const { viewerCopy } = useUiLocale()
 const canvas = ref<HTMLCanvasElement | null>(null)
@@ -35,9 +40,13 @@ const waitingForStackPaint = computed(() => !displayedFrame.value)
 let noticeTimer: ReturnType<typeof setTimeout> | undefined
 let failureTimer: ReturnType<typeof setTimeout> | undefined
 const failureFrame = shallowRef<SliceHeader | null>(null)
-// Keep short landscape notices under the orientation marker and leave
-// the lower scale bar visible. Split panes use their own size.
-const shortLandscape = ref(false)
+const paneWidth = ref(0)
+const paneHeight = ref(0)
+const noticeTop = computed(() => Math.max(paneHeight.value < 320 ? 36 : 64, props.cornerInsets?.top ?? 0))
+// Keep a two-line notice above the probe point, clear of the direction
+// marker, lower corners and scale. Small mobile panes can use their own header.
+const tight = computed(() => paneWidth.value < 260 ||
+  noticeTop.value + 42 > Math.min(paneHeight.value / 2 - 12, paneHeight.value - (props.cornerInsets?.bottom ?? 0) - 34))
 const downloadTimedOut = ref(false)
 const sourceChanged = ref(false)
 const failedAt = computed(() => {
@@ -51,6 +60,14 @@ function clearFailureNotice(): void {
   failureFrame.value = null
 }
 const notice = shallowRef<{ target: number; total: number; current: number } | null>(null)
+const noticeText = computed(() => {
+  const pending = notice.value
+  const shown = failedAt.value
+  if (pending) return viewerCopy.value.loadingSlice(pending.target, pending.total, pending.current)
+  if (shown == null) return ''
+  if (sourceChanged.value) return viewerCopy.value.sliceSourceChanged(shown)
+  return downloadTimedOut.value ? viewerCopy.value.sliceDownloadTimeout(shown) : viewerCopy.value.sliceLoadFailed(shown)
+})
 function hideNotice(): void {
   if (noticeTimer != null) clearTimeout(noticeTimer)
   noticeTimer = undefined
@@ -151,7 +168,8 @@ function render(): void {
       view.requestedIndex != null && view.requestedIndex !== view.frame.header.metadata.slice_info?.current) return
   const { width, height } = element.getBoundingClientRect()
   if (width <= 0 || height <= 0) return
-  shortLandscape.value = width >= 600 && height < 320
+  paneWidth.value = width
+  paneHeight.value = height
   resizeSliceViewport(viewId, width, height, 'canvas')
   element.dataset.renderer = drawSlice(view.frame, view.display, element, width, height)
   paintedPet = numericPetDisplay(view.display)
@@ -205,13 +223,17 @@ onBeforeUnmount(() => {
   <canvas ref="canvas" :data-view-id="source.split(':')[1]" :aria-label="alt"
     :style="{ visibility: waitingForStackPaint ? 'hidden' : undefined }"
     class="viewer-numeric-slice pointer-events-none absolute inset-0 block h-full w-full object-contain" />
+  <Teleport v-if="noticeText && tight && noticeHost" :to="noticeHost">
+    <span role="status" :aria-label="noticeText" :title="noticeText" class="pointer-events-none">{{ notice ? viewerCopy.loading
+      : sourceChanged ? viewerCopy.sliceStatus.reload
+      : downloadTimedOut ? viewerCopy.sliceStatus.timeout : viewerCopy.sliceStatus.failed }}</span>
+  </Teleport>
   <span
-    v-if="notice || failedAt != null"
+    v-else-if="noticeText"
     role="status"
-    :class="[shortLandscape ? 'top-9' : 'top-16',
+    :style="{ top: noticeTop + 'px' }"
+    :class="[tight ? 'px-1 py-0.5 text-[11px] leading-[14px]' : 'px-3 py-1 text-xs',
              notice ? 'viewer-slice-position' : downloadTimedOut ? 'viewer-slice-timeout' : 'viewer-slice-failure']"
-    class="pointer-events-none absolute left-1/2 z-[4] w-max max-w-[calc(100%-1rem)] -translate-x-1/2 rounded-lg border border-[var(--theme-border-soft)] bg-[var(--theme-surface-panel-solid)] px-3 py-1 text-center text-xs font-medium tabular-nums text-[var(--theme-text-primary)]"
-  >{{ notice ? viewerCopy.loadingSlice(notice.target, notice.total, notice.current)
-              : sourceChanged ? viewerCopy.sliceSourceChanged(failedAt!)
-              : downloadTimedOut ? viewerCopy.sliceDownloadTimeout(failedAt!) : viewerCopy.sliceLoadFailed(failedAt!) }}</span>
+    class="pointer-events-none absolute left-1/2 z-[4] w-max max-w-[calc(100%-1rem)] -translate-x-1/2 rounded-lg border border-[var(--theme-border-soft)] bg-[var(--theme-surface-panel-solid)] text-center font-medium tabular-nums text-[var(--theme-text-primary)]"
+  >{{ noticeText }}</span>
 </template>

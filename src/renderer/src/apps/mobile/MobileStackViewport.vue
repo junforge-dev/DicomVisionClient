@@ -53,6 +53,7 @@ const props = withDefaults(defineProps<{
   annotations?: AnnotationOverlay[]
   draftAnnotation?: AnnotationDraft | null
   isViewLoading: boolean
+  noticeHost?: HTMLElement | null
   mtfItems?: ViewerMtfItem[]
   qaWaterAnalysis?: QaWaterAnalysis | null
   scrollThreshold?: number
@@ -572,6 +573,7 @@ watch(
     <ViewerCanvasStage
       class="min-h-0"
       viewport-key="single"
+      :notice-host="noticeHost"
       viewport-class="mobile-stack-viewport__stage"
       image-class="mobile-stack-viewport__image"
       :is-active="true"

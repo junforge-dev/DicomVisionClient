@@ -206,6 +206,7 @@ export interface ViewerCopy {
   switchSlice: string
   slice: string
   loadingSlice: (target: number, total: number, current: number) => string
+  sliceStatus: { reload: string; timeout: string; failed: string }
   sliceSourceChanged: (current: number) => string
   sliceLoadFailed: (current: number) => string
   sliceDownloadTimeout: (current: number) => string
@@ -662,6 +663,7 @@ export const uiMessages = {
       switchSlice: '切换切片',
       slice: '切片',
       loadingSlice: (target, total, current) => `正在定位 ${target} / ${total}，当前显示 ${current}`,
+      sliceStatus: { reload: '重载', timeout: '超时', failed: '加载失败' },
       sliceSourceChanged: current => `来源已变化，仍显示第 ${current} 层。请重新加载完整序列。`,
       sliceLoadFailed: current => `切片加载失败，当前显示第 ${current} 层。请重试。`,
       sliceDownloadTimeout: current => `切片下载超时，当前显示第 ${current} 层。请重试。`,
@@ -1045,6 +1047,7 @@ export const uiMessages = {
       switchSlice: 'Switch slice',
       slice: 'Slice',
       loadingSlice: (target, total, current) => `Loading ${target} / ${total}, showing ${current}`,
+      sliceStatus: { reload: 'Reload', timeout: 'Timeout', failed: 'Failed' },
       sliceSourceChanged: current => `Source changed. Still showing slice ${current}. Reload the full series.`,
       sliceLoadFailed: current => `Unable to load slice, showing slice ${current}. Try again.`,
       sliceDownloadTimeout: current => `Slice download timed out, showing slice ${current}. Try again.`,

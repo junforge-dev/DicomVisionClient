@@ -346,6 +346,7 @@ const { locale, viewerCopy, workspaceExportCopy } = useUiLocale()
 const mobileShellRef = useTemplateRef<HTMLElement>('mobileShellRef')
 const sheet = useTemplateRef<HTMLElement>('sheet')
 const windowDialog = useTemplateRef<HTMLDialogElement>('windowDialog')
+const stackNoticeHost = useTemplateRef<HTMLElement>('stackNoticeHost')
 const sliceSlider = useTemplateRef<HTMLInputElement>('sliceSlider')
 const sliceSliderRevision = ref(0)
 const uploadReview = useTemplateRef<InstanceType<typeof WebUploadReview>>('uploadReview')
@@ -4422,6 +4423,7 @@ onBeforeUnmount(() => {
         </span>
       </button>
       <div class="mobile-shell__header-actions">
+        <span v-if="activeStackLikeTab" ref="stackNoticeHost" class="text-xs font-bold text-[var(--theme-accent)] empty:hidden" />
         <span
           role="img"
           class="mobile-shell__icon-button"
@@ -4476,6 +4478,7 @@ onBeforeUnmount(() => {
       @pointerdown="probe.down" @pointermove="probe.move" @pointerup="probe.up" @pointercancel="probe.invalidate">
       <MobileStackViewport
         v-if="activeStackLikeTab"
+        :notice-host="stackNoticeHost"
         :active-operation="viewer.activeOperation.value"
         :active-tab="viewer.activeTab.value"
         :annotation-pointer-cancel="handleAnnotationPointerCancel"

@@ -91,6 +91,7 @@ const emit = defineEmits<{
 const activeTabRef = computed(() => props.activeTab)
 const activeOperationRef = computed(() => props.activeOperation)
 const viewportHostRef = ref<HTMLElement | null>(null)
+const noticeHosts = ref(createComparePaneRecord<HTMLElement | null>(() => null))
 const activePointers = new Map<number, PointerPoint>()
 const handoffDrawing = provideDrawingHandoff()
 const workspacePointerIds = new Set<number>()
@@ -563,7 +564,11 @@ watch(
     >
       <div class="mobile-compare-viewport__pane-header">
         <span class="mobile-compare-viewport__badge">{{ pane.badge }}</span>
-        <span class="mobile-compare-viewport__title">{{ pane.title }}</span>
+        <span class="flex min-w-0 items-center gap-1">
+          <span :ref="el => noticeHosts[pane.key] = el as HTMLElement | null"
+            class="shrink-0 text-[11px] font-bold text-[var(--theme-accent)] empty:hidden" />
+          <span class="mobile-compare-viewport__title">{{ pane.title }}</span>
+        </span>
         <span class="mobile-compare-viewport__slice">{{ pane.sliceLabel || '--' }}</span>
       </div>
       <ViewerCanvasStage
@@ -573,6 +578,7 @@ watch(
         image-class="mobile-compare-viewport__image"
         :is-active="activeViewport === pane.key"
         compact-loading
+        :notice-host="noticeHosts[pane.key]"
         :render-surface-active="true"
         :image-src="pane.imageSrc"
         :export-view-id="compareTab?.compareViewIds?.[pane.key]"

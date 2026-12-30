@@ -695,8 +695,10 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
     }
   }
 
-  function notifyLayoutSlotLoaded(tabKey: string): void {
-    if (activeTabKey.value !== tabKey || loadNotices.owns('upload-progress')) return
+  function notifyLayoutSlotLoaded(tabKey: string, slotId: string): void {
+    if (activeTabKey.value !== tabKey || loadNotices.owns('upload-progress') || statusToast.value?.sourceChanged) return
+    const slot = activeTab.value?.layoutSlots?.find(item => item.id === slotId)
+    if (!slot?.viewId || !getPresentedFrameIdentity(slot.viewId, slotId)) return
     showStatusToast(locale.value === 'zh-CN' ? '布局视口已加载' : 'Layout slot loaded', 'success')
   }
 
@@ -6713,7 +6715,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
         const loaded = await views.setLayoutSlotSeries({
           tabKey: target.tabKey, slotId: target.slotId, series, activateSlot: false
         })
-        if (loaded && selectionId === activeSelection && hasTarget()) notifyLayoutSlotLoaded(target.tabKey)
+        if (loaded && selectionId === activeSelection && hasTarget()) notifyLayoutSlotLoaded(target.tabKey, target.slotId)
         return
       }
     }
@@ -6772,7 +6774,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
       series,
       activateSlot: false
     })
-    if (loaded) notifyLayoutSlotLoaded(payload.tabKey)
+    if (loaded) notifyLayoutSlotLoaded(payload.tabKey, payload.slotId)
   }
 
   async function applyLoadedDicomSeries(

@@ -122,6 +122,7 @@ const props = withDefaults(
     render3dMode?: Render3DMode | null
     hideDraftHandles?: boolean
     compactLoading?: boolean
+    noticeHost?: HTMLElement | null
     isActive?: boolean
     isLoading?: boolean
     loadingLabel?: string
@@ -1556,7 +1557,9 @@ watch(
         @error="handlePresentedImageError"
         @presented="handlePresentedImage"
       />
-      <ViewerNumericSlice v-if="imageRequest.source.startsWith('slice:')" ref="numericCanvas" :source="imageRequest.source" :alt="alt" @presented="handlePresentedSlice" />
+      <ViewerNumericSlice v-if="imageRequest.source.startsWith('slice:')" ref="numericCanvas"
+        :source="imageRequest.source" :alt="alt" :corner-insets="cornerOverlay?.cornerInsets"
+        :notice-host="noticeHost" @presented="handlePresentedSlice" />
       <video
         v-if="webRtcStream"
         ref="videoRef"

@@ -311,8 +311,12 @@ function resolveDraggedSeriesPayload(event: DragEvent): SeriesDragPayload | null
   return seriesId ? { seriesId } : null
 }
 
+function needsSourceReload(slot: ViewerLayoutSlot): boolean {
+  return Boolean(!slot.imageSrc && slot.viewId && slot.changedSourceViewId === slot.viewId)
+}
+
 function canDropFilesIntoSlot(slot: ViewerLayoutSlot): boolean {
-  return !slot.imageSrc && !slot.viewId
+  return !slot.imageSrc && (!slot.viewId || needsSourceReload(slot))
 }
 
 function canHandleSlotDrop(event: DragEvent, slot: ViewerLayoutSlot): boolean {
@@ -443,7 +447,10 @@ watch(
         @dragleave="handleSlotDragLeave($event, slot)"
         @drop="handleSlotDrop($event, slot)"
       >
-        <template v-if="isVolumeSlot(slot)">
+        <div v-if="needsSourceReload(slot)" class="m-auto max-h-full overflow-auto p-3 text-center text-sm" role="alert">
+          {{ isZh ? '影像来源已变化，请重新加载该序列的全部原片。' : 'The image source changed. Reload all files for this series.' }}
+        </div>
+        <template v-else-if="isVolumeSlot(slot)">
           <ViewerCanvasStage
             class="min-w-0 h-full w-full"
             :viewport-key="slot.id"

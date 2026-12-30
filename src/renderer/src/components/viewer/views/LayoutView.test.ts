@@ -104,6 +104,21 @@ function mountLayoutView(activeTab: ViewerTabItem, onViewportWheel?: (payload: {
 }
 
 describe('LayoutView slice controls under slow transfers', () => {
+  it('offers a reload in the empty layout slot with a changed source until it gets a new view', async () => {
+    const tab = createLayoutTab()
+    const slot = tab.layoutSlots![1]
+    slot.imageSrc = ''
+    slot.changedSourceViewId = slot.viewId!
+    const wrapper = mountLayoutView(tab)
+    try {
+      const panes = wrapper.findAll('section')
+      expect(panes[0].find('[role="alert"]').exists()).toBe(false)
+      expect(panes[1].get('[role="alert"]').text()).toMatch(/重新加载|Reload/)
+      await wrapper.setProps({ activeTab: { ...tab, layoutSlots: [tab.layoutSlots![0], { ...slot, viewId: 'fresh' }] } })
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   const first = 'slot-1-1-view', second = 'slot-1-2-view'
   let unmount: (() => void) | undefined
   afterEach(() => {

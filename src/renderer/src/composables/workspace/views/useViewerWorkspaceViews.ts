@@ -2730,7 +2730,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
           // Another importer can change the cycle between the manifest and
           // any of the three create/resize requests. A rejection alone is
           // not evidence of a conflict. Confirm it before retiring a tab.
-          if (getBackendStatusCode(error) === 422 && !session.verification) {
+          if ((getBackendStatusCode(error) === 422 || isChangedSeries(error)) && !session.verification) {
             if (options.activeTabKey.value === tabKey && focus === fourDFocusRevision) {
               await verifyFourDCycle(target.seriesId, session, true)
             } else {
@@ -5275,7 +5275,10 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
   }
 
   function markSourceChanged(viewId: string): void {
-    if (!findTabByViewId(viewId)) return
+    const tab = findTabByViewId(viewId)
+    if (!tab) return
+    const slot = tab.layoutSlots?.find(item => item.viewId === viewId)
+    if (slot && !slot.imageSrc) slot.changedSourceViewId = viewId
     staleSourceViews.add(viewId)
     forgetInitialBinding(viewId)
     clearPendingStack(viewSizeRequests.get(viewId))
@@ -6598,6 +6601,10 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       const viewType = isPetSeries(payload.series) ? 'PET' : 'Stack'
       const sameViewId = previousSlot.seriesId === payload.series.seriesId && previousSlot.viewType === viewType
         ? previousSlot.viewId : null
+      if (sameViewId && previousSlot.imageSrc && staleSourceViews.has(sameViewId)) {
+        notifySourceChanged(payload.series.seriesId)
+        return false
+      }
       const previousBinding = sameViewId ? initialViewBindings.get(sameViewId) : undefined
       const pending = sameViewId ? viewSizeRequests.get(sameViewId)?.pendingStack : undefined
       // The repeat owns the cell now. Keep a live first transfer and its
@@ -6618,7 +6625,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
           if (!current()) return false
           await renderTab(tab.key)
         }
-        return current()
+        return current() && !staleSourceViews.has(sameViewId)
       }
       const seriesCornerInfo = await options.ensureSeriesCornerInfo(payload.series.seriesId)
       if (!current()) return false
@@ -6682,7 +6689,8 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
       await Promise.all([binding, waitForLayoutViewportLayout([nextSlot])])
       if (!current()) return false
       await renderTab(tab.key)
-      return current()
+      // The socket can report a withdrawn source while the size request succeeds.
+      return current() && !!nextSlot.viewId && !staleSourceViews.has(nextSlot.viewId)
     } catch (error) {
       if (current()) {
         if (isChangedSeries(error)) notifySourceChanged(payload.series.seriesId)

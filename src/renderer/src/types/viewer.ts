@@ -1839,6 +1839,8 @@ export interface ViewerLayoutSlot extends Pick<ViewerTabItem,
   'volumePreset' | 'volumeRenderConfig' | 'render3dMode' | 'surfaceRenderConfig' | 'volumeRenderOptions' | 'volumeValueUnit'
 > {
   id: string
+  /** Only applies to a withdrawn image binding, never to the next drop in this slot. */
+  changedSourceViewId?: string
   row: number
   column: number
   rowSpan: number
