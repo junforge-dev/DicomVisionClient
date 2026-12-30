@@ -161,15 +161,16 @@ function render(): void {
   const viewId = props.source.split(':')[1]
   const view = getSliceViewport(viewId)
   if (!element || !view || view.source !== props.source) return
+  // Rotation must move a pending notice even when painting is deferred.
+  const { width, height } = element.getBoundingClientRect()
+  if (width <= 0 || height <= 0) return
+  paneWidth.value = width
+  paneHeight.value = height
   // A newer wheel event can arrive after decoding but before this animation
   // frame. Keep the visible plane and its overlays until the target arrives.
   const shown = displayedStack.value
   if (shown && shown !== view.frame.header && sameStack(shown, view.frame.header) &&
       view.requestedIndex != null && view.requestedIndex !== view.frame.header.metadata.slice_info?.current) return
-  const { width, height } = element.getBoundingClientRect()
-  if (width <= 0 || height <= 0) return
-  paneWidth.value = width
-  paneHeight.value = height
   resizeSliceViewport(viewId, width, height, 'canvas')
   element.dataset.renderer = drawSlice(view.frame, view.display, element, width, height)
   paintedPet = numericPetDisplay(view.display)

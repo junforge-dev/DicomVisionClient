@@ -1,4 +1,4 @@
-import { confirmWebUpload } from './web-upload'
+import { confirmWebUpload, pickSeriesFiles } from './web-upload'
 import { fixturePath } from './support/fixturePath'
 import { legacyFirstFrame } from './support/legacyFirstFrame'
 import { expect, test, type Page } from '@playwright/test'
@@ -11,10 +11,7 @@ async function openPet(page: Page, isMobile: boolean, palette?: string) {
     useUiPreferences().defaultPetPseudocolorKey.value = value
   }, palette)
   if (!isMobile) await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
-  const chooser = page.waitForEvent('filechooser')
-  if (isMobile) await page.getByTestId('mobile-load-local').click()
-  else await page.getByRole('button', { name: /上传文件夹/ }).click()
-  await (await chooser).setFiles(fixturePath('e2e-pet-series'))
+  await pickSeriesFiles(page, fixturePath('e2e-pet-series'), 16, isMobile)
   await confirmWebUpload(page)
   if (!isMobile) await page.getByText('DicomVision quantitative PET truth', { exact: true }).dblclick()
 }

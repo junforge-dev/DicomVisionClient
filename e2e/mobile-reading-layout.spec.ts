@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { fixturePath } from './support/fixturePath'
-import { confirmWebUpload } from './web-upload'
+import { confirmWebUpload, pickSeriesFiles } from './web-upload'
 
 test.beforeEach(async ({ isMobile }) => {
   test.skip(!isMobile, 'Uses touch input and mobile navigation')
@@ -18,10 +18,9 @@ test('a landscape phone opens the touch workspace from the installed start URL',
 })
 
 async function uploadStudy(page: Page, requestedSeries?: string) {
-  const picker = page.waitForEvent('filechooser')
-  await page.getByTestId('mobile-load-local').tap()
   const fixture = requestedSeries ?? (process.env.VITE_CLIENT_SLICE_RENDERING === '1' ? 'e2e-dicom-series' : 'e2e-mpr-series')
-  await (await picker).setFiles(fixturePath(fixture))
+  const count = fixture === 'e2e-pet-series' ? 16 : fixture === 'e2e-mpr-series' ? 27 : 32
+  await pickSeriesFiles(page, fixturePath(fixture), count, true)
   await confirmWebUpload(page)
 }
 

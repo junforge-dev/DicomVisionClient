@@ -268,7 +268,7 @@ describe('Stack position during a slow transfer', () => {
   it('keeps the notice with its displayed slice when a compare pane becomes too short for text', async () => {
     const component = open()
     const header = document.createElement('span')
-    vi.mocked(api.post).mockImplementationOnce((_url, _body, config) => new Promise((_, reject) => {
+    vi.mocked(api.post).mockImplementation((_url, _body, config) => new Promise((_, reject) => {
       config?.signal?.addEventListener?.('abort', () => reject(new Error('aborted')))
     }))
     const rect = vi.mocked(component.get('canvas').element.getBoundingClientRect)
@@ -279,21 +279,26 @@ describe('Stack position during a slow transfer', () => {
       await advance(200)
       expect(component.get<HTMLElement>('.viewer-slice-position').element.style.top).toBe('98px')
       expect(header.textContent).toBe('')
+      // Rotate after a response is decoded but before the superseding
+      // request allows another paint. The notice still follows the pane.
+      await component.setProps({ source: install(32, 'Stack', 'test', 1).source })
+      scroll(1)
+      const draws = vi.mocked(renderer.drawSlice).mock.calls.length
       rect.mockReturnValue(new DOMRect(0, 0, 306, 90))
-      applyLocalSliceOperation({ viewId: 'test', opType: 'transform2d', hor_flip: true })
       await tick()
+      expect(renderer.drawSlice).toHaveBeenCalledTimes(draws)
       expect(component.find('[role="status"]').exists()).toBe(false)
-      expect(header.querySelector('[role="status"]')?.getAttribute('aria-label')).toContain('当前显示 32')
+      expect(header.querySelector('[role="status"]')?.getAttribute('aria-label')).toBe('正在定位 34 / 65，当前显示 32')
       await advance(15_100)
       expect(header.textContent).toBe('超时')
       useUiPreferences().setLocale('en-US')
       await nextTick()
-      expect(header.querySelector('[role="status"]')?.getAttribute('aria-label')).toContain('showing slice 32')
+      expect(header.querySelector('[role="status"]')?.getAttribute('aria-label')).toContain('showing slice 33')
       rect.mockReturnValue(new DOMRect(0, 0, 512, 512))
       applyLocalSliceOperation({ viewId: 'test', opType: 'transform2d', hor_flip: false })
       await tick()
       expect(header.textContent).toBe('')
-      expect(component.get('.viewer-slice-timeout').text()).toContain('showing slice 32')
+      expect(component.get('.viewer-slice-timeout').text()).toContain('showing slice 33')
     } finally { component.unmount() }
   })
 

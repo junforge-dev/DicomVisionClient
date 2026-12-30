@@ -1,4 +1,20 @@
+import { readdir } from 'node:fs/promises'
+import { join } from 'node:path'
 import { expect, type Page } from '@playwright/test'
+
+// On WebKit a folder choice can wait indefinitely for the input event even after
+// change opened the review. These flat fixtures exercise the images, not folders.
+export async function pickSeriesFiles(page: Page, directory: string, count: number, mobile: boolean) {
+  const entries = await readdir(directory, { withFileTypes: true })
+  expect(entries).toHaveLength(count)
+  expect(entries.every(item => item.isFile() && item.name.endsWith('.dcm'))).toBe(true)
+  const picker = page.waitForEvent('filechooser')
+  if (mobile) await page.getByTestId('mobile-load-files').tap()
+  else await page.getByRole('button', { name: /^上传文件 / }).click()
+  await (await picker).setFiles(entries.map(item => join(directory, item.name)).sort())
+  const review = page.getByTestId('web-upload-review')
+  await expect(review.getByText(new RegExp('^' + count + ' (个文件|files)'))).toBeVisible()
+}
 
 /** Accept the intended test upload through the same review step as a reader. */
 export async function confirmWebUpload(page: Page, showSeries = false) {

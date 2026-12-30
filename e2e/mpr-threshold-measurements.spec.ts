@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { expect, test, type Page, type TestInfo } from '@playwright/test'
 import { serverPython, serverRoot } from './support/checkoutPaths'
-import { confirmWebUpload } from './web-upload'
+import { confirmWebUpload, pickSeriesFiles } from './web-upload'
 
 async function startPetMpr(page: Page, isMobile: boolean, info: TestInfo) {
   const source = info.outputPath('two-level-pet')
@@ -23,9 +23,7 @@ write_pet_bqml_series(Path(sys.argv[1]), values, spacing_zyx_mm=(2., 2., 2.))
     await page.locator('.app-initial-locale').getByRole('button', { name: /简体中文/ }).click()
     await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
   }
-  const chooser = page.waitForEvent('filechooser')
-  await (isMobile ? page.getByTestId('mobile-load-local') : page.getByRole('button', { name: /上传文件夹/ })).click()
-  await (await chooser).setFiles(source)
+  await pickSeriesFiles(page, source, 21, isMobile)
   await confirmWebUpload(page, isMobile)
   if (isMobile) {
     await page.getByTestId('mobile-open-mpr').click()
