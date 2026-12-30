@@ -6810,6 +6810,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
         viewUnavailableNotice.value = { viewType: '4D', blockedCode: 'phase-source-conflict' }
       }
     }
+    views.clearWithdrawnLayoutSlots(retired)
     for (const id of retired) {
       loadingSeriesCornerInfo.delete(id)
       seriesRegistrations.value.delete(id)

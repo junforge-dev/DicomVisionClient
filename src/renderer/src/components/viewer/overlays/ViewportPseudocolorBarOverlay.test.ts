@@ -27,6 +27,7 @@ describe('ViewportPseudocolorBarOverlay', () => {
     })
     const host = wrapper.get<HTMLElement>('.pointer-events-none').element
     const ramp = wrapper.get<HTMLElement>('.viewport-pseudocolor-bar').element
+    expect(wrapper.vm.upperLabel?.top).toBe(parseFloat(host.style.top) - 7)
     const end = () => parseFloat(host.style.top) + parseFloat(ramp.style.height)
     const bottom = Array.from(host.children).find(el => el.textContent?.trim() === '-1350') as HTMLElement
     expect(bottom).toBeDefined()
@@ -41,6 +42,17 @@ describe('ViewportPseudocolorBarOverlay', () => {
     expect(end()).toBe(first)
     await wrapper.setProps({ scalePosition: undefined })
     expect(end()).toBeGreaterThan(first)
+    wrapper.unmount()
+  })
+
+  it('reserves more room for precise upper limits in a short viewport', async () => {
+    const wrapper = mount(ViewportPseudocolorBarOverlay, {
+      props: { stageWidth: 375, stageHeight: 321, pseudocolorPreset: 'bw', windowInfo: { ww: 512, wl: 0 } }
+    })
+    expect(wrapper.vm.upperLabel?.inset).toBe(72)
+    await wrapper.setProps({ windowInfo: { ww: 0.00001234, wl: 310.335 } })
+    expect(wrapper.text()).toContain('310.33500617')
+    expect(wrapper.vm.upperLabel?.inset).toBeGreaterThan(104)
     wrapper.unmount()
   })
 

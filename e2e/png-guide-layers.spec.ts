@@ -1,3 +1,4 @@
+import { dragPointer } from './support/dragPointer'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -118,7 +119,7 @@ for (const touchZoom of [false,true]) test('PNG exports only selected visible di
   await expect.poll(async()=> (await readScreen(page)).scale?.marks[0].rgb).toEqual([34,197,94])
   await switches(true,true,true)
   const before=await labels(page).allTextContents()
-  let rulerBeforeZoom
+  let rulerBeforeZoom: Awaited<ReturnType<typeof readScreen>>['scale'] | undefined
   if(!isMobile) {
     await page.getByTitle('旋转 选项',{exact:true}).click()
     await page.getByRole('menuitem',{name:/^顺时针 90/}).click()
@@ -148,13 +149,7 @@ for (const touchZoom of [false,true]) test('PNG exports only selected visible di
       zoomTruth={start:startFrame.zoom,fit,cssHeight:box.height,endY,expected,expectedMM,expectedRulerPx:expectedMM*expected}
     }
     const x=box.x+box.width*.45, y=box.y+box.height*.48
-    const touch=await page.context().newCDPSession(page)
-    try {
-      await touch.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y}]})
-      for(let i=1;i<=8;i++) await touch.send('Input.dispatchTouchEvent',{
-        type:'touchMove',touchPoints:[{x:x+3*i,y:y+5*i}]})
-      await touch.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
-    } finally {await touch.detach()}
+    await dragPointer(page, isMobile, { x, y }, { x: x + 24, y: y + 40 }, 8)
     const initialWidth=rulerBeforeZoom.marks[0].rect[2]
     await expect.poll(async()=>Math.abs(((await readScreen(page)).scale?.marks[0].rect[2]??initialWidth)-initialWidth)).toBeGreaterThan(2)
   }
@@ -271,11 +266,12 @@ for (const touchZoom of [false,true]) test('PNG exports only selected visible di
     Object.assign(entry,{previewRGBA,sha256:sha,posts:posts-postStart,downloads:received.length-dlStart})
     write()
     expect(posts-postStart).toBe(1)
-    expect(ack).toBe((d || (s && name!=='hidden'))?'1':null)
+    const includesScale = s && name !== 'hidden'
+    expect(ack).toBe(d || includesScale ? '1' : null)
     if(!d && !s) expect(body).not.toHaveProperty('pngGuides')
     expect((guides?.directions??[]).map((x:{text:string})=>x.text).sort()).toEqual(d?shown.directions.map(x=>x.text).sort():[])
-    expect(guides?.scale?.label?.text??null).toBe(s && name!=='hidden'?shown.scale!.label.text:null)
-    if(s && name!=='hidden') expect(guides.scale.marks).toHaveLength(12)
+    expect(guides?.scale?.label?.text??null).toBe(includesScale?shown.scale!.label.text:null)
+    if(includesScale) expect(guides.scale.marks).toHaveLength(12)
     if(!numeric && guides) expect(guides.frameToken).toBe(body.exportFrameToken)
   }
   expect(posts).toBe(5);expect(received).toHaveLength(5)

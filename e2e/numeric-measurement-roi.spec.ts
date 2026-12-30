@@ -1,3 +1,4 @@
+import { dragPointer } from './support/dragPointer'
 import { confirmWebUpload } from './web-upload'
 import { fixturePath } from './support/fixturePath'
 import { expect, test } from '@playwright/test'
@@ -22,10 +23,7 @@ test('mobile numeric Stack exports a touch-drawn ROI from the active slice', asy
   await page.getByTestId('mobile-tool-measure-rect').tap()
   const box=(await canvas.boundingBox())!
   const x=box.x+box.width*.45,y=box.y+box.height*.45
-  const touch=await page.context().newCDPSession(page)
-  await touch.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y}]})
-  for(let i=1;i<=6;i++) await touch.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:x+i*5,y:y+i*3}]})
-  await touch.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
+  await dragPointer(page, isMobile, { x, y }, { x: x + 30, y: y + 18 }, 6)
   const back=page.getByTestId('mobile-inline-tool-back')
   if(await back.isVisible()) await back.tap()
   await page.getByTestId('mobile-more-button').tap()
@@ -117,7 +115,7 @@ for (const [tool, title] of [['RECT','矩形'], ['ELLIPSE','椭圆']]) {
       return numericExportMeasurements(getSliceViewport(el.dataset.viewId!)!)[0]
     })
     const m = await snapshot()
-    const reference = (outline: number[][]) => JSON.parse(execFileSync(resolve(root!,'.venv/bin/python'), ['-c', `
+    const reference = (outline: ReadonlyArray<readonly number[]>) => JSON.parse(execFileSync(resolve(root!,'.venv/bin/python'), ['-c', `
 import io, json, sys, pydicom
 from pydicom.pixels import apply_modality_lut
 from voxplane.core.measurement_geometry import roi_metrics
@@ -141,7 +139,7 @@ print(json.dumps(dict(Area=m.area_mm2,mean=m.mean,sd=m.std,min=m.minimum,max=m.m
     await page.getByText(title, { exact:true }).click()
     // Inject an oblique display state (the toolbar offers quarter turns). Selection
     // and resizing below always use real pointers and the visible SVG.
-    const expected = await canvas.evaluate(async (el: HTMLCanvasElement, outline: number[][]) => {
+    const expected = await canvas.evaluate(async (el: HTMLCanvasElement, outline: ReadonlyArray<readonly number[]>) => {
       const { applyLocalSliceOperation, getSliceViewport } = await import('/src/rendering/slice/runtime.ts')
       const { displayMatrix, project2 } = await import('/src/rendering/slice/geometry.ts')
       const v = getSliceViewport(el.dataset.viewId!)!

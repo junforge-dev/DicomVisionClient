@@ -123,6 +123,7 @@ const props = withDefaults(
     hideDraftHandles?: boolean
     compactLoading?: boolean
     noticeHost?: HTMLElement | null
+    measurementObstacle?: HTMLElement | null
     isActive?: boolean
     isLoading?: boolean
     loadingLabel?: string
@@ -572,6 +573,7 @@ const shouldShowImageOverlays = computed(() => hasImageContent.value)
 const shouldShowCornerInfo = computed(() => props.showCornerInfo && hasImageContent.value)
 
 const { viewportCornerInfoPreference } = useUiPreferences()
+const colorBar = ref<InstanceType<typeof ViewportPseudocolorBarOverlay> | null>(null)
 const scaleOverlay = ref<InstanceType<typeof ViewportScaleBarOverlay> | null>(null)
 let paintedNumeric: NumericMaskPresentation | undefined
 const cornerOverlay = ref<InstanceType<typeof ViewportCornerOverlay> | null>(null)
@@ -826,7 +828,8 @@ const measurementLabelGuides = useRoiGuideBounds(
         a.annotationId, a.points[0]?.x, a.points[0]?.y, a.points[1]?.x, a.points[1]?.y
       ].join(':'))
     ].join('|')
-  }
+  },
+  () => props.measurementObstacle
 )
 
 const measurementFrame = computed(() => {
@@ -1559,7 +1562,7 @@ watch(
       />
       <ViewerNumericSlice v-if="imageRequest.source.startsWith('slice:')" ref="numericCanvas"
         :source="imageRequest.source" :alt="alt" :corner-insets="cornerOverlay?.cornerInsets"
-        :notice-host="noticeHost" @presented="handlePresentedSlice" />
+        :color-bar-label="colorBar?.upperLabel" :notice-host="noticeHost" @presented="handlePresentedSlice" />
       <video
         v-if="webRtcStream"
         ref="videoRef"
@@ -1643,7 +1646,7 @@ watch(
         :color-override="scaleBarColorOverride"
       />
       <ViewportPseudocolorBarOverlay
-        v-if="shouldShowPseudocolorBar"
+        v-if="shouldShowPseudocolorBar" ref="colorBar"
         :scale-position="scaleOverlay?.metrics"
         :left-orientation="presentedFrame.orientation.left"
         :stage-width="stageSize.width"
@@ -1656,6 +1659,7 @@ watch(
       <ViewportMeasurementOverlay
         v-if="shouldShowImageOverlays && pendingImage == null"
         :viewport-size="stageSize"
+        :mobile-mpr="!!measurementObstacle"
         :label-guides="measurementLabelGuides"
         :label-view-id="presentedLabelViewId"
         :focus-state="getOverlayFocusState('measurement')"

@@ -731,6 +731,46 @@ async function startVersionedWorkspace() {
   return { workspace, events, post, close }
 }
 
+it.each(['waiting', 'active', 'intact', 'displayed', 'primary'] as const)(
+  'replacing a layout source preserves only independently displayed panes (%s)', async state => {
+    const { workspace, events, post, close } = await startVersionedWorkspace()
+    try {
+      const first = workspace.seriesList.value[0]
+      const other = { ...series('pt'), modality: 'PT', dataVersion: 'volume::' + '3'.repeat(64) }
+      workspace.seriesList.value.push(other)
+      const tab = createTab(first, 'Layout')
+      const target = { id: 'right', row: 0, column: 1, rowSpan: 1, columnSpan: 1 }
+      const stable = { id: 'left', row: 0, column: 0, rowSpan: 1, columnSpan: 1,
+        viewId: 'retained', seriesId: 'ct', viewType: 'Stack' as const, imageSrc: 'blob:retained' }
+      tab.layoutSlots = [stable, { ...target, viewId: 'stale', seriesId: 'pt', viewType: 'PET',
+        imageSrc: state === 'displayed' ? 'blob:displayed' : '', seriesTitle: 'old PET', sliceLabel: '1 / 3' }]
+      workspace.viewerTabs.value = [tab]
+      workspace.activeTabKey.value = tab.key
+      workspace.setActiveViewportKey(state === 'active' ? 'right' : 'left')
+      if (state !== 'waiting') events.get('image_error')!({ viewId: 'stale', code: 'source-changed' })
+      const changed = state === 'primary' ? first : other
+      await workspace.applyLoadedDicomSeries({
+        seriesList: [{ ...changed, dataVersion: replacementVersion }], changedSeriesIds: [changed.seriesId]
+      })
+      await vi.dynamicImportSettled()
+      await flushPromises()
+      const closed = post.mock.calls.filter(([url]) => url === '/view/close').map(([, body]) => body)
+      if (state === 'active' || state === 'intact') {
+        expect(workspace.viewerTabs.value).toHaveLength(1)
+        expect(workspace.viewerTabs.value[0].layoutSlots).toEqual([stable, target])
+        expect(workspace.activeTab.value?.key).toBe(tab.key)
+        expect(closed).toEqual([{ viewId: 'stale' }])
+        workspace.dismissStatusToast()
+        events.get('image_error')!({ viewId: 'stale', code: 'source-changed' })
+        expect(workspace.statusToast.value).toBeNull()
+      } else {
+        expect(workspace.viewerTabs.value).toHaveLength(0)
+        expect(closed).toEqual([{ viewId: 'retained' }, { viewId: 'stale' }])
+      }
+    } finally { close() }
+  }
+)
+
 it.each(['changed', 'missing', 'conflict'])('refuses %s series labels after losing a replacement receipt', async reason => {
   const { workspace, post, close } = await startVersionedWorkspace()
   vi.spyOn(console, 'error').mockImplementation(() => {})

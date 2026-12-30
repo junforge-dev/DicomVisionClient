@@ -487,7 +487,7 @@ export async function requestInitialStackFrame(
   const current = () => target === socket && target.connected && target.id === session &&
     target.io.engine === engine && isClientSlicesEnabled()
   const deadline = performance.now() + FIRST_STACK_TRANSFER_LIMIT_MS
-  let timeout: ReturnType<typeof window.setTimeout> | undefined
+  let timeout: number | undefined
   try {
     const accepted = await new Promise<boolean>(resolve => {
       const onTimeout = () => {

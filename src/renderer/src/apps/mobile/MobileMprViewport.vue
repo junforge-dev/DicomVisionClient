@@ -129,6 +129,7 @@ const emit = defineEmits<{
 }>()
 
 const viewportHostRef = ref<HTMLElement | null>(null)
+const referenceToggle = ref<HTMLButtonElement | null>(null)
 const activeTabRef = computed(() => props.activeTab)
 const activeOperationRef = computed(() => props.activeOperation)
 const activeScrollPointer = ref<{ pointerId: number; viewportKey: MprViewportKey; y: number; accumulator: number } | null>(null)
@@ -975,6 +976,7 @@ watch(
         :voi-overlay="ViewportVoiOverlay"
         :viewport-key="viewport.key"
         viewport-class="mobile-mpr-viewport__stage"
+        :measurement-obstacle="isReferenceViewport(viewport.key) ? null : referenceToggle"
         image-class="mobile-mpr-viewport__image"
         :is-active="viewport.key === activeViewport"
         compact-loading
@@ -1067,6 +1069,7 @@ watch(
     </div>
     <button
       type="button"
+      ref="referenceToggle"
       class="mobile-mpr-viewport__reference-toggle"
       :class="{
         'mobile-mpr-viewport__reference-toggle--collapsed': !referenceThumbnailsVisible,

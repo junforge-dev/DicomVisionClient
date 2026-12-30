@@ -279,6 +279,11 @@ describe('Stack position during a slow transfer', () => {
       await advance(200)
       expect(component.get<HTMLElement>('.viewer-slice-position').element.style.top).toBe('98px')
       expect(header.textContent).toBe('')
+      await component.setProps({ colorBarLabel: { top: 120, inset: 120 } })
+      expect(component.get<HTMLElement>('.viewer-slice-position').element.style.left).toBe('120px')
+      expect(header.textContent).toBe('')
+      await component.setProps({ colorBarLabel: undefined })
+      expect(component.get<HTMLElement>('.viewer-slice-position').element.style.left).toBe('')
       // Rotate after a response is decoded but before the superseding
       // request allows another paint. The notice still follows the pane.
       await component.setProps({ source: install(32, 'Stack', 'test', 1).source })

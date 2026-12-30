@@ -1,3 +1,4 @@
+import { dragPointer, visibleCenter } from './support/dragPointer'
 import { confirmWebUpload } from './web-upload'
 import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
@@ -131,29 +132,21 @@ test('coronal freeform SR matches source patient plane and HU', async ({page,isM
   await expect(label).toHaveCount(1)
   const perimeter = async () => Number.parseFloat(await label.locator('span').last().innerText())
   const initialPerimeter = await perimeter()
-  const corner = (await handles.first().boundingBox())!
-  const x = corner.x + corner.width/2, y = corner.y + corner.height/2
+  const { x, y } = await visibleCenter(handles.first())
   const sample = () => path.evaluate((p:SVGPathElement) => Array.from({length:64},(_,i) => {
     const v = p.getPointAtLength(p.getTotalLength()*i/64).matrixTransform(p.getScreenCTM()!)
     return [v.x,v.y]
   }))
   const before = await sample()
-  const touch = isMobile ? await page.context().newCDPSession(page) : null
   const dx = isMobile ? 20 : 7, dy = isMobile ? 12 : 4
-  if (touch) {
-    await touch.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y}]})
-    for(let i=1;i<=4;i++) await touch.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:x+dx*i/4,y:y+dy*i/4}]})
-  } else {
-    await page.mouse.move(x,y); await page.mouse.down()
-    await page.mouse.move(x+7,y+4,{steps:4})
-  }
-  await expect.poll(async () => {
-    const [v] = await sample()
-    return Math.hypot(v[0]-before[0][0]-dx,v[1]-before[0][1]-dy)
-  }).toBeLessThan(1)
-  const preview = await sample()
-  if (touch) await touch.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
-  else await page.mouse.up()
+  const preview = await dragPointer(page, isMobile, { x, y }, { x: x + dx, y: y + dy }, 4, async () => {
+    await expect.poll(async () => {
+      const [v] = await sample()
+      return Math.hypot(v[0]-before[0][0]-dx,v[1]-before[0][1]-dy)
+    }).toBeLessThan(1)
+    return sample()
+  })
+  if (!preview) throw new Error('Missing drag preview')
   // The drag preview can precede the recomputed patient-space measurement.
   // Deselect only after the saved contour reports its new perimeter.
   await expect.poll(async () => Math.abs(await perimeter() - initialPerimeter)).toBeGreaterThan(0)
@@ -247,14 +240,10 @@ test('refused COR handle and copy keep only the confirmed remote contour', async
   await click(.32, .32)
   await expect(handles).toHaveCount(5)
   const original = await path.getAttribute('d')
-  const box = (await handles.first().boundingBox())!
-  const x = box.x + box.width / 2, y = box.y + box.height / 2
-  const touch = await page.context().newCDPSession(page)
+  const { x, y } = await visibleCenter(handles.first())
   reject = true
-  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
-  await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + 20, y: y + 12 }] })
-  await expect(path).not.toHaveAttribute('d', original!)
-  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await dragPointer(page, isMobile, { x, y }, { x: x + 20, y: y + 12 }, 1,
+    () => expect(path).not.toHaveAttribute('d', original!))
   await expect.poll(() => refused).toBe(1)
   await expect(handles).toHaveCount(0)
   await expect(path).toHaveAttribute('d', original!)

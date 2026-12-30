@@ -40,9 +40,9 @@ test('an old PET/CT contact cannot continue registration after the tool was clos
   await contact('touchStart', 0)
   await expect.poll(() => phases).toEqual(['start'])
   // Activate the toolbar independently, keeping the first contact on the viewport.
-  await enable.evaluate(el => el.click())
+  await enable.evaluate((el: HTMLButtonElement) => el.click())
   await expect(translate).toBeDisabled()
-  await enable.evaluate(el => el.click())
+  await enable.evaluate((el: HTMLButtonElement) => el.click())
   await expect(translate).toBeEnabled()
   await contact('touchMove', 26)
   await contact('touchEnd', 26)
@@ -95,7 +95,7 @@ test('short mobile fusion panes leave the display range and transform details re
   }
 })
 
-test('mobile PET references and the collapsed toggle leave all direction markers visible', async ({ page, isMobile }) => {
+test('mobile PET references and the collapsed toggle leave all direction markers visible', async ({ page, isMobile, browserName }) => {
   test.skip(!isMobile)
   test.setTimeout(45_000)
   await page.setViewportSize({ width: 390, height: 844 })
@@ -142,7 +142,16 @@ test('mobile PET references and the collapsed toggle leave all direction markers
     await toggle.tap()
     await expect(switches).toHaveCount(3)
     for (const control of [toggle, ...await switches.all()]) {
-      await expect(control).toBeInViewport({ ratio: 1 })
+      // On WebKit the intersection rectangle can be rounded down to
+      // 82px even when the entire 82.65625px control fits in its pane.
+      if (browserName !== 'webkit') await expect(control).toBeInViewport({ ratio: 1 })
+      await expect.poll(() => control.evaluate(el => {
+        const r = el.getBoundingClientRect()
+        if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return false
+        const x = r.left + r.width/2, y = r.top + r.height/2
+        return [[x, y], [r.left + 1, y], [r.right - 1, y], [x, r.top + 1], [x, r.bottom - 1]]
+          .every(([u, v]) => el.contains(document.elementFromPoint(u, v)))
+      })).toBe(true)
       await expect.poll(() => disjoint(main, control)).toBe(true)
     }
     // In narrow landscape the browser may retarget the release event when

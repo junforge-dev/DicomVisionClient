@@ -9,6 +9,7 @@ import type { DicomUploadProgress, postDicomUpload } from '../../services/typedA
 import { getWorkspaceId, pinWorkspaceRequest } from '../../services/workspaceIdentity'
 
 const props = defineProps<{ isZh: boolean; seriesList?: readonly SeriesSummary[] }>()
+const mayReplaceImages = computed(() => props.seriesList?.some(series => series.isImageSeries))
 const dialog = useTemplateRef<HTMLDialogElement>('dialog')
 const backButton = useTemplateRef<HTMLButtonElement>('backButton')
 const review = shallowRef<{ origin: string; count: number; size: number; retention?: UploadRetention } | null>(null)
@@ -170,6 +171,9 @@ defineExpose({ upload, isOpen })
         <p>{{ isZh
           ? '原文件和相对路径可能含患者信息。请核对服务器，仅上传获准分享的影像。'
           : 'Files and paths may contain patient information. Verify the server and upload only with permission.' }}</p>
+        <p v-if="mayReplaceImages" id="web-upload-replacement">{{ isZh
+          ? '替换影像可能关闭相关视图，请先保存需要保留的结果。'
+          : 'Replacing images may close related views. Save any results you want to keep first.' }}</p>
         <template v-if="review.retention">
           <label class="web-upload__option">
             <input v-model="retainDuplicates" type="checkbox" aria-describedby="web-upload-retain-note" data-testid="web-upload-retain" />
@@ -189,7 +193,8 @@ defineExpose({ upload, isOpen })
         target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">
         {{ isZh ? '在新标签页打开' : 'Open in new tab' }}
       </a>
-      <button v-else-if="!sending" type="button" class="web-upload__submit" data-testid="web-upload-confirm" @click="confirm">
+      <button v-else-if="!sending" type="button" class="web-upload__submit" data-testid="web-upload-confirm"
+        :aria-describedby="mayReplaceImages ? 'web-upload-replacement' : undefined" @click="confirm">
         {{ isZh ? '确认上传' : 'Upload' }}
       </button>
     </footer>

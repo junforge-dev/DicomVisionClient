@@ -101,6 +101,8 @@ const metrics = computed(() => {
   const shift = direction && Math.abs(bottom - roundedStageHeight / 2) < 20
     ? 18 * direction.length : 0
   return {
+    // At 11px, allow 8px per digit and 6px of breathing room beyond the label.
+    upperLabel: { top: top - 7, inset: Math.max(72, left + labelOffset + topLabel.length * 8 + 6) },
     barStyle: {
       width: `${barWidth}px`,
       height: `${barHeight}px`,
@@ -116,6 +118,8 @@ const metrics = computed(() => {
     topLabelStyle: labelStyle
   }
 })
+
+defineExpose({ upperLabel: computed(() => metrics.value?.upperLabel) })
 </script>
 
 <template>

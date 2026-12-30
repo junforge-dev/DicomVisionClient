@@ -63,6 +63,7 @@ function mountMprViewport(
             'measurements',
             'viewportKey',
             'isActive',
+            'measurementObstacle',
             'showCornerInfo',
             'showScaleBar',
             'activeOperation',
@@ -382,6 +383,10 @@ describe('MobileMprViewport', () => {
 
     expect(wrapper.findAll('[data-active-render-surface="true"]')).toHaveLength(3)
     expect(wrapper.findAll('.mobile-mpr-viewport__pane--hidden')).toHaveLength(2)
+    const stages = wrapper.findAllComponents({ name: 'ViewerCanvasStage' })
+    const toggle = wrapper.get('[data-testid="mobile-mpr-reference-toggle"]').element
+    expect(stages.filter(stage => stage.props('measurementObstacle') === toggle).map(stage => stage.props('viewportKey')))
+      .toEqual(['mpr-ax'])
     expect(wrapper.findAll('[data-testid="mobile-mpr-reference-switch"]')).toHaveLength(0)
 
     await wrapper.get('[data-testid="mobile-mpr-reference-toggle"]').trigger('click')

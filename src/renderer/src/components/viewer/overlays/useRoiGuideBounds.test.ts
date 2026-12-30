@@ -3,6 +3,38 @@ import { describe, expect, it, vi } from 'vitest'
 import { useRoiGuideBounds } from './useRoiGuideBounds'
 
 describe('ROI guide bounds', () => {
+  it('tracks the floating reference toggle when it moves without a resize', async () => {
+    const stage = document.createElement('div')
+    const toggle = document.createElement('button')
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue(new DOMRect(20, 120, 390, 394))
+    const position = vi.spyOn(toggle, 'getBoundingClientRect').mockReturnValue(new DOMRect(368, 218, 36, 36))
+    let measure = () => {}
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { measure = callback }
+      observe() {}
+      disconnect() {}
+    })
+    const scope = effectScope()
+    try {
+      const active = ref(true)
+      const guides = scope.run(() => useRoiGuideBounds(() => stage, () => '', () => active.value ? toggle : null))!
+      measure()
+      expect(guides.value).toEqual([{ left: 348, top: 98, width: 36, height: 36 }])
+      position.mockReturnValue(new DOMRect(84, 310, 36, 36))
+      toggle.style.left = '64px'
+      await nextTick()
+      expect(guides.value).toEqual([{ left: 64, top: 190, width: 36, height: 36 }])
+      active.value = false
+      await nextTick()
+      measure()
+      expect(guides.value).toEqual([])
+    } finally {
+      scope.stop()
+      vi.unstubAllGlobals()
+      vi.restoreAllMocks()
+    }
+  })
+
   it('reserves only the displayed text and guide locations in pane coordinates', async () => {
     const stage = document.createElement('div')
     stage.innerHTML = `

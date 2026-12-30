@@ -27,6 +27,8 @@ test('retains an identical subset only while the original series is still select
     ])
     await picker.setFiles(first ? files : files.slice(-1))
     await expect(review).toBeVisible()
+    if (first) await expect(review.locator('#web-upload-replacement')).toHaveCount(0)
+    else await expect(page.getByTestId('web-upload-confirm')).toHaveAccessibleDescription(isMobile ? /替换影像可能关闭相关视图/ : /close related views/)
   }
 
   async function confirm(expectedCount: number) {

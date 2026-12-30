@@ -68,6 +68,7 @@ const props = withDefaults(
   defineProps<{
     labelViewId?: string
     labelGuides?: readonly OverlayRectBounds[]
+    mobileMpr?: boolean
     draftMeasurementMode?: DraftMeasurementMode | null
     draftMeasurement?: MeasurementDraft | null
     focusState?: 'focus' | 'context' | 'neutral'
@@ -375,7 +376,7 @@ const allRenderedMeasurements = computed(() => {
   return [...committedMeasurements, draftMeasurement]
 })
 
-const selectedDraftActionStyle = computed(() => {
+const selectedActions = computed(() => {
   const measurement = renderedDraftMeasurement.value
   if (!measurement || measurement.mode !== 'selected' || !measurement.measurementId) {
     return null
@@ -398,9 +399,38 @@ const selectedDraftActionStyle = computed(() => {
   // Touch browsers expand small button hit areas. Leave room around every edit handle.
   const candidates = [[left,top],[left,minTop],[left,maxTop],[minLeft,minTop],
     [maxLeft,minTop],[minLeft,maxTop],[maxLeft,maxTop]]
-  const [x,y] = candidates.find(([x,y]) => measurement.handlePoints.every(p =>
-    p.x < x-24 || p.x > x+108 || p.y < y-24 || p.y > y+66)) ?? candidates[0]
-  return {left:`${x}px`,top:`${y}px`}
+  const clearHandles = ([x, y]: number[]) => measurement.handlePoints.every(p =>
+    p.x < x - 24 || p.x > x + 108 || p.y < y - 24 || p.y > y + 66)
+  const fallback = candidates.find(clearHandles) ?? candidates[0]
+  // The two 32px controls share a 4px gap, padding and a 1px border.
+  const width = 82, height = 42
+  const viewport = props.viewportSize
+  const guides = props.labelGuides
+  if (props.mobileMpr && measurement.automaticRoi && guides?.length && viewport) {
+    // Keep the buttons above the handles if possible. On a short phone
+    // also try the strip beside the left orientation marker.
+    const mid = (viewport.height - height) / 2 - 3
+    for (const r of guides) {
+      const y = r.top + r.height + 3
+      if (y + height < measurement.automaticRoi.top) candidates.push([left, y])
+      candidates.push([r.left - width - 3, top])
+    }
+    for (const x of guides.map(r => r.left + r.width + 3).sort((a, b) => a - b)) candidates.push([x, mid])
+    const point = candidates.find(([x, y]) => x >= 0 && y >= 0 && x + width <= viewport.width &&
+      y + height <= viewport.height && clearHandles([x, y]) && guides.every(r =>
+        r.left >= x + width + 2 || r.left + r.width <= x - 2 || r.top >= y + height + 2 || r.top + r.height <= y - 2))
+    if (point) return { left: point[0], top: point[1], width, height }
+  }
+  return { left: fallback[0], top: fallback[1], width, height }
+})
+
+const statisticsGuides = computed(() => {
+  const menu = selectedActions.value
+  if (!props.mobileMpr || !menu) return props.labelGuides
+  const handles = renderedDraftMeasurement.value?.handlePoints ?? []
+  return [menu, ...(props.labelGuides ?? []), ...handles.map(p => ({
+    left: p.x - 5, top: p.y - 5, width: 10, height: 10
+  }))]
 })
 
 function getOuterStroke(measurement: RenderedMeasurement): string {
@@ -417,9 +447,16 @@ function compactRoi(measurement: RenderedMeasurement) {
   const { width, height } = props.viewportSize ?? props.imageFrame
   // Keep the same dimensions after dragging a label to a saved anchor.
   const roi = ['rect', 'ellipse', 'freeform'].includes(measurement.toolType)
-  return roi && width < 520 && height >= 300 &&
+  return roi && (props.mobileMpr ? width < 580 && height >= 250 : width < 520 && height >= 300) &&
     measurement.labelLines.length >= 4 && measurement.labelLines.length <= 8
 }
+
+const compactMpr = computed(() => {
+  if (!props.mobileMpr || !props.viewportSize) return
+  const { width, height } = props.viewportSize
+  if (width < 320 || height < 320) return 'short-mpr-roi'
+  if (width < 380) return 'narrow-mpr-roi'
+})
 
 function getLabelClass(measurement: RenderedMeasurement): string {
   const focusClass =
@@ -744,9 +781,10 @@ function labelRows(measurement: RenderedMeasurement) {
       :key="`${measurement.key}-label`"
       v-show="measurement.labelLines.length && measurement.labelStyle"
       class="absolute z-[5] w-max rounded-lg border px-2 text-[12px] shadow-[0_10px_24px_rgba(0,0,0,0.28)] [text-rendering:geometricPrecision] [transform:translateZ(0)]"
-      :class="[getLabelClass(measurement), { 'compact-roi': compactRoi(measurement) }, imageFrame.height < 255 && measurement.labelLines.length > 4
+      :class="[getLabelClass(measurement), { 'compact-roi': compactRoi(measurement) }, compactMpr,
+        imageFrame.height < 255 && measurement.labelLines.length > 4
         ? 'py-0.5 leading-[13px]' : 'py-1 leading-4']"
-      :label-guides="labelGuides"
+      :label-guides="statisticsGuides"
       :automatic-roi="measurement.automaticRoi"
       :viewport-size="viewportSize"
       :placement="measurement.labelStyle"
@@ -792,11 +830,11 @@ function labelRows(measurement: RenderedMeasurement) {
     </svg>
 
     <div
-      v-if="selectedDraftActionStyle"
+      v-if="selectedActions"
       :key="renderedDraftMeasurement?.measurementId ?? undefined"
       class="pointer-events-auto absolute z-[14] inline-flex items-center gap-1 rounded-xl border border-amber-300/45 bg-[rgba(23,14,7,0.97)] px-1.5 py-1 shadow-[0_18px_34px_rgba(0,0,0,0.42)] backdrop-blur"
       :class="props.focusState === 'focus' ? 'ring-1 ring-amber-200/24' : ''"
-      :style="selectedDraftActionStyle"
+      :style="{ left: selectedActions.left + 'px', top: selectedActions.top + 'px' }"
       @pointerdown.stop
       @pointerup.stop
       @pointercancel.stop
@@ -830,6 +868,18 @@ function labelRows(measurement: RenderedMeasurement) {
   width: max(103px, 25%);
   padding: 3px 4px;
   line-height: 13.5px;
+}
+.compact-roi.narrow-mpr-roi {
+  width: 27%;
+  font-size: 11px;
+  line-height: 12px;
+  padding: 2px;
+}
+.compact-roi.short-mpr-roi {
+  width: min(27%, 81px);
+  font-size: 10px;
+  line-height: 10.5px;
+  padding: 1px 2px;
 }
 .compact-roi .roi-stat-unit {
   margin-top: 1px;

@@ -1,6 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
+import MeasurementLabelBox from './MeasurementLabelBox.vue'
 import ViewportMeasurementOverlay from './ViewportMeasurementOverlay.vue'
 
 import { useUiPreferences } from '../../../composables/ui/useUiPreferences'
@@ -194,6 +195,29 @@ describe('ViewportMeasurementOverlay', () => {
     const before = [buttons.style.left, buttons.style.top]
     await wrapper.setProps({ draftMeasurement: { ...draft, labelLines: ['Area: 105 mm²'] } })
     expect([buttons.style.left, buttons.style.top]).toEqual(before)
+    wrapper.unmount()
+  })
+
+  it('keeps the selected mobile MPR menu and reference toggle out of the ROI readout', async () => {
+    const toggle = { left: 348, top: 98, width: 36, height: 36 }
+    const wrapper = mount(ViewportMeasurementOverlay, { props: {
+      mobileMpr: true,
+      viewportSize: { width: 390, height: 394 },
+      imageFrame: { left: 0, top: 0, width: 390, height: 394 },
+      labelGuides: [toggle], draftMeasurementMode: 'selected',
+      draftMeasurement: {
+        measurementId: 'selection', toolType: 'freeform',
+        points: [{ x: .32, y: .32 }, { x: .68, y: .32 }, { x: .68, y: .68 }, { x: .32, y: .68 }],
+        labelLines: ['Area 231.3 mm2', 'Mean 68 HU', 'Min 68 HU', 'Max 68 HU']
+      }
+    } })
+    const menu = wrapper.get('button').element.parentElement!
+    const guides = () => wrapper.getComponent(MeasurementLabelBox).props('labelGuides')
+    expect(guides()?.slice(0, 2)).toEqual([
+      { left: parseFloat(menu.style.left), top: parseFloat(menu.style.top), width: 82, height: 42 }, toggle
+    ])
+    await wrapper.setProps({ draftMeasurementMode: 'moving' })
+    expect(guides()).toEqual([toggle])
     wrapper.unmount()
   })
 

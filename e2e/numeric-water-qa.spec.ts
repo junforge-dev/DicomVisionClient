@@ -1,3 +1,4 @@
+import { dragPointer, visibleCenter } from './support/dragPointer'
 import { confirmWebUpload } from './web-upload'
 import { fixturePath } from './support/fixturePath'
 import { expect, test, type Page } from '@playwright/test'
@@ -539,18 +540,13 @@ test.describe('local water QA reference pair', () => {
     await page.getByRole('button',{name:/关闭报告预览|Close report preview/}).click()
     await close.click()
     const circle = page.locator('[data-qa-air-body]')
-    const b = (await circle.boundingBox())!, x = b.x+b.width/2, y = b.y+b.height/2
-    const touch = await page.context().newCDPSession(page)
+    const { x, y } = await visibleCenter(circle)
     const moved = page.waitForResponse(r=>r.url().endsWith('/qa/water/analyze') && !!r.request().postDataJSON().airPlacement)
-    try {
-      await touch.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y}]})
-      await touch.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:x+4,y:y-2}]})
-      await touch.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
-    } finally { await touch.detach() }
+    await dragPointer(page, isMobile, { x, y }, { x: x + 4, y: y - 2 }, 1)
     expect((await (await moved).json()).status).toBe('ready')
     await expect(report).toBeHidden()
-    const after = (await circle.boundingBox())!
-    expect(Math.hypot(after.x-b.x-4,after.y-b.y+2)).toBeLessThan(1.5)
+    const after = await visibleCenter(circle)
+    expect(Math.hypot(after.x-x-4,after.y-y+2)).toBeLessThan(1.5)
     await page.getByTestId('mobile-more-button').tap()
     await page.getByTestId('mobile-sheet-tab-qa').tap()
     await page.getByTestId('mobile-qa-tool').filter({hasText:/水模 QA|Water phantom/i}).tap()
@@ -561,16 +557,11 @@ test.describe('local water QA reference pair', () => {
     await report.getByLabel(/编辑取样圆|Edit sampling circle/).selectOption('noise')
     await close.tap()
     const noiseCircle = page.locator('[data-qa-roi="noise"] circle')
-    const before = (await noiseCircle.boundingBox())!, nx = before.x+before.width/2, ny = before.y+before.height/2
+    const { x: nx, y: ny } = await visibleCenter(noiseCircle)
     const committed = page.waitForResponse(r=>r.url().endsWith('/qa/water/analyze') && !!r.request().postDataJSON().waterPlacements)
-    const drag = await page.context().newCDPSession(page)
-    try {
-      await drag.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:nx,y:ny}]})
-      await drag.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:nx+4,y:ny+2}]})
-      await drag.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
-    } finally { await drag.detach() }
+    await dragPointer(page, isMobile, { x: nx, y: ny }, { x: nx + 4, y: ny + 2 }, 1)
     expect((await (await committed).json()).status).toBe('ready')
-    await expect.poll(async()=>Math.abs((await noiseCircle.boundingBox())!.x-before.x-4)).toBeLessThan(1)
+    await expect.poll(async()=>Math.abs((await visibleCenter(noiseCircle)).x-nx-4)).toBeLessThan(1)
     await expect(report).toBeHidden()
     const openWaterTools = async(p:Page) => {
       await p.getByTestId('mobile-more-button').tap()

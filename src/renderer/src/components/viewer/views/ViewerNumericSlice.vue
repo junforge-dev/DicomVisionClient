@@ -16,6 +16,7 @@ const props = defineProps<{
   alt?: string
   cornerInsets?: { top: number; bottom: number }
   noticeHost?: HTMLElement | null
+  colorBarLabel?: { top: number; inset: number }
 }>()
 const emit = defineEmits<{ presented: [source: string, presentation: NumericMaskPresentation] }>()
 const { viewerCopy } = useUiLocale()
@@ -43,10 +44,18 @@ const failureFrame = shallowRef<SliceHeader | null>(null)
 const paneWidth = ref(0)
 const paneHeight = ref(0)
 const noticeTop = computed(() => Math.max(paneHeight.value < 320 ? 36 : 64, props.cornerInsets?.top ?? 0))
-// Keep a two-line notice above the probe point, clear of the direction
-// marker, lower corners and scale. Small mobile panes can use their own header.
-const tight = computed(() => paneWidth.value < 260 ||
-  noticeTop.value + 42 > Math.min(paneHeight.value / 2 - 12, paneHeight.value - (props.cornerInsets?.bottom ?? 0) - 34))
+// In short mobile panes, place the notice beside the ramp's upper value.
+const rampInset = computed(() => props.noticeHost && props.colorBarLabel && noticeTop.value + 42 > props.colorBarLabel.top
+  ? props.colorBarLabel.inset : 0)
+const noticeStyle = computed(() => ({
+  top: noticeTop.value + 'px',
+  left: rampInset.value ? rampInset.value + 'px' : undefined,
+  maxWidth: rampInset.value ? `calc(100% - ${rampInset.value + 8}px)` : undefined
+}))
+// Keep clear of the probe point, direction marker, lower corners and scale.
+// A narrow notice beside a precision label may need a third line.
+const tight = computed(() => paneWidth.value < 260 || paneWidth.value - rampInset.value < 160 ||
+  noticeTop.value + (rampInset.value ? 48 : 42) > Math.min(paneHeight.value / 2 - 12, paneHeight.value - (props.cornerInsets?.bottom ?? 0) - 34))
 const downloadTimedOut = ref(false)
 const sourceChanged = ref(false)
 const failedAt = computed(() => {
@@ -232,9 +241,10 @@ onBeforeUnmount(() => {
   <span
     v-else-if="noticeText"
     role="status"
-    :style="{ top: noticeTop + 'px' }"
-    :class="[tight ? 'px-1 py-0.5 text-[11px] leading-[14px]' : 'px-3 py-1 text-xs',
+    :style="noticeStyle"
+    :class="[rampInset ? 'right-2 mx-auto' : 'left-1/2 -translate-x-1/2 max-w-[calc(100%-1rem)]',
+             tight || rampInset ? 'px-1 py-0.5 text-[11px] leading-[14px]' : 'px-3 py-1 text-xs',
              notice ? 'viewer-slice-position' : downloadTimedOut ? 'viewer-slice-timeout' : 'viewer-slice-failure']"
-    class="pointer-events-none absolute left-1/2 z-[4] w-max max-w-[calc(100%-1rem)] -translate-x-1/2 rounded-lg border border-[var(--theme-border-soft)] bg-[var(--theme-surface-panel-solid)] text-center font-medium tabular-nums text-[var(--theme-text-primary)]"
+    class="pointer-events-none absolute z-[4] w-max rounded-lg border border-[var(--theme-border-soft)] bg-[var(--theme-surface-panel-solid)] text-center font-medium tabular-nums text-[var(--theme-text-primary)]"
   >{{ noticeText }}</span>
 </template>

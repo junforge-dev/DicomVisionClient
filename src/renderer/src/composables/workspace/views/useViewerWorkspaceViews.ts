@@ -6869,6 +6869,38 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     activateTab(tabKey)
   }
 
+  // A drop which never displayed a frame has no image state to transfer.
+  // Retire its exact binding, leaving the independently loaded primary pane
+  // in place. Displayed or dependent views still follow normal retirement.
+  function clearWithdrawnLayoutSlots(retired: ReadonlySet<string>): void {
+    if (!retired.size) return
+    for (const tab of options.viewerTabs.value) {
+      const slots = tab.layoutSlots
+      if (tab.viewType !== 'Layout' || !slots || retired.has(tab.seriesId)) continue
+      const anchor = slots.find(slot => slot.seriesId === tab.seriesId && slot.viewId &&
+        slot.imageSrc && !staleSourceViews.has(slot.viewId))
+      if (!anchor) continue
+      const withdrawn = slots.filter(slot => slot.seriesId && retired.has(slot.seriesId))
+      if (!withdrawn.length || withdrawn.some(slot => !isLayoutStackSlot(slot) || slot.imageSrc ||
+          !slot.viewId || slot.changedSourceViewId !== slot.viewId)) continue
+      layoutOpenRequests.cancel(tab.key)
+      const emptied = new Set(withdrawn.map(slot => slot.id))
+      const layoutSlots = slots.map(slot => {
+        if (!emptied.has(slot.id)) return slot
+        cancelLayoutSlotRequest(tab.key, slot.id)
+        const { id, row, column, rowSpan, columnSpan } = slot
+        return { id, row, column, rowSpan, columnSpan }
+      })
+      const refocus = options.activeTabKey.value === tab.key && emptied.has(options.activeViewportKey.value)
+      options.viewerTabs.value = options.viewerTabs.value.map(item => item.key !== tab.key ? item : {
+        ...item, layoutSlots, ...transferLayoutDrawings(item, layoutSlots),
+        ...(refocus && { petInfo: anchor.petInfo ?? null, petSeriesDisplayPending: null })
+      })
+      if (refocus) options.activeViewportKey.value = anchor.id
+      releaseDiscardedLayoutSlotViews(slots, layoutSlots)
+    }
+  }
+
   function removeSeries(seriesId: string): void {
     petSeriesDisplayStates.delete(seriesId)
     fourDManifestRequests.delete(seriesId)
@@ -6906,6 +6938,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     retireWorkspace,
     failInitialStackFrame,
     markSourceChanged,
+    clearWithdrawnLayoutSlots,
     closeTab,
     closeOtherTabs,
     ensureMprVolumeView,

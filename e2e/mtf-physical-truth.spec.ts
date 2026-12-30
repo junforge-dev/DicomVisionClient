@@ -1,3 +1,4 @@
+import { dragPointer } from './support/dragPointer'
 import { confirmWebUpload } from './web-upload'
 import { serverPython, serverRoot } from './support/checkoutPaths'
 import { fixturePath } from './support/fixturePath'
@@ -248,9 +249,10 @@ test('point MTF on a CT bead preserves both source-axis frequencies', async ({pa
   }).toBeLessThan(.01)
   if (process.env.VITE_CLIENT_SLICE_RENDERING === '1') {
     await image.evaluate(async el=>{
-      // @ts-expect-error Vite module in the running renderer
       const {applyLocalSliceOperation} = await import('/src/rendering/slice/runtime.ts')
-      applyLocalSliceOperation({viewId:(el as HTMLElement).dataset.viewId,opType:'transform2d',
+      const viewId = el.dataset.viewId
+      if (!viewId) throw new Error('MTF image is not bound to a view')
+      applyLocalSliceOperation({viewId,opType:'transform2d',
         rotationDegrees:37,hor_flip:true,zoom:1.2,x:48,y:-27})
     })
     const bounds = (await image.boundingBox())!
@@ -308,14 +310,8 @@ test('touch-created MTF is bound to the acquired source frame', async ({page, is
   await page.getByTestId('mobile-qa-tool').filter({hasText:'MTF'}).tap()
   const box = (await image.boundingBox())!
   const response = page.waitForResponse(r => r.url().endsWith('/view/mtf/analyze'))
-  const touch = await page.context().newCDPSession(page)
-  for (const [type, fraction] of [['touchStart',.42],['touchMove',.5],['touchMove',.58]] as const) {
-    await touch.send('Input.dispatchTouchEvent',{type,touchPoints:[
-      {x:box.x+fraction*box.width,y:box.y+fraction*box.height}
-    ]})
-  }
-  await touch.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
-  await touch.detach()
+  const point = (fraction: number) => ({ x: box.x + fraction*box.width, y: box.y + fraction*box.height })
+  await dragPointer(page, isMobile, point(.42), point(.58), 2)
   const result = await response
   expect(result.request().postDataJSON().sourceRegion?.pixelCorners).toHaveLength(2)
   const {metrics} = await result.json()
