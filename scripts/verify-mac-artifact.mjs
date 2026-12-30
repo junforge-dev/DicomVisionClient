@@ -1,11 +1,11 @@
-import { mkdtemp, readFile, rm, rmdir } from 'node:fs/promises'
-import { existsSync, statSync } from 'node:fs'
+import { lstat, mkdtemp, readFile, realpath, rm, rmdir } from 'node:fs/promises'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { compareApps, describeApp } from './mac-bundle-contents.mjs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   assertMacOS,
-  clientRoot,
   getExpectedMacArtifactPath,
   getHostMacArch,
   getPackageVersion,
@@ -36,7 +36,7 @@ function parseArgs() {
       parsed.notarized = (args[index + 1] ?? '').toLowerCase() === 'yes'
       index += 1
     } else if (arg === '--smoke') {
-      parsed.smoke = (args[index + 1] ?? 'auto').toLowerCase()
+      parsed.smoke = (args[index + 1] ?? '').toLowerCase()
       index += 1
     }
   }
@@ -144,23 +144,38 @@ function shouldRunSmoke(args) {
   return args.arch === getHostMacArch()
 }
 
-async function runSmokeTest(appPath) {
-  // Launch Services can report success even when the child fails to start.
-  // The app writes a receipt only after its embedded service has also stopped.
-  const profile = await mkdtemp(join(tmpdir(), 'dicomvision-startup-'))
+export function checkSmokeLaunch(profile, args, env) {
+  const roots = [env.HOME, env.CFFIXED_USER_HOME, env.TMPDIR, env.DICOM_VISION_USER_DATA_DIR,
+    env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME, env.XDG_DATA_HOME]
+  const profiles = args.filter(arg => arg.startsWith('--user-data-dir'))
+  if (!isAbsolute(profile) || !args.includes('--smoke-test') || env.DICOM_VISION_DESKTOP_SMOKE !== '1'
+    || profiles.length !== 1 || profiles[0] !== '--user-data-dir=' + profile
+    || roots.some(path => path !== profile)) {
+    throw new Error('Missing or inconsistent isolated reader startup settings')
+  }
+}
+
+export async function runSmokeTest(appPath) {
+  // Launch Services may drop the environment or arguments and launch the normal
+  // reader. Pass both directly to this copy, with a second profile override for Chromium.
+  const executable = join(await realpath(appPath), 'Contents', 'MacOS', 'DicomVision')
+  if (!(await lstat(executable)).isFile() || (await realpath(executable)) !== executable) {
+    throw new Error('Expected a regular reader executable inside the verified bundle')
+  }
+  const profile = await mkdtemp(join(await realpath(tmpdir()), 'dicomvision-startup-'))
   try {
-    run('/usr/bin/open', [
-      '-gnW',
-      '--env', 'DICOM_VISION_DESKTOP_SMOKE=1',
-      '--env', 'DICOM_VISION_SERVER_ORIGIN=',
-      '--env', 'DICOM_VISION_USER_DATA_DIR=' + profile,
-      '--env', 'HOME=' + profile,
-      '--env', 'CFFIXED_USER_HOME=' + profile,
-      '--env', 'TMPDIR=' + profile,
-      '--env', 'NO_PROXY=localhost,127.0.0.1,::1',
-      ...(process.env.VOXPLANE_TEST_SCREEN ? ['--env', 'VOXPLANE_TEST_SCREEN=' + process.env.VOXPLANE_TEST_SCREEN] : []),
-      appPath, '--args', '--smoke-test'
-    ], { timeoutMs: 120000 })
+    const args = ['--smoke-test', '--user-data-dir=' + profile, '--disable-background-networking']
+    const env = {
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      HOME: profile, CFFIXED_USER_HOME: profile, TMPDIR: profile,
+      XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile, XDG_DATA_HOME: profile,
+      DICOM_VISION_DESKTOP_SMOKE: '1', DICOM_VISION_USER_DATA_DIR: profile,
+      DICOM_VISION_SERVER_ORIGIN: '', NO_PROXY: 'localhost,127.0.0.1,::1',
+      ...(process.env.VOXPLANE_TEST_SCREEN ? { VOXPLANE_TEST_SCREEN: process.env.VOXPLANE_TEST_SCREEN } : {})
+    }
+    checkSmokeLaunch(profile, args, env)
+    run(executable, args, { cwd: profile, env, timeoutMs: 120000 })
+    // The reader only writes this receipt after its own backend has stopped.
     const version = await readFile(join(profile, 'reader-startup.ok'), 'utf8').catch(() => '')
     if (version !== getPackageVersion()) throw new Error('Packaged reader startup was not confirmed')
     console.log('Verified packaged reader startup and backend shutdown')
@@ -169,32 +184,36 @@ async function runSmokeTest(appPath) {
   }
 }
 
-const args = parseArgs()
-assertMacOS()
+async function main() {
+  const args = parseArgs()
+  assertMacOS()
 
-const artifactPath = (ext) => {
-  const archPath = getExpectedMacArtifactPath(args.arch, ext)
-  return existsSync(archPath) ? archPath : resolve(outputRoot, `DicomVision-${getPackageVersion()}-Setup.${ext}`)
-}
-const dmgPath = artifactPath('dmg')
-const zipPath = artifactPath('zip')
-assertFileExists(dmgPath, 'macOS DMG artifact')
-assertFileExists(zipPath, 'macOS ZIP artifact')
-
-const extracted = await mkdtemp(join(tmpdir(), 'dicomvision-zip-'))
-try {
-  run('ditto', ['-x', '-k', zipPath, extracted])
-  const zipApp = join(extracted, 'DicomVision.app')
-  verifyAppBundle(zipApp, args)
-  const contents = describeApp(zipApp)
-  const builtAppPath = findBuiltAppPath(args.arch)
-  if (builtAppPath) {
-    verifyAppBundle(builtAppPath, args)
-    compareApps(contents, describeApp(builtAppPath))
+  const artifactPath = (ext) => {
+    const archPath = getExpectedMacArtifactPath(args.arch, ext)
+    return existsSync(archPath) ? archPath : resolve(outputRoot, `DicomVision-${getPackageVersion()}-Setup.${ext}`)
   }
-  await verifyDmg(dmgPath, args, contents)
-  if (shouldRunSmoke(args)) await runSmokeTest(zipApp)
-  console.log(`Verified macOS artifacts for ${args.arch} (${contents.size} entries)`)
-} finally {
-  await rm(extracted, { recursive: true, force: true })
+  const dmgPath = artifactPath('dmg')
+  const zipPath = artifactPath('zip')
+  assertFileExists(dmgPath, 'macOS DMG artifact')
+  assertFileExists(zipPath, 'macOS ZIP artifact')
+
+  const extracted = await mkdtemp(join(tmpdir(), 'dicomvision-zip-'))
+  try {
+    run('ditto', ['-x', '-k', zipPath, extracted])
+    const zipApp = join(extracted, 'DicomVision.app')
+    verifyAppBundle(zipApp, args)
+    const contents = describeApp(zipApp)
+    const builtAppPath = findBuiltAppPath(args.arch)
+    if (builtAppPath) {
+      verifyAppBundle(builtAppPath, args)
+      compareApps(contents, describeApp(builtAppPath))
+    }
+    await verifyDmg(dmgPath, args, contents)
+    if (shouldRunSmoke(args)) await runSmokeTest(zipApp)
+    console.log(`Verified macOS artifacts for ${args.arch} (${contents.size} entries)`)
+  } finally {
+    await rm(extracted, { recursive: true, force: true })
+  }
 }
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await main()
