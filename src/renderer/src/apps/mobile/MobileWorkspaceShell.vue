@@ -6321,7 +6321,8 @@ onBeforeUnmount(() => {
       @close="isLocalAiOpen = false"
     />
 
-    <WebUploadReview ref="uploadReview" :is-zh="isZh" :series-list="mobileSeriesList" />
+    <WebUploadReview :key="viewer.workspaceEpoch?.value" ref="uploadReview" :is-zh="isZh"
+      :series-list="mobileSeriesList" :get-upload-view-groups="viewer.getUploadViewGroups" />
     <component
       :is="MobileSettingsOverlay"
       v-if="MobileSettingsOverlay"

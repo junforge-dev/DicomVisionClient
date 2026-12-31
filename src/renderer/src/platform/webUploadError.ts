@@ -1,5 +1,9 @@
 // A transport error may contain form data, server traces, or paths with patient identifiers.
 export function webUploadError(error: unknown, isZh: boolean): string {
+  if (error instanceof Error && error.message === 'Upload view protection unavailable') {
+    return isZh ? '无法保护所有已打开的视图，已停止上传。请保留此页，在新标签页上传。'
+      : 'Upload stopped because some open views could not be protected. Keep this tab open and upload in a new tab.'
+  }
   if (error instanceof Error && error.message === 'Upload selection changed') {
     return isZh ? '已载入的序列发生变化，请重新选择原片并确认。'
       : 'The loaded series changed. Select the originals again and confirm the upload.'

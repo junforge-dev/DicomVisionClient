@@ -4,7 +4,7 @@ import type {
   FusionRegistrationExportRequest as ExportRegistration, FusionRegistrationArtifactExportRequest as DownloadRegistration
 } from '@shared/generated/backendApi'
 import { api } from './api'
-import { beginDicomRegistration, validateUploadRetention, type UploadRetention } from './dicomRegistration'
+import { beginDicomRegistration, encodeUploadViewGroups, validateUploadRetention, type UploadRetention, type UploadViewGroup } from './dicomRegistration'
 import { DICOM_METADATA_COPY_ROOT, dicomMetadataCopyFileName } from '../constants/dicomMetadataCopy'
 
 type ApiOperationKey = keyof ApiOperations
@@ -320,9 +320,11 @@ export async function postDicomUpload(
   files: DicomUploadItem[],
   config?: AxiosRequestConfig,
   onProgress?: (progress: DicomUploadProgress) => void,
-  retention?: UploadRetention
+  retention?: UploadRetention,
+  viewGroups?: readonly UploadViewGroup[]
 ): Promise<LoadFolderResponse> {
   const formData = new FormData()
+  if (viewGroups?.length) formData.append('uploadViewGroups', encodeUploadViewGroups(viewGroups))
   if (retention) {
     validateUploadRetention(retention, config?.baseURL)
     formData.append('retainedSeriesIds', JSON.stringify(retention.seriesIds))

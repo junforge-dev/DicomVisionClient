@@ -1361,6 +1361,27 @@ describe('Stack layout changes before initial pixels arrive', () => {
 })
 
 describe('useViewerWorkspaceViews tab lifecycle', () => {
+  it('protects upload view groups across background tabs but skips synthetic views and a withdrawn empty slot', () => {
+    const [a,b,one,two,three,four] = Array.from({length:6},(_,i) => '00000000-0000-4000-9000-' + String(i).padStart(12,'0'))
+    const tab = { ...createStackTab(), seriesId:a, viewId:one }
+    const compare: ViewerTabItem = { ...tab, key:'compare', viewType:'CompareStack', viewId:'local-only',
+      compareSeriesIds:{'compare-a':a, 'compare-b':b}, compareViewIds:{'compare-a':two,'compare-b':three} }
+    const layout = createAnnotatedLayoutTab()
+    layout.seriesId=a
+    Object.assign(layout.layoutSlots![0], {seriesId:a,viewId:four})
+    Object.assign(layout.layoutSlots![1], {seriesId:b,viewId:one,imageSrc:'',changedSourceViewId:one})
+    const {views,viewerTabs} = createLifecycleHarness([tab,compare,layout],tab.key)
+    const expected = { seriesIds:[a,b], viewIds:[two,three], hasLocalEdits:false }
+    expect(views.getUploadViewGroups()).toEqual([expected])
+    viewerTabs.value[2].layoutSlots![1].imageSrc='blob:shown'
+    expect(views.getUploadViewGroups()).toEqual([expected,{seriesIds:[a,b],viewIds:[four,one],hasLocalEdits:false}])
+    viewerTabs.value[2].layoutSlots![1].imageSrc=''
+    viewerTabs.value[2].layoutSlots![1].changedSourceViewId=undefined
+    expect(views.getUploadViewGroups()).toHaveLength(2)
+    views.closeTab('compare')
+    expect(views.getUploadViewGroups()).toHaveLength(1)
+  })
+
   it.each([640, 0])('starts the first remote Stack resize immediately only for a ready surface (width %i)', async width => {
     const mode = vi.spyOn(imagingModeController, 'isClientSliceModeActive').mockReturnValue(false)
     const stage = createSingleViewportStage(width, 420)

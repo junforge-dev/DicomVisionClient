@@ -15,7 +15,8 @@ import { imagingModeController } from '../../../rendering/modes/imagingMode'
 import { getCurrentScope, nextTick, onScopeDispose, watch, type ComputedRef, type Ref } from 'vue'
 import type { LocalAiTarget } from '../../segmentation/useLocalAi'
 import { VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
-import { copySliceDisplays, getSliceViewport, invalidateCachedSeries, resizeSliceViewport } from '../../../rendering/slice/runtime'
+import { copySliceDisplays, getSliceViewport, hasLocalSliceEdits, invalidateCachedSeries, resizeSliceViewport } from '../../../rendering/slice/runtime'
+import { isUploadViewId, type UploadViewGroup } from '../../../services/dicomRegistration'
 import { getBackendOrigin, onApiBaseURLChange, resolveBackendAssetUrl } from '../../../services/apiBase'
 import { getWorkspaceId, onWorkspaceIdRotation, pinWorkspaceRequest, workspaceHeaders } from '../../../services/workspaceIdentity'
 import { stripVolumeCornerInfo } from '../../ui/viewportCornerInfo'
@@ -6869,6 +6870,15 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     activateTab(tabKey)
   }
 
+  function layoutAnchor(tab: ViewerTabItem): ViewerLayoutSlot | undefined {
+    return tab.layoutSlots?.find(slot => slot.seriesId === tab.seriesId && slot.viewId &&
+      slot.imageSrc && !staleSourceViews.has(slot.viewId))
+  }
+
+  function withdrawnSlot(slot: ViewerLayoutSlot): boolean {
+    return isLayoutStackSlot(slot) && !slot.imageSrc && !!slot.viewId && slot.changedSourceViewId === slot.viewId
+  }
+
   // A drop which never displayed a frame has no image state to transfer.
   // Retire its exact binding, leaving the independently loaded primary pane
   // in place. Displayed or dependent views still follow normal retirement.
@@ -6877,12 +6887,10 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     for (const tab of options.viewerTabs.value) {
       const slots = tab.layoutSlots
       if (tab.viewType !== 'Layout' || !slots || retired.has(tab.seriesId)) continue
-      const anchor = slots.find(slot => slot.seriesId === tab.seriesId && slot.viewId &&
-        slot.imageSrc && !staleSourceViews.has(slot.viewId))
+      const anchor = layoutAnchor(tab)
       if (!anchor) continue
       const withdrawn = slots.filter(slot => slot.seriesId && retired.has(slot.seriesId))
-      if (!withdrawn.length || withdrawn.some(slot => !isLayoutStackSlot(slot) || slot.imageSrc ||
-          !slot.viewId || slot.changedSourceViewId !== slot.viewId)) continue
+      if (!withdrawn.length || !withdrawn.every(withdrawnSlot)) continue
       layoutOpenRequests.cancel(tab.key)
       const emptied = new Set(withdrawn.map(slot => slot.id))
       const layoutSlots = slots.map(slot => {
@@ -6901,6 +6909,32 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     }
   }
 
+  function tabSeriesIds(tab: ViewerTabItem, slots = tab.layoutSlots): string[] {
+    return [
+      tab.seriesId, tab.tagParentSeriesId, tab.fusionSeriesIds?.ctSeriesId, tab.fusionSeriesIds?.petSeriesId,
+      ...Object.values(tab.compareSeriesIds ?? {}),
+      ...(slots ?? []).map(slot => slot.seriesId),
+      ...(tab.fourDPhaseItems ?? []).map(phase => phase.seriesId)
+    ].filter((id): id is string => Boolean(id))
+  }
+
+  function getUploadViewGroups(): UploadViewGroup[] {
+    const groups: UploadViewGroup[] = []
+    for (const tab of options.viewerTabs.value) {
+      const ids = getTabViewIds(tab)
+      // A locally generated viewport may own an arrow but has no server UUID.
+      const hasLocalEdits = ids.some(id => hasLocalSliceEdits(id, tab.key === options.activeTabKey.value))
+      const viewIds = ids.filter(isUploadViewId)
+      if (!viewIds.length && !hasLocalEdits) continue
+      // A confirmed empty slot can be replaced without closing its anchor.
+      const slots = tab.viewType === 'Layout' && layoutAnchor(tab)
+        ? tab.layoutSlots?.filter(slot => !withdrawnSlot(slot)) : tab.layoutSlots
+      const seriesIds = [...new Set(tabSeriesIds(tab, slots))]
+      if (seriesIds.length > 1 || hasLocalEdits) groups.push({ seriesIds, viewIds, hasLocalEdits })
+    }
+    return groups
+  }
+
   function removeSeries(seriesId: string): void {
     petSeriesDisplayStates.delete(seriesId)
     fourDManifestRequests.delete(seriesId)
@@ -6912,16 +6946,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     delete nextSeriesCornerInfoMap[seriesId]
     options.seriesCornerInfoMap.value = nextSeriesCornerInfoMap
 
-    const relatedTabs = options.viewerTabs.value.filter(
-      (item) =>
-        item.seriesId === seriesId ||
-        item.tagParentSeriesId === seriesId ||
-        item.fusionSeriesIds?.ctSeriesId === seriesId ||
-        item.fusionSeriesIds?.petSeriesId === seriesId ||
-        Object.values(item.compareSeriesIds ?? {}).includes(seriesId) ||
-        item.layoutSlots?.some(slot => slot.seriesId === seriesId) ||
-        item.fourDPhaseItems?.some(phase => phase.seriesId === seriesId)
-    )
+    const relatedTabs = options.viewerTabs.value.filter(item => tabSeriesIds(item).includes(seriesId))
     relatedTabs.forEach((tab) => closeTab(tab.key))
 
     if (options.selectedSeriesId.value === seriesId) {
@@ -6939,6 +6964,7 @@ export function useViewerWorkspaceViews(options: ViewerWorkspaceViewsOptions) {
     failInitialStackFrame,
     markSourceChanged,
     clearWithdrawnLayoutSlots,
+    getUploadViewGroups,
     closeTab,
     closeOtherTabs,
     ensureMprVolumeView,

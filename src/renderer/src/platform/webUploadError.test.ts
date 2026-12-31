@@ -1,6 +1,12 @@
 import { expect, it } from 'vitest'
 import { webUploadError } from './webUploadError'
 
+it('keeps the original tab open when view protection limits are exceeded', () => {
+  const failure = new Error('Upload view protection unavailable')
+  expect(webUploadError(failure, true)).toContain('新标签页')
+  expect(webUploadError(failure, false)).toContain('Keep this tab open')
+})
+
 it('asks for renewed confirmation when the reviewed series list changed', () => {
   const error = new Error('Upload selection changed')
   expect(webUploadError(error, true)).toContain('重新选择')

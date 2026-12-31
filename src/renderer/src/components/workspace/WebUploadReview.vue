@@ -3,24 +3,28 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, useTemplateRef, w
 import type { AxiosError } from 'axios'
 import { webUploadTransport } from '../../services/webUploadTransport'
 import type { LoadFolderResponse, SeriesSummary } from '@shared/generated/backendApi'
-import { uploadRetention, type UploadRetention } from '../../services/dicomRegistration'
+import { uploadRetention, type UploadRetention, type UploadViewGroup } from '../../services/dicomRegistration'
 import { viewerRuntime, type DicomUploadItem } from '../../platform/runtime'
 import type { DicomUploadProgress, postDicomUpload } from '../../services/typedApi'
 import { getWorkspaceId, pinWorkspaceRequest } from '../../services/workspaceIdentity'
 
-const props = defineProps<{ isZh: boolean; seriesList?: readonly SeriesSummary[] }>()
+const props = defineProps<{
+  isZh: boolean
+  seriesList?: readonly SeriesSummary[]
+  getUploadViewGroups?: () => UploadViewGroup[]
+}>()
 const mayReplaceImages = computed(() => props.seriesList?.some(series => series.isImageSeries))
 const dialog = useTemplateRef<HTMLDialogElement>('dialog')
 const backButton = useTemplateRef<HTMLButtonElement>('backButton')
 const review = shallowRef<{ origin: string; count: number; size: number; retention?: UploadRetention } | null>(null)
 const retainDuplicates = ref(true)
 const sending = ref(false)
-const freshTab = ref('')
+const freshTab = shallowRef<{ url: string; protectsEdits: boolean } | null>(null)
 const isOpen = computed(() => Boolean(review.value || freshTab.value))
 // Confirm disappears during the request. A conflict replaces the contents of
 // the same modal, so the browser won't run its initial focus algorithm again.
-watch(freshTab, url => {
-  if (url && dialog.value?.open && document.activeElement === document.body) {
+watch(freshTab, conflict => {
+  if (conflict && dialog.value?.open && document.activeElement === document.body) {
     backButton.value?.focus({ preventScroll: true })
   }
 }, { flush: 'post' })
@@ -51,7 +55,7 @@ function cancel(): void {
   active?.abort()
   if (freshTab.value) {
     dialog.value?.close?.()
-    freshTab.value = ''
+    freshTab.value = null
   }
 }
 
@@ -113,20 +117,27 @@ async function upload(
     const progress = (event: DicomUploadProgress) => {
       if (request === active && !request.signal.aborted) updateProgress(event)
     }
-    const result = selected ? await send(files, config, progress, selected) : await send(files, config, progress)
+    // Sample after confirmation and ownership checks, even if retention was unchecked.
+    const groups = props.getUploadViewGroups?.()
+    const result = groups?.length
+      ? await send(files, config, progress, selected, groups)
+      : selected ? await send(files, config, progress, selected) : await send(files, config, progress)
     if (request.signal.aborted || getWorkspaceId() !== owner) return null
     const latest = await viewerRuntime.getBackendStatus()
     return request.signal.aborted || latest.origin !== origin || getWorkspaceId() !== owner ? null : result
   } catch (error) {
     if (request.signal.aborted) return null
-    const response = (error as AxiosError<{ detail?: { code?: string } }> | null)?.response
+    const response = (error as AxiosError<{ detail?: { code?: string; reason?: string } }> | null)?.response
     if (response?.status !== 409 || response.data?.detail?.code !== 'upload-source-conflict'
       || !['https:', 'http:'].includes(location.protocol)) throw error
     // A reload retains this workspace. Keep only the local app URL while
     // the dialog remains open. Release the file selection and request now.
     const latest = await viewerRuntime.getBackendStatus()
     if (request.signal.aborted || latest.origin !== origin || getWorkspaceId() !== owner) return null
-    freshTab.value = location.origin + location.pathname
+    freshTab.value = {
+      url: location.origin + location.pathname,
+      protectsEdits: response.data.detail.reason === 'view-edits'
+    }
     return null
   } finally {
     ownerSignal?.removeEventListener('abort', cancel)
@@ -151,7 +162,10 @@ defineExpose({ upload, isOpen })
     <h2 v-if="freshTab" id="web-upload-heading">{{ isZh ? '影像来源冲突' : 'Conflicting image sources' }}</h2>
     <h2 v-else id="web-upload-heading">{{ isZh ? '上传到影像服务器' : 'Upload to imaging server' }}</h2>
     <div v-if="freshTab" class="web-upload__content" role="alert">
-      <p>{{ isZh
+      <p v-if="freshTab.protectsEdits">{{ isZh
+        ? '载入这批文件会关闭带有测量或标注的视图，已停止载入。请保留当前标签页，核对原片后在新标签页选择完整序列。两个标签页使用不同的服务端工作区。'
+        : 'Loading these files would close a view with measurements or annotations. Keep this tab open. Check the originals and select the full series in a new tab with a separate server workspace.' }}</p>
+      <p v-else>{{ isZh
         ? '同一影像标识对应不同版本的文件。当前影像未变。请核对原片，在新标签页选择完整序列。'
         : 'Files with the same image ID differ. Your images are unchanged. Check the originals and select the full series in a new tab.' }}</p>
     </div>
@@ -189,7 +203,7 @@ defineExpose({ upload, isOpen })
       <button ref="backButton" autofocus type="button" data-testid="web-upload-cancel" @click="cancel">
         {{ freshTab ? (isZh ? '返回' : 'Back') : sending ? (isZh ? '停止等待' : 'Stop waiting') : (isZh ? '取消' : 'Cancel') }}
       </button>
-      <a v-if="freshTab" :href="freshTab" class="web-upload__submit" data-testid="web-upload-open-tab"
+      <a v-if="freshTab" :href="freshTab.url" class="web-upload__submit" data-testid="web-upload-open-tab"
         target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">
         {{ isZh ? '在新标签页打开' : 'Open in new tab' }}
       </a>

@@ -34,6 +34,30 @@ export interface UploadRetention {
   seriesIds: string[]
 }
 
+export interface UploadViewGroup {
+  seriesIds: string[]
+  viewIds: string[]
+  hasLocalEdits: boolean
+}
+
+// These are registration IDs, never DICOM UIDs, paths or drawing contents.
+export const isUploadViewId = (id: string): boolean => seriesUUID.test(id)
+const uploadSeriesId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:::phase::[0-9]{1,10})?$/
+
+export function encodeUploadViewGroups(groups: readonly UploadViewGroup[]): string {
+  const invalid = () => { throw new Error('Upload view protection unavailable') }
+  if (groups.length > 128) invalid()
+  let count = 0
+  const json = JSON.stringify(groups.map(({ seriesIds, viewIds, hasLocalEdits }) => {
+    count += seriesIds.length + viewIds.length
+    if (count > 2048 || !seriesIds.length || (!viewIds.length && !hasLocalEdits) || typeof hasLocalEdits !== 'boolean' ||
+        !seriesIds.every(id => uploadSeriesId.test(id)) || !viewIds.every(isUploadViewId)) invalid()
+    return { seriesIds, viewIds, hasLocalEdits }
+  }))
+  if (new TextEncoder().encode(json).byteLength > 128 * 1024) invalid()
+  return json
+}
+
 /** Only server-issued references from a reviewed upload in this workspace may be reused. */
 export function uploadRetention(visible: readonly SeriesSummary[], baseURL: string): UploadRetention | undefined {
   if (!applied?.uploads.size || applied.owner !== owner(baseURL) || applied.owner !== owner()) return

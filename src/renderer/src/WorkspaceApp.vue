@@ -665,7 +665,8 @@ const handleDicomFileDrop = (event: DragEvent): void => {
           @window-control="handleWindowControl"
         />
       </div>
-      <WebUploadReview v-if="viewer.viewerPlatform === 'web'" :key="viewer.workspaceEpoch?.value" ref="uploadReview" :is-zh="isZh" :series-list="viewer.seriesList.value" />
+      <WebUploadReview v-if="viewer.viewerPlatform === 'web'" :key="viewer.workspaceEpoch?.value" ref="uploadReview" :is-zh="isZh"
+        :series-list="viewer.seriesList.value" :get-upload-view-groups="viewer.getUploadViewGroups" />
       <footer v-if="shouldShowIcpFooter" class="app-icp-footer">
         <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">{{ siteLabel }}</a>
       </footer>

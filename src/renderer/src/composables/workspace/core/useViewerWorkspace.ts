@@ -13,7 +13,7 @@ import { registrationTarget } from '../export/fusionRegistrationSource'
 import { useFusionRegistrationLoad } from '../export/useFusionRegistrationLoad'
 import { useSessionRegistrationSave } from '../export/useSessionRegistrationSave'
 import { getWorkspaceId, onWorkspaceIdRotation, pinWorkspaceRequest } from '../../../services/workspaceIdentity'
-import { acknowledgeRegistration, currentRegistration, onDicomRegistrationStart } from '../../../services/dicomRegistration'
+import { acknowledgeRegistration, currentRegistration, onDicomRegistrationStart, type UploadViewGroup } from '../../../services/dicomRegistration'
 import { invalidateApiSession } from '../../../services/apiBase'
 import { createDicomLoadNotices } from './dicomLoadNotices'
 import { webUploadError } from '../../../platform/webUploadError'
@@ -389,6 +389,7 @@ interface ViewerWorkspaceState {
   openLayoutView: (template: ViewerLayoutTemplate) => Promise<void>
   openView: (viewType: ViewType) => Promise<void>
   removeSeries: (seriesId: string) => void
+  getUploadViewGroups: () => UploadViewGroup[]
   selectSeries: (seriesId: string) => void
   selectedSeriesId: Ref<string>
   seriesList: Ref<FolderSeriesItem[]>
@@ -6944,14 +6945,14 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
       if (!reviewWebUpload) throw new Error('Upload review unavailable')
       const valid = () => !signal.aborted && owner.workspace === getWorkspaceId() && owner.origin === backendOrigin.value
       if (!valid()) return null
-      const result = await reviewWebUpload(source.files, owner.origin, (files, request, progress, retention) => {
+      const result = await reviewWebUpload(source.files, owner.origin, (files, request, progress, retention, groups) => {
         if (!valid()) throw new Error('workspace-changed')
         feedback?.start()
         return postDicomUpload(files, request, event => {
           if (!valid() || request?.signal?.aborted) return
           progress?.(event)
           feedback?.progress(event)
-        }, retention)
+        }, retention, groups)
       }, signal)
       return valid() ? result : null
     }
@@ -7161,6 +7162,7 @@ export function useViewerWorkspace(reviewWebUpload?: ReviewWebUpload): ViewerWor
     openSeriesCompare: openSeriesCompareWithBackend,
     openView: openViewWithHangingProtocol,
     removeSeries: views.removeSeries,
+    getUploadViewGroups: views.getUploadViewGroups,
     retryMontageDisplayConfig: views.retryMontageDisplayConfig,
     selectSeries: views.selectSeries,
     selectedSeriesId,

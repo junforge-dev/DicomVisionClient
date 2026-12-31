@@ -18,6 +18,7 @@ export interface Body_upload_dicom_files_api_v1_dicom_upload_post {
   files: string[]
   relativePaths?: string[] | null
   retainedSeriesIds?: string | null
+  uploadViewGroups?: string | null
 }
 
 export interface CornerInfoPayload {

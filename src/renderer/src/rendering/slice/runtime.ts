@@ -21,7 +21,7 @@ import { localCrosshair, localFusionProjection, localOrientation, localScaleBar 
 import { dragScalarWindow, hasPetSample, initialDisplay, isPetLayer, resetScalarWindow, scalarWindowFunction, sourceWindowFunction, type LayerDisplay, type SliceDisplay } from './display'
 import { clearSliceRendererCache, slicePixelRatio } from './renderer'
 import { clearNumericAnnotations, editNumericAnnotation, hasNumericAnnotations, numericAnnotationOverlays } from './annotations'
-import { applyNumericMeasurement, cancelNumericMeasurementDraft, clearNumericMeasurements, editNumericStackMeasurement, hasStackWorkspaceMeasurements,
+import { applyNumericMeasurement, cancelNumericMeasurementDraft, clearNumericMeasurements, editNumericStackMeasurement, hasStackWorkspaceMeasurements, hasVolatileMeasurements,
   numericMeasurementOverlays, onMeasurementStorageError, republishNumericMeasurementDraft, type StackMeasurementEdit } from './measurements'
 import { imagingModeController } from '../modes/imagingMode'
 import { defaultTransform, displayMatrix, rasterTransform, retainPhysicalScale, roundTiesToEven, screenToPatient, type Affine2 } from './geometry'
@@ -259,6 +259,10 @@ function measurementRefresh(view:SliceViewport) {
 export function clearStackWorkspaceMeasurementDraft(viewId: string): void {
   measurementDrafts.delete(viewId)
   cancelNumericMeasurementDraft(viewId)
+}
+export function hasLocalSliceEdits(viewId: string, active = true): boolean {
+  const view = viewports.get(viewId)
+  return hasNumericAnnotations(viewId) || Boolean(view && hasVolatileMeasurements(view, active))
 }
 export function releaseSliceViewport(viewId: string): void {
   clearNumericAnnotations(viewId)

@@ -116,6 +116,44 @@ function putPlane(...args: Parameters<typeof plane>) {
   resizeSliceViewport(args[0], 320, 240)
 }
 
+it('sends upload protection for an off-slice local arrow without exposing a client-only view ID', async () => {
+  const sid = '00000000-0000-4000-9000-000000000001'
+  const viewId = 'local-preview'
+  vi.spyOn(viewerRuntime, 'getBackendStatus').mockResolvedValue({
+    ready: false, starting: false, error: null, origin: 'http://127.0.0.1:18081'
+  })
+  vi.spyOn(viewerRuntime, 'chooseFolder').mockResolvedValue({ kind: 'files', files: [
+    { file: new File(['dicom'], 'image.dcm'), relativePath: 'image.dcm' }
+  ] })
+  const sent: FormData[] = []
+  vi.spyOn(api, 'post').mockImplementation(async (url, data) => {
+    if (url === '/dicom/upload') sent.push(data as FormData)
+    return { data: { seriesList: [] } }
+  })
+  let workspace!: ReturnType<typeof useViewerWorkspace>
+  const wrapper = mount(defineComponent({ setup() {
+    workspace = useViewerWorkspace((files, _origin, send, signal) =>
+      send(files, { signal }, undefined, undefined, workspace.getUploadViewGroups()))
+    return () => null
+  } }))
+  try {
+    workspace.connectionState.value = 'connected'
+    workspace.seriesList.value = [series(sid)]
+    workspace.viewerTabs.value = [tab(sid, { viewId, viewType: 'Stack' })]
+    putPlane(viewId, sid, 0)
+    expect(workspace.getUploadViewGroups()).toEqual([])
+    applyLocalSliceOperation({ viewId, opType: 'annotation', subOpType: 'arrow', actionType: 'end',
+      annotationId: 'one', text: 'private', points: [{x:.4,y:.4},{x:.6,y:.6}] })
+    putPlane(viewId, sid, 1)
+    const groups = [{ seriesIds: [sid], viewIds: [], hasLocalEdits: true }]
+    expect(workspace.getUploadViewGroups()).toEqual(groups)
+    await workspace.chooseFolder()
+    expect(sent[0]?.get('uploadViewGroups')).toBe(JSON.stringify(groups))
+    applyLocalSliceOperation({ viewId, opType: 'reset', subOpType: 'annotations' })
+    expect(workspace.getUploadViewGroups()).toEqual([])
+  } finally { wrapper.unmount(); clearSliceViewports() }
+})
+
 it('releases only the numeric views owned by the unmounted workspace', () => {
   vi.spyOn(viewerRuntime, 'getBackendStatus').mockResolvedValue({
     ready: false, starting: false, error: null, origin: 'http://127.0.0.1:18081'

@@ -94,6 +94,40 @@ describe('api service URL helpers', () => {
     expect(eligible()).toBeUndefined()
   })
 
+  it('encodes upload view groups independently of retention and sends only the identity fields', async () => {
+    const sid = '00000000-0000-4000-9000-000000000001'
+    const id = '00000000-0000-4000-9000-000000000002'
+    const group = { seriesIds: [sid, sid + '::phase::0'], viewIds: [id], hasLocalEdits: false }
+    const sent: FormData[] = []
+    const adapter = vi.fn(async config => {
+      sent.push(config.data)
+      return { status: 200, statusText: 'OK', headers: {}, config, data: {} }
+    })
+    const files = [{ file: new File(['test'], 'i.dcm'), relativePath: 'i.dcm' }]
+    const local = { ...group, text: 'private note' }
+    await postDicomUpload(files, { adapter }, undefined, undefined, [local])
+    expect(sent[0].get('retainedSeriesIds')).toBeNull()
+    expect(sent[0].get('uploadViewGroups')).toBe(JSON.stringify([group]))
+    await postDicomUpload(files, { adapter }, undefined, undefined, [])
+    expect(sent[1].get('uploadViewGroups')).toBeNull()
+  })
+
+  it('rejects invalid or excessive upload view groups without dispatching partial protection', async () => {
+    const ids = Array.from({length: 2048}, (_, i) => '00000000-0000-4000-9000-' + String(i).padStart(12, '0'))
+    const group = { seriesIds: [ids[0]], viewIds: [ids[1]], hasLocalEdits: true }
+    const adapter = vi.fn(async () => ({status:200,statusText:'OK',data:null,headers:{},config:{} as never}))
+    const files = [{ file: new File(['test'], 'i.dcm'), relativePath: 'i.dcm' }]
+    for (const groups of [
+      [{ ...group, viewIds: ['local-preview'] }],
+      [{ ...group, seriesIds: ['not-registered'] }],
+      Array(129).fill(group),
+      [{ ...group, viewIds: ids }]
+    ]) {
+      await expect(postDicomUpload(files, {adapter}, undefined, undefined, groups)).rejects.toThrow('Upload view protection unavailable')
+    }
+    expect(adapter).not.toHaveBeenCalled()
+  })
+
   it('never sends prior uploads after a server switch, even after returning to the same address', () => {
     resetWorkspaceIdentityForTest('retention-switch')
     const base = getApiBaseURL()

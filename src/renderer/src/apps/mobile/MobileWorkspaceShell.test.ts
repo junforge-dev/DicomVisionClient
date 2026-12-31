@@ -1,6 +1,7 @@
 import { computed, nextTick, provide, ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { UploadViewGroup } from '../../services/dicomRegistration'
 import { STACK_OPERATION_PREFIX, VIEW_OPERATION_TYPES } from '@shared/viewerConstants'
 import { createDefaultVolumeRenderConfig } from '../../composables/workspace/volume/volumeRenderConfig'
 import MobileWorkspaceApp from './MobileWorkspaceApp.vue'
@@ -551,6 +552,7 @@ function createMockViewer() {
     isViewLoading: ref(false),
     openLayoutView: vi.fn(),
     openSeriesCompare: vi.fn(),
+    getUploadViewGroups: vi.fn((): UploadViewGroup[] => []),
     openPetCtFusion: vi.fn(),
     openKeySlice: vi.fn<ReturnType<typeof useKeySliceNavigation>['openKeySlice']>(),
     openSeriesView: vi.fn(),
@@ -1381,9 +1383,11 @@ describe('MobileWorkspaceShell', () => {
     else expect(mockViewer.statusToast.value).toBeNull()
   })
 
-  it('loads a local folder from the mobile entry and opens the first Stack series', async () => {
+  it.each([true, false])('loads a local folder with upload protection when needed, protected=%s', async protect => {
     const file = new File(['dicom'], 'image.dcm', { type: 'application/dicom' })
     const series = createSeries()
+    const groups = [{ seriesIds: ['00000000-0000-4000-9000-000000000001'], viewIds: [], hasLocalEdits: true }]
+    if (protect) mockViewer.getUploadViewGroups.mockReturnValue(groups)
     chooseFolderMock.mockResolvedValue({
       kind: 'files',
       files: [{ file, relativePath: 'image.dcm' }]
@@ -1401,12 +1405,14 @@ describe('MobileWorkspaceShell', () => {
     expect(chooseFolderMock).toHaveBeenCalledWith('folder')
     expect(postDicomUploadMock).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="web-upload-origin"]').text()).toBe('http://backend.test')
+    expect(mockViewer.getUploadViewGroups).not.toHaveBeenCalled()
     await wrapper.get('[data-testid="web-upload-confirm"]').trigger('click')
     await flushPromises()
     expect(postDicomUploadMock).toHaveBeenCalledWith(
       [{ file, relativePath: 'image.dcm' }],
       expect.objectContaining({ baseURL: 'http://backend.test/api/v1', signal: expect.any(AbortSignal) }),
-      expect.any(Function)
+      expect.any(Function),
+      ...(protect ? [undefined, groups] : [])
     )
     expect(mockViewer.openSeriesView).toHaveBeenCalledWith('series-1', 'Stack', { useHangingProtocol: false })
   })

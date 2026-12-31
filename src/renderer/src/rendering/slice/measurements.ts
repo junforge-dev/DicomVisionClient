@@ -81,6 +81,20 @@ export function hasStackWorkspaceMeasurements(view: SliceViewport): boolean {
   try { return stackMeasurementSnapshot(view.frame.header).rows.length !== 0 } catch { return true }
 }
 
+// Drafts and imported overlays are not committed records. Only probe a
+// store already bound to this view, without reading background documents.
+export function hasVolatileMeasurements(view: SliceViewport, active: boolean): boolean {
+  const { header } = view.frame
+  if (!records.get(header.viewId)?.size) return false
+  const key = measurementSeriesKey(header)
+  if (!key) return true
+  try {
+    return active ? localStorage.getItem(key) === null : !(key in localStorage)
+  } catch {
+    return true
+  }
+}
+
 function validRecord(value: unknown): value is Record {
   if (!value || typeof value !== 'object') return false
   const item = value as Record

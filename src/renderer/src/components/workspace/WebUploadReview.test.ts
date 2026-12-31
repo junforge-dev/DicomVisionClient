@@ -19,12 +19,14 @@ describe('Web upload confirmation', () => {
   })
 
   const id = '00000000-0000-4000-9000-000000000001'
-  it.each([true, false])('offers an isolated local tab for a source conflict, zh=%s', async isZh => {
+  it.each([
+    [true, false], [false, false], [true, true], [false, true]
+  ])('offers an isolated local tab for a source conflict, zh=%s, edits=%s', async (isZh, edits) => {
     const previous = location.href
     history.replaceState(null, '', '/m/?token=private#private')
     const wrapper = mount(WebUploadReview, { props: { isZh } })
     try {
-      const error = { response: { status: 409, data: { detail: { code: 'upload-source-conflict', path: 'private' } } } }
+      const error = { response: { status: 409, data: { detail: { code: 'upload-source-conflict', reason: edits ? 'view-edits' : 'private', path: 'private' } } } }
       const send = vi.fn<typeof postDicomUpload>().mockRejectedValue(error)
       const result = wrapper.vm.upload(selected, origin, send).catch(e => e)
       await flushPromises()
@@ -35,6 +37,8 @@ describe('Web upload confirmation', () => {
         href: location.origin + '/m/', target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer'
       })
       expect(wrapper.text()).toContain(isZh ? '核对' : 'Check')
+      expect(link.text()).toContain(isZh ? '在新标签页打开' : 'Open in new tab')
+      expect(wrapper.text().includes(isZh ? '测量' : 'measurements')).toBe(edits)
       expect(wrapper.html()).not.toContain('private')
       expect(wrapper.find('[data-testid="web-upload-confirm"]').exists()).toBe(false)
       expect(await result).toBeNull()
@@ -89,7 +93,9 @@ describe('Web upload confirmation', () => {
 
   it.each([true, false])('requires an explicit review of eligible duplicates, retain=%s', async keep => {
     const data = register(1)
-    const wrapper = mount(WebUploadReview, { props: { isZh: true, seriesList: data.seriesList } })
+    const groups = [{ seriesIds: [id], viewIds: ['00000000-0000-4000-9000-000000000002'], hasLocalEdits: true }]
+    const getUploadViewGroups = vi.fn(() => groups)
+    const wrapper = mount(WebUploadReview, { props: { isZh: true, seriesList: data.seriesList, getUploadViewGroups } })
     const send = vi.fn<typeof postDicomUpload>().mockResolvedValue(data)
     const result = wrapper.vm.upload(selected, origin, send)
     await flushPromises()
@@ -100,9 +106,12 @@ describe('Web upload confirmation', () => {
     expect(wrapper.text()).not.toContain(id)
     expect(wrapper.text()).not.toContain('private')
     if (!keep) await checkbox.setValue(false)
+    expect(getUploadViewGroups).not.toHaveBeenCalled()
     await wrapper.get('[data-testid="web-upload-confirm"]').trigger('click')
     await result
     expect(send.mock.calls[0][3]).toEqual(keep ? { revision: data.registrationRevision, seriesIds: [id] } : undefined)
+    expect(getUploadViewGroups).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0][4]).toEqual(groups)
   })
 
   it('does not silently replace files when the selected series is removed during the dialog', async () => {
@@ -120,7 +129,8 @@ describe('Web upload confirmation', () => {
   })
 
   it.each(['server', 'workspace'])('sends nothing if the %s changed before confirmation', async change => {
-    const wrapper = mount(WebUploadReview, { props: { isZh: false } })
+    const getUploadViewGroups = vi.fn(() => [])
+    const wrapper = mount(WebUploadReview, { props: { isZh: false, getUploadViewGroups } })
     const send = vi.fn<typeof postDicomUpload>()
     const result = wrapper.vm.upload(selected, origin, send)
     await flushPromises()
@@ -134,6 +144,7 @@ describe('Web upload confirmation', () => {
     await wrapper.get('[data-testid="web-upload-confirm"]').trigger('click')
     await rejected
     expect(send).not.toHaveBeenCalled()
+    expect(getUploadViewGroups).not.toHaveBeenCalled()
     expect(wrapper.find('dialog').exists()).toBe(false)
     wrapper.unmount()
   })

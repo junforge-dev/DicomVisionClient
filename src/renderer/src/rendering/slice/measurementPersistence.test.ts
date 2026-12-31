@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { acceptSlice, applyLocalSliceOperation, clearSliceViewports, getSliceViewport, releaseSliceViewport, resizeSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from './runtime'
+import { acceptSlice, applyLocalSliceOperation, clearSliceViewports, getSliceViewport, hasLocalSliceEdits, releaseSliceViewport, resizeSliceViewport, slicePresentation, subscribeSliceErrors, subscribeSlices } from './runtime'
 import { numericExportMeasurements } from './measurements'
 import { captureMeasurementCsv, captureNumericExport } from './export'
 import { findHandleIndexAtPoint, isMeasurementHit, isValidMeasurement } from '../../composables/measurements/measurementGeometry'
@@ -32,6 +32,33 @@ beforeEach(() => { localStorage.clear(); clearSliceViewports() })
 afterEach(() => { vi.restoreAllMocks(); localStorage.clear(); clearSliceViewports() })
 
 describe('persistent numeric measurements', () => {
+  it('keeps upload protection across slices only for committed in-memory drawings', () => {
+    open()
+    draw()
+    expect(hasLocalSliceEdits('first')).toBe(false)
+    const arrow = { viewId: 'first', opType: 'annotation', subOpType: 'arrow', annotationId: 'a',
+      points: [{x:.4,y:.4},{x:.6,y:.6}] } as const
+    applyLocalSliceOperation({ ...arrow, points: [...arrow.points], actionType:'end' })
+    expect(hasLocalSliceEdits('first')).toBe(true)
+    const other = open(header('first', '1.2.3.5'))
+    expect(slicePresentation(other).annotations).toEqual([])
+    expect(hasLocalSliceEdits('first')).toBe(true)
+    open()
+    applyLocalSliceOperation({ ...arrow, points: [...arrow.points], actionType:'delete' })
+    expect(hasLocalSliceEdits('first')).toBe(false)
+    const missing = header('second')
+    delete missing.metadata.studyInstanceUid
+    open(missing)
+    expect(hasLocalSliceEdits('second')).toBe(false)
+    draw('second')
+    expect(hasLocalSliceEdits('second')).toBe(true)
+    applyLocalSliceOperation({viewId:'second',opType:'reset',subOpType:'measurements'})
+    expect(hasLocalSliceEdits('second')).toBe(false)
+    draw('second')
+    releaseSliceViewport('second')
+    expect(hasLocalSliceEdits('second')).toBe(false)
+  })
+
   it.each(['Stack', 'PET', 'AX', 'FusionOverlayAxial'])('keeps an unfinished angle out of storage and export on %s', type => {
     const h = type === 'Stack' || type === 'PET' ? header() : volume('first', 'a', type)
     h.metadata.viewType = type
@@ -524,11 +551,29 @@ describe('persistent numeric measurements', () => {
     view.display.transform = { zoom: 3, pan: [93, -71], rotation: 37, flipX: true, flipY: false }
     expect(numericExportMeasurements(view)).toEqual(before)
   })
+  it('checks only key presence for background measurements without reading stored vectors', () => {
+    open()
+    draw()
+    const read = vi.spyOn(Storage.prototype, 'getItem')
+    expect(hasLocalSliceEdits('first', false)).toBe(false)
+    localStorage.removeItem(measurementSeriesKey(header())!)
+    expect(hasLocalSliceEdits('first', false)).toBe(true)
+    expect(read).not.toHaveBeenCalled()
+  })
+  it.each(['clear', 'deny'])('adds upload protection when a committed vector loses storage access: %s', mode => {
+    open()
+    draw()
+    expect(hasLocalSliceEdits('first')).toBe(false)
+    if (mode === 'clear') localStorage.clear()
+    else vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('disabled') })
+    expect(hasLocalSliceEdits('first')).toBe(true)
+  })
   it('reports quota errors without silently committing unsaved geometry', () => {
     const view = open(), errors: string[] = []
     const stop = subscribeSliceErrors(error => errors.push(error.message))
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('QuotaExceededError') })
     draw(); expect(slicePresentation(view).measurements).toEqual([])
+    expect(hasLocalSliceEdits('first')).toBe(false)
     expect(errors.at(-1)).toContain('Unable to save measurement'); stop()
   })
   it('preserves corrupt storage and refuses to overwrite it', () => {
