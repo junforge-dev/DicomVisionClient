@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { expect, test } from '@playwright/test'
 import { serverPython, serverRoot } from './support/checkoutPaths'
-import { confirmWebUpload } from './web-upload'
+import { confirmWebUpload, pickSeriesFiles } from './web-upload'
 
 test('an inclusive CT upper limit binds to its physical region through a save and reopen', async ({ page, isMobile }, info) => {
   const commands: Array<Record<string, unknown>> = []
@@ -54,9 +54,7 @@ write_ct_series(Path(sys.argv[1]), pixels, spacing_zyx_mm=(2., 2., 2.))
     await page.locator('.app-initial-locale').getByRole('button', { name: /简体中文/ }).click()
     await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
   }
-  const chooser = page.waitForEvent('filechooser')
-  await (isMobile ? page.getByTestId('mobile-load-local') : page.getByRole('button', { name: /上传文件夹/ })).click()
-  await (await chooser).setFiles(source)
+  await pickSeriesFiles(page, source, 31, isMobile)
   await confirmWebUpload(page, isMobile)
   if (isMobile) {
     await page.getByTestId('mobile-open-mpr').click()

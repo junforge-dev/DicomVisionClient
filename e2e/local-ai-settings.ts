@@ -3,9 +3,13 @@ import { expect, type Locator, type Page, type Response } from '@playwright/test
 export async function openLocalAiSettings(page: Page) {
   await page.getByRole('button', {name: /打开设置|Open Settings/}).first().click()
   const group = page.getByTestId('settings-group-dataSource')
-  if (await group.getAttribute('aria-expanded') !== 'true') await group.click()
-  await page.getByTestId('settings-section-localAi').click()
-  return page.getByTestId('local-ai-settings')
+  const expanded = await group.getAttribute('aria-expanded')
+  if (expanded !== 'true') await group.click()
+  // Without PACS this group opens its only section directly.
+  if (expanded !== null) await page.getByTestId('settings-section-localAi').click()
+  const panel = page.getByTestId('local-ai-settings')
+  await expect(panel).toBeVisible()
+  return panel
 }
 
 export async function probeLocalRuntime(page: Page, button: Locator, path: string) {

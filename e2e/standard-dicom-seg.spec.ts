@@ -1,4 +1,4 @@
-import { confirmWebUpload } from './web-upload'
+import { confirmWebUpload, pickDicomFiles } from './web-upload'
 import { expect, test, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
@@ -28,9 +28,14 @@ async function openEditor(page: Page, prepare?: () => Promise<void>, folder = fi
   await page.getByRole('button', { name: /简体中文/ }).click()
   await prepare?.()
   await page.getByRole('button', { name: '上传 DICOM', exact: true }).click()
-  const pick = page.waitForEvent('filechooser')
-  await page.getByRole('button', { name: /上传文件夹/ }).click()
-  await (await pick).setFiles(folder)
+  if (folder === fixture) {
+    const sources = Array.from({ length: 5 }, (_, i) => resolve(fixture, 'source', i + '.dcm'))
+    await pickDicomFiles(page, [...sources, resolve(fixture, 'seg/source-seg.dcm')], false)
+  } else {
+    const pick = page.waitForEvent('filechooser')
+    await page.getByRole('button', { name: /上传文件夹/ }).click()
+    await (await pick).setFiles(folder)
+  }
   await confirmWebUpload(page)
   const card = page.locator('.series-list-card').filter({ has: page.locator('.series-modality-chip', { hasText: /^SEG$/ }) })
   await card.locator('button').first().dblclick()
