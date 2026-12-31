@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      SERVER_SHA: 'b7b35343d48f2b5282517fce1ae6bc5f21a09ce6'
+      SERVER_SHA: '1b95d52c45ffefbc9faa1e1e41f15cb88919c8c6'
     steps:
       - name: Require a disposable hosted runner
         run: test "$RUNNER_ENVIRONMENT" = github-hosted

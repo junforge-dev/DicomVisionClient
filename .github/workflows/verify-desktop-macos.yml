@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 55
     env:
       ARCH: ${{ matrix.arch }}
-      SERVER_SHA: 'b7b35343d48f2b5282517fce1ae6bc5f21a09ce6'
+      SERVER_SHA: '1b95d52c45ffefbc9faa1e1e41f15cb88919c8c6'
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       ELECTRON_MIRROR: https://github.com/electron/electron/releases/download/
       npm_config_electron_mirror: https://github.com/electron/electron/releases/download/
