@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { fixturePath } from './support/fixturePath'
+import { expectMobilePacs, mobileSourceActions } from './support/mobileSources'
 import { confirmWebUpload, pickSeriesFiles } from './web-upload'
 
 test.beforeEach(async ({ isMobile }) => {
@@ -56,9 +57,10 @@ async function fullHeightReading(page: Page) {
 test('a single study opens unobscured and both MPR references stay usable after rotation', async ({ page }) => {
   await page.setViewportSize({ width: 568, height: 320 })
   await page.goto('/m')
-  for (const action of ['mobile-load-demo', 'mobile-load-files', 'mobile-load-local', 'mobile-open-pacs']) {
+  for (const action of mobileSourceActions) {
     await fullyReachable(page.getByTestId(action))
   }
+  await expect(page.getByTestId('mobile-open-pacs')).toHaveCount(expectMobilePacs ? 1 : 0)
   await uploadStudy(page)
   const header = page.getByTestId('mobile-title-series-button')
   await expect(header).toBeVisible()

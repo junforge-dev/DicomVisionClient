@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { fixturePath } from './support/fixturePath'
+import { expectMobilePacs, mobileSourceActions } from './support/mobileSources'
 import { confirmWebUpload } from './web-upload'
 
 test('a closed mobile series can be reopened by touch or keyboard after rotation', async ({ page, isMobile }) => {
@@ -91,7 +92,8 @@ test.describe('unavailable server sample', () => {
     await expect(locale).toHaveAccessibleName('中文')
     expect(requests).toEqual([])
     const actions = page.locator('.mobile-shell__source-actions button')
-    await expect(actions).toHaveCount(4)
+    await expect(actions).toHaveCount(mobileSourceActions.length)
+    await expect(page.getByTestId('mobile-open-pacs')).toHaveCount(expectMobilePacs ? 1 : 0)
     await expect(actions.first()).toHaveClass(/mobile-shell__source-action--primary/)
     await expect(page.locator('.mobile-shell__source-action--primary')).toHaveCount(1)
     for (const [width, height] of [[568, 320], [320, 568]]) {
