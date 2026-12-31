@@ -376,6 +376,10 @@ const allRenderedMeasurements = computed(() => {
   return [...committedMeasurements, draftMeasurement]
 })
 
+// In landscape the side tools and reference panes can leave less than
+// one third of the screen for the primary plane.
+const splitMprReadout = computed(() => props.mobileMpr && props.viewportSize && props.viewportSize.width < 220)
+
 const selectedActions = computed(() => {
   const measurement = renderedDraftMeasurement.value
   if (!measurement || measurement.mode !== 'selected' || !measurement.measurementId) {
@@ -409,13 +413,23 @@ const selectedActions = computed(() => {
   if (props.mobileMpr && measurement.automaticRoi && guides?.length && viewport) {
     // Keep the buttons above the handles if possible. On a short phone
     // also try the strip beside the left orientation marker.
+    // Leave the strip above the contour for the two-column readout.
+    // Try the gap below the scale and beside the lower-left corner first.
+    if (splitMprReadout.value) {
+      const bottom = measurement.automaticRoi.top + measurement.automaticRoi.height
+      for (const r of guides) {
+        const y = r.top + r.height + 3
+        if (y > bottom) candidates.unshift([viewport.width - width - 3, y])
+      }
+    }
     const mid = (viewport.height - height) / 2 - 3
     for (const r of guides) {
       const y = r.top + r.height + 3
       if (y + height < measurement.automaticRoi.top) candidates.push([left, y])
       candidates.push([r.left - width - 3, top])
     }
-    for (const x of guides.map(r => r.left + r.width + 3).sort((a, b) => a - b)) candidates.push([x, mid])
+    const gap = viewport.height < 250 ? 2 : 3
+    for (const x of guides.map(r => r.left + r.width + gap).sort((a, b) => a - b)) candidates.push([x, mid])
     const point = candidates.find(([x, y]) => x >= 0 && y >= 0 && x + width <= viewport.width &&
       y + height <= viewport.height && clearHandles([x, y]) && guides.every(r =>
         r.left >= x + width + 2 || r.left + r.width <= x - 2 || r.top >= y + height + 2 || r.top + r.height <= y - 2))
@@ -447,13 +461,17 @@ function compactRoi(measurement: RenderedMeasurement) {
   const { width, height } = props.viewportSize ?? props.imageFrame
   // Keep the same dimensions after dragging a label to a saved anchor.
   const roi = ['rect', 'ellipse', 'freeform'].includes(measurement.toolType)
-  return roi && (props.mobileMpr ? width < 580 && height >= 250 : width < 520 && height >= 300) &&
+  // The reference strip can reduce the primary MPR pane below 250px.
+  // Keep the smaller card when expanding it so the slice number stays readable.
+  return roi && (props.mobileMpr ? width < 580 : width < 520 && height >= 300) &&
     measurement.labelLines.length >= 4 && measurement.labelLines.length <= 8
 }
 
 const compactMpr = computed(() => {
   if (!props.mobileMpr || !props.viewportSize) return
   const { width, height } = props.viewportSize
+  if (splitMprReadout.value) return 'short-mpr-roi split-mpr-roi'
+  if (height < 250) return 'short-mpr-roi shallow-mpr-roi'
   if (width < 320 || height < 320) return 'short-mpr-roi'
   if (width < 380) return 'narrow-mpr-roi'
 })
@@ -881,7 +899,17 @@ function labelRows(measurement: RenderedMeasurement) {
   line-height: 10.5px;
   padding: 1px 2px;
 }
+.compact-roi.shallow-mpr-roi {
+  width: min(23%, 81px);
+}
+.compact-roi.split-mpr-roi {
+  display: grid;
+  width: min(112px, 100%);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 4px;
+}
 .compact-roi .roi-stat-unit {
+  grid-column: 1 / -1;
   margin-top: 1px;
   border-top: 1px solid #94a3b866;
   text-align: right;

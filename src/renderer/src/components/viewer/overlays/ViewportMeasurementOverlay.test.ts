@@ -198,6 +198,84 @@ describe('ViewportMeasurementOverlay', () => {
     wrapper.unmount()
   })
 
+  it('keeps all eight mobile MPR readouts compact when reopening reference panes', async () => {
+    const row = { measurementId: 'short-cor', toolType: 'freeform' as const,
+      points: [{ x: .32, y: .32 }, { x: .68, y: .32 }, { x: .68, y: .68 }, { x: .59, y: .42 }, { x: .32, y: .68 }],
+      labelLines: ['Size 22.9 * 16.0 mm', 'Area 230.6 mm2', 'Perimeter 79.7 mm',
+        'Mean 68 HU', 'Min 68 HU', 'Max 68 HU', 'SD 0 HU', 'N 241'] }
+    const wrapper = mount(ViewportMeasurementOverlay, { props: {
+      mobileMpr: true, viewportSize: { width: 375, height: 279 },
+      imageFrame: { left: 0, top: 0, width: 375, height: 279 }, measurements: [row]
+    } })
+    try {
+      const readouts = () => wrapper.findAll('.text-right').map(node => node.text())
+      const initial = readouts()
+      expect(initial).toEqual(['22.9 * 16.0 mm', '230.6 mm2', '79.7 mm', '68 HU', '68 HU', '68 HU', '0 HU', '241'])
+      expect(wrapper.find('.shallow-mpr-roi').exists()).toBe(false)
+      for (const viewportSize of [{ width: 375, height: 206 }, { width: 320, height: 220 }]) {
+        await wrapper.setProps({ viewportSize })
+        expect(wrapper.find('.compact-roi.short-mpr-roi.shallow-mpr-roi').exists()).toBe(true)
+        expect(readouts()).toEqual(initial)
+      }
+      await wrapper.setProps({ viewportSize: { width: 162, height: 320 } })
+      expect(wrapper.find('.compact-roi.split-mpr-roi').exists()).toBe(true)
+      expect(readouts()).toEqual(initial)
+      await wrapper.setProps({ viewportSize: { width: 243, height: 375 } })
+      expect(wrapper.find('.split-mpr-roi').exists()).toBe(false)
+      expect(readouts()).toEqual(initial)
+      await wrapper.setProps({ mobileMpr: false, viewportSize: { width: 375, height: 206 } })
+      expect(wrapper.find('.compact-roi').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it('fits the edit buttons between the orientation marker and the handles on a short MPR pane', () => {
+    const viewportSize = { width: 375, height: 206 }
+    const wrapper = mount(ViewportMeasurementOverlay, { props: {
+      mobileMpr: true, viewportSize, imageFrame: { left: 0, top: 0, ...viewportSize },
+      labelGuides: [
+        { left: 7, top: 6, width: 118, height: 51 },
+        { left: 257, top: 6, width: 111, height: 34 },
+        { left: 202, top: 183, width: 166, height: 16 },
+        { left: 14, top: 94, width: 13, height: 18 }
+      ],
+      draftMeasurementMode: 'selected',
+      draftMeasurement: { measurementId: 'short', toolType: 'freeform',
+        points: [{ x: .367, y: .32 }, { x: .633, y: .32 }, { x: .633, y: .68 }, { x: .367, y: .68 }],
+        labelLines: ['Area 230.6 mm2', 'Mean 68 HU', 'Min 68 HU', 'Max 68 HU'] }
+    } })
+    try {
+      const menu = wrapper.getComponent(MeasurementLabelBox).props('labelGuides')![0]
+      expect(menu.left).toBeGreaterThanOrEqual(29)
+      expect(menu.left + menu.width).toBeLessThan(.367 * viewportSize.width - 24)
+      expect(menu.top + menu.height).toBeLessThan(viewportSize.height)
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps the space above the ROI available for all readings on a narrow landscape MPR pane', () => {
+    const viewportSize = { width: 162, height: 320 }
+    const wrapper = mount(ViewportMeasurementOverlay, { props: {
+      mobileMpr: true, viewportSize, imageFrame: { left: 0, top: 0, ...viewportSize },
+      labelGuides: [
+        { left: 5, top: 4, width: 68, height: 51 },
+        { left: 89, top: 4, width: 68, height: 34 },
+        { left: 46, top: 202, width: 71, height: 34 },
+        { left: 5, top: 266, width: 68, height: 50 },
+        { left: 89, top: 300, width: 68, height: 16 }
+      ],
+      draftMeasurementMode: 'selected',
+      draftMeasurement: { measurementId: 'landscape', toolType: 'freeform',
+        points: [{ x: .29, y: .42 }, { x: .71, y: .42 }, { x: .71, y: .58 }, { x: .29, y: .58 }],
+        labelLines: ['Area 230.6 mm2', 'Mean 68 HU', 'Min 68 HU', 'Max 68 HU'] }
+    } })
+    try {
+      const menu = wrapper.getComponent(MeasurementLabelBox).props('labelGuides')![0]
+      expect(menu.left).toBeGreaterThan(73)
+      expect(menu.left + menu.width).toBeLessThanOrEqual(viewportSize.width)
+      expect(menu.top).toBeGreaterThan(236)
+      expect(menu.top + menu.height).toBeLessThan(300)
+    } finally { wrapper.unmount() }
+  })
+
   it('keeps the selected mobile MPR menu and reference toggle out of the ROI readout', async () => {
     const toggle = { left: 348, top: 98, width: 36, height: 36 }
     const wrapper = mount(ViewportMeasurementOverlay, { props: {
