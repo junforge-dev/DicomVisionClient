@@ -799,7 +799,14 @@ test('desktop fixed viewport ratio and virtual montage work across window sizes'
   await expect.poll(() => requestedTiles.size).toBeGreaterThan(initiallyRequestedTileCount)
   await expect.poll(async () => Number(await montageScroller.getAttribute('data-rendered-row-start'))).toBeGreaterThan(0)
 
-  await page.locator(`[data-slice-index="${SAMPLE_TOTAL_SLICES - 1}"]`).dblclick()
+  // A recycled grid can render the requested tile and then jump back during layout.
+  // Verify the position before dblclick can auto-scroll the tile into view.
+  const lastTile = page.locator(`[data-slice-index="${SAMPLE_TOTAL_SLICES - 1}"]`)
+  await expect(lastTile).toBeInViewport()
+  expect(await montageScroller.evaluate((element) =>
+    Math.abs(element.scrollHeight - element.clientHeight - element.scrollTop)
+  )).toBeLessThanOrEqual(1)
+  await lastTile.dblclick()
   await expect(page.locator('.montage-view')).toBeHidden({ timeout: 30_000 })
   await expectSlice(page, false, SAMPLE_TOTAL_SLICES)
 })

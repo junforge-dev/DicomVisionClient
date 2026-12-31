@@ -408,6 +408,32 @@ describe('MontageView', () => {
     expect(request.searchParams.get('petUnit')).toBe('SUVbw')
   })
 
+  it('keeps the full scroll range while recycling all rows at the end of an odd series', async () => {
+    const wrapper = mountMontage('stack:window', { montageSliceCount: 27, montageColumnCount: 2 })
+    const scroller = wrapper.get('.montage-view__scroller').element as HTMLElement
+    Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 437 })
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 300 })
+    window.dispatchEvent(new Event('resize'))
+
+    const extent = () => (wrapper.get('.montage-view__virtualizer').element as HTMLElement).style.height
+    // 14 rows of 206.5 px, 13 gaps and the two outer paddings.
+    await vi.waitFor(() => expect(extent()).toBe('3011px'))
+    expect(wrapper.find('[data-slice-index="26"]').exists()).toBe(false)
+    scroller.scrollTop = 2711
+    await wrapper.get('.montage-view__scroller').trigger('scroll')
+    await vi.waitFor(() => expect(wrapper.find('[data-slice-index="26"] img').exists()).toBe(true))
+    expect(extent()).toBe('3011px')
+    expect(wrapper.find('[data-slice-index="0"]').exists()).toBe(false)
+
+    scroller.scrollTop = 0
+    await wrapper.get('.montage-view__scroller').trigger('scroll')
+    await vi.waitFor(() => expect(wrapper.find('[data-slice-index="0"] img').exists()).toBe(true))
+    expect(extent()).toBe('3011px')
+    Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 438 })
+    window.dispatchEvent(new Event('resize'))
+    await vi.waitFor(() => expect(extent()).toBe('3018px'))
+  })
+
   it('renders and loads only the new visible rows after scrolling', async () => {
     const wrapper = mountMontage('stack:window', { montageSliceCount: 120 })
     const scroller = wrapper.find('.montage-view__scroller').element as HTMLElement

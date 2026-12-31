@@ -347,10 +347,12 @@ const renderedIndexes = computed(() => {
 })
 const virtualizerStyle = computed(() => {
   const rowsBefore = renderedRowRange.value.start
-  const rowsAfter = Math.max(0, rowCount.value - renderedRowRange.value.end - 1)
+  // WebKit can clamp scrollTop while the grid is temporarily empty during a row swap.
+  // Reserve the whole series independently of the rows currently mounted.
+  const gridHeight = Math.max(0, rowCount.value * rowStride.value - MONTAGE_GRID_GAP)
   return {
-    paddingTop: `${MONTAGE_GRID_PADDING + rowsBefore * rowStride.value}px`,
-    paddingBottom: `${MONTAGE_GRID_PADDING + rowsAfter * rowStride.value}px`
+    height: tileWidth.value > 0 ? `${gridHeight + 2 * MONTAGE_GRID_PADDING}px` : undefined,
+    paddingTop: `${MONTAGE_GRID_PADDING + rowsBefore * rowStride.value}px`
   }
 })
 const montageImageStyle = computed(() => ({
